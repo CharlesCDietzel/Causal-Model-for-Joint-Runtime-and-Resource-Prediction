@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -21,6 +23,61 @@ BYTES_PER_PARAMETER = {
 
 
 @dataclass(frozen=True)
+class Interconnect:
+    """All-reduce bus bandwidth B_ic(n_g, m), bytes/s, for one node type, from calibration.
+
+    Bus bandwidth is NCCL's: 2(N - 1)/N x gradient bytes / all-reduce time. NCCL spreads an
+    all-reduce over every link it can use, so the bandwidth depends on how many GPUs take part
+    and is measured at each count, not derived from one link (on 4x V100 with NVLink it was
+    40 GB/s for 2 GPUs and 121 GB/s for 4).
+
+    Lookup for n_g GPUs per machine on m machines:
+    - a measured (n_g, m) returns its measurement;
+    - between measured GPU counts at the same m, interpolate linearly in log n_g;
+    - outside the measured range, use the nearest measured GPU count;
+    - an unmeasured m uses the nearest measured m, the largest below it if there is one.
+      Across machines the network sets the bandwidth, so it changes little with m.
+    One GPU in total communicates nothing and returns infinity.
+    """
+
+    bus: tuple[tuple[tuple[int, int], float], ...]
+
+    def __post_init__(self) -> None:
+        if not self.bus:
+            raise ValueError("an interconnect needs at least one measured bandwidth")
+        for (n_g, m), value in self.bus:
+            if n_g < 1 or m < 1 or not value > 0:
+                raise ValueError(f"bad measurement {value!r} for n_g={n_g}, m={m}")
+
+    @classmethod
+    def from_measurements(cls, measured: Mapping[tuple[int, int], float]) -> Interconnect:
+        return cls(tuple(sorted((tuple(key), float(value)) for key, value in measured.items())))
+
+    @classmethod
+    def two_level(cls, within: float, across: float) -> Interconnect:
+        """One bandwidth inside a machine and one across machines, at every GPU count."""
+        return cls.from_measurements({(2, 1): within, (1, 2): across})
+
+    def bandwidth(self, n_g: int, m: int) -> float:
+        if n_g * m == 1:
+            return math.inf
+        by_m: dict[int, list[tuple[int, float]]] = {}
+        for (g, machines), value in self.bus:
+            by_m.setdefault(machines, []).append((g, value))
+        below = [machines for machines in by_m if machines <= m]
+        row = by_m[max(below) if below else min(by_m)]  # sorted by n_g
+        counts = [g for g, _ in row]
+        if n_g <= counts[0]:
+            return row[0][1]
+        if n_g >= counts[-1]:
+            return row[-1][1]
+        upper = next(i for i, g in enumerate(counts) if g >= n_g)
+        (g0, b0), (g1, b1) = row[upper - 1], row[upper]
+        share = (math.log(n_g) - math.log(g0)) / (math.log(g1) - math.log(g0))
+        return b0 + share * (b1 - b0)
+
+
+@dataclass(frozen=True)
 class GpuConfig:
     """Tier 0 for a training job. Dataset size sets steps; per-step inputs set time and memory."""
 
@@ -33,8 +90,7 @@ class GpuConfig:
     m: int
     R_gpu: float
     F_gpu: float
-    B_pcie: float
-    B_net: float
+    interconnect: Interconnect
     precision: str = "mixed"
     shard: str = "ddp"
     ckpt: bool = False
@@ -46,8 +102,8 @@ class GpuConfig:
 
     @property
     def B_ic(self) -> float:
-        """PCIe within a machine, network once N spans more than one (no NVLink on Chameleon)."""
-        return self.B_pcie if self.m == 1 else self.B_net
+        """All-reduce bus bandwidth for this GPU count, looked up in the node type's table."""
+        return self.interconnect.bandwidth(self.n_g, self.m)
 
     @property
     def steps(self) -> float:

@@ -3,13 +3,17 @@ import pytest
 
 from tscm.fit import gpu as gpu_fit
 from tscm.mechanisms import gpu
-from tscm.mechanisms.gpu import GpuConfig
+from tscm.mechanisms.gpu import GpuConfig, Interconnect
 from tscm.model import GiB
+
+TWO_LEVEL = Interconnect.two_level(within=16e9, across=1.2e9)
+# Bus bandwidths measured on Chameleon gpu_v100 (4x V100 SXM2, NVLink), December 2026.
+V100 = Interconnect.from_measurements({(2, 1): 40.4e9, (4, 1): 121e9})
 
 
 def config(**changes):
     base = dict(dataset_size=1e6, epochs=1, b=32, P=25e6, phi=4e9, n_g=1, m=1, R_gpu=16 * GiB,
-                F_gpu=1e13, B_pcie=16e9, B_net=1.2e9)
+                F_gpu=1e13, interconnect=TWO_LEVEL)
     return GpuConfig(**{**base, **changes})
 
 
@@ -51,9 +55,57 @@ def test_oom_probability_crosses_half_at_the_limit():
     assert gpu.oom_probability(11.0, 10.0, 0.01) > 0.999
 
 
-def test_interconnect_switches_from_pcie_to_network():
+def test_two_level_interconnect_switches_to_the_network():
     assert config(n_g=4, m=1).B_ic == 16e9
     assert config(n_g=4, m=2).B_ic == 1.2e9
+    assert config(n_g=1, m=4).B_ic == 1.2e9
+
+
+def test_measured_gpu_counts_are_returned_exactly():
+    assert V100.bandwidth(2, 1) == 40.4e9
+    assert V100.bandwidth(4, 1) == 121e9
+
+
+def test_bandwidth_is_interpolated_in_log_gpu_count():
+    table = Interconnect.from_measurements({(2, 1): 40e9, (8, 1): 100e9})
+    assert table.bandwidth(4, 1) == pytest.approx(70e9)  # log 4 is halfway from log 2 to log 8
+
+
+def test_bandwidth_outside_the_measured_range_uses_the_nearest_count():
+    assert V100.bandwidth(8, 1) == 121e9
+    table = Interconnect.from_measurements({(4, 1): 100e9})
+    assert table.bandwidth(2, 1) == 100e9
+
+
+def test_unmeasured_machine_count_uses_the_nearest_below():
+    table = Interconnect.from_measurements({(4, 1): 121e9, (4, 2): 3e9, (4, 4): 2e9})
+    assert table.bandwidth(4, 3) == 3e9
+    assert table.bandwidth(4, 16) == 2e9
+    only_within = Interconnect.from_measurements({(4, 2): 3e9})
+    assert only_within.bandwidth(4, 1) == 3e9  # nothing below m=1, so the smallest measured m
+
+
+def test_one_gpu_needs_no_bandwidth():
+    assert V100.bandwidth(1, 1) == float("inf")
+    assert gpu.step_time_terms(config(interconnect=V100), TRUTH)["communication"] == 0.0
+
+
+def test_bad_measurements_are_rejected():
+    with pytest.raises(ValueError, match="at least one"):
+        Interconnect.from_measurements({})
+    with pytest.raises(ValueError, match="bad measurement"):
+        Interconnect.from_measurements({(2, 1): 0.0})
+    with pytest.raises(ValueError, match="bad measurement"):
+        Interconnect.from_measurements({(0, 1): 1e9})
+
+
+def test_nvlink_all_reduce_is_faster_on_four_gpus_than_two():
+    # Measured on V100: more GPUs share more links, so communication shrinks from 2 to 4.
+    th = {**TRUTH, "theta_l": 0.0}
+    two = gpu.step_time_terms(config(n_g=2, interconnect=V100), th)["communication"]
+    four = gpu.step_time_terms(config(n_g=4, interconnect=V100), th)["communication"]
+    assert four < two
+    assert two / four == pytest.approx((1.0 / 40.4) / (1.5 / 121), rel=1e-9)
 
 
 def test_step_time_breaks_when_training_leaves_one_machine():

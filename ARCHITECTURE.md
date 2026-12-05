@@ -54,7 +54,8 @@ Derived quantities used throughout: total task slots N = m · e · c_e, and usab
 | Symbol | Meaning | Tier |
 | --- | --- | --- |
 | n_g | GPUs per machine (N = m · n_g in total) | 0 |
-| R_gpu, F_gpu, B_ic | GPU memory, peak throughput, interconnect bandwidth (PCIe within a machine, since Chameleon nodes lack NVLink; network across machines) | 0 |
+| R_gpu, F_gpu | GPU memory, peak throughput | 0 |
+| B_ic(n_g, m) | All-reduce bus bandwidth for n_g GPUs per machine on m machines, measured per node type (see Tier 3) | 0 |
 | b, P, precision | Per-GPU batch size, model parameter count, numeric precision | 0 |
 | shard, ckpt | Sharding mode (DDP, FSDP or ZeRO stage) and activation-checkpointing flag | 0 |
 | G_k | GPU working set per GPU in phase k | 2 |
@@ -220,12 +221,13 @@ GPU memory pressure is ρ_gpu = G_k / R_gpu. For training, the out-of-memory pro
 **Tier 3: step time** for data-parallel training on N GPUs, with Φ the FLOPs per sample:
 
 ```latex
-T_{step} = \theta_0 + \max\!\left(\theta_c \frac{b \, \Phi}{F_{gpu}} (1 + \kappa \, \mathrm{ckpt}),\; \theta_d \frac{b}{N_{load}}\right) + (1 - \omega) \left[ \theta_a \frac{2(N-1)}{N} \frac{P \beta_g}{B_{ic}} + \theta_l \log N \right]
+T_{step} = \theta_0 + \max\!\left(\theta_c \frac{b \, \Phi}{F_{gpu}} (1 + \kappa \, \mathrm{ckpt}),\; \theta_d \frac{b}{N_{load}}\right) + (1 - \omega) \left[ \theta_a \frac{2(N-1)}{N} \frac{P \beta_g}{B_{ic}(n_g, m)} + \theta_l \log N \right]
 ```
 
 - The max term: GPU compute versus input loading (N_load loader workers); checkpointing adds recomputation κ (about 0.33 for full checkpointing).
-- The bracket: ring all-reduce of gradients plus a latency term that mirrors Ernest's log m; ω is the fitted share of communication overlapped with compute.
-- B_ic is PCIe bandwidth within a machine (no NVLink on the target Chameleon nodes) and network bandwidth once N spans more than one machine, which creates the scaling break seen when training leaves a single node.
+- The bracket: all-reduce of gradients plus a latency term that mirrors Ernest's log m; ω is the fitted share of communication overlapped with compute.
+- B_ic is a bus bandwidth in NCCL's sense: bus bandwidth = 2(N−1)/N × gradient bytes / all-reduce time, so the bracket's 2(N−1)/N factor cancels it exactly. It is measured per node type at each GPU count, not derived from one link's bandwidth. NCCL runs several rings or trees at once over every link it can use, so the bandwidth grows with the number of links the GPUs share. One pairwise number gets the scaling wrong: on 4× V100 with NVLink, it predicts 4 GPUs reduce 2.5× slower than they do (see Chameleon environment).
+- Within a machine, B_ic(n_g, 1) depends on the node type's topology: NVLink, PCIe, or a mix. Across machines, B_ic(n_g, m > 1) is limited by the network, which creates the scaling break seen when training leaves a single node. Calibration measures both (see Chameleon environment); between measured GPU counts, interpolate in log n_g.
 - Job runtime = setup θ_s + steps × T_step, with steps = epochs × dataset size / (b × N).
 
 **Spark with RAPIDS (extension after v1).** The Spark stage equations apply unchanged, with three edits: θ_1 is fitted separately for operators that run on the GPU; the GPU memory pool replaces U_e in ρ_k; and a host-to-device transfer term θ_6 · V_k / (n_k · B_pcie) is added inside the waves bracket.
@@ -281,7 +283,7 @@ A new job with no history gets three profiling phases, about 8–12 runs in tota
 **GPU jobs.** Training runs execute a fixed number of steps (default 10 warmup plus 50 measured) instead of full training; per-step metrics stabilize quickly, so this cuts profiling cost sharply.
 
 - Phase A: one GPU at 3 batch sizes to fit A_k, G_0 and θ_c. One more run with GPU memory capped (torch.cuda.set_per_process_memory_fraction) locates the out-of-memory boundary without needing a smaller GPU, the GPU counterpart of the memory-shrink trick.
-- Phase B: GPU counts in powers of two up to the GPUs per machine, then 2 and 4 machines, to separate PCIe from network all-reduce costs.
+- Phase B: GPU counts in powers of two up to the GPUs per machine, then 2 and 4 machines, to separate all-reduce costs within a machine (NVLink or PCIe, by node type) from those across the network.
 - In the RAPIDS extension, Spark jobs follow the Spark phases, with the GPU memory pool shrunk in Phase A step 2 instead of executor memory.
 
 ## Shared-cluster profiling under a fixed budget
@@ -362,7 +364,7 @@ All model variables come from a Spark listener plus node-level monitoring; nothi
 
 ProcessTreeJVMRSSMemory needs spark.executor.processTreeMetrics.enabled=true; executor metric polling should be set to about 1 second (spark.executor.metrics.pollingInterval).
 
-**GPU jobs add:** torch.cuda.max_memory_allocated and max_memory_reserved per step window; DCGM fields for framebuffer memory used, GPU utilization, SM activity and PCIe bytes (and NVLink bytes on nodes that have it), sampled each second; per-step time split into data loading, forward and backward, and communication (PyTorch profiler or step hooks); NCCL all-reduce time. Spark RAPIDS jobs add the plugin's per-stage GPU metrics, such as GPU semaphore wait time and spill to host memory.
+**GPU jobs add:** torch.cuda.max_memory_allocated and max_memory_reserved per step window; DCGM fields for framebuffer memory used, GPU utilization, SM activity and PCIe bytes (and NVLink bytes on nodes that have it), sampled each second; per-step time split into data loading, forward and backward, and optimizer (step hooks); NCCL all-reduce time. DDP and FSDP reduce gradients during backward, so no phase of the step isolates communication. It is separated by recording a second set of steps under `no_sync()`, which skips the all-reduce, and timing one all-reduce of the gradient size on its own. The difference between the two backward times is the exposed communication, once DDP's own per-step work is removed. That work is the same difference measured on one GPU, where nothing is communicated (2.8 ms of a 17 ms backward on V100). Exposed and full communication then give ω for the run. Spark RAPIDS jobs add the plugin's per-stage GPU metrics, such as GPU semaphore wait time and spill to host memory.
 
 **Data characteristics d** are computed once per input from a 0.1% sample: record count, mean record size, HyperLogLog distinct count of the main key, share of records held by the top 1% of keys, and fraction of zero values for numeric data.
 
@@ -475,7 +477,16 @@ profile:
 
 **Chameleon environment.**
 
-- **No NVLink.** GPUs in one machine communicate over PCIe, so B_ic is PCIe bandwidth within a machine and network bandwidth across machines. Communication is costlier than on NVLink systems, so the multi-GPU scaling terms matter more.
+- **Interconnect varies by node type.** Some Chameleon GPU nodes have NVLink and some use PCIe only, so B_ic is measured per node type, never assumed. At CHI@UC, `gpu_v100` (4× V100 SXM2 32 GB) connects every pair of GPUs by two bonded NVLink links (`nvidia-smi topo -m` shows NV2), and `gpu_a100_nvlink` also has NVLink. At CHI@TACC, `gpu_p100_nvlink` has NVLink, while `gpu_p100` has 2× P100 on PCIe. `gpu_rtx_6000` has one GPU, so it has no intra-machine communication. Only `gpu_v100` has been measured; the rest is read from Chameleon's hardware listing.
+- **Measured on `gpu_v100` (CHI@UC, December 2026).** Gradients of 537 MB (134M fp32 parameters), DDP over NCCL:
+
+  | GPUs | All-reduce alone | Bus bandwidth B_ic | Predicted from one pair (48.4 GB/s) | ω |
+  | --- | --- | --- | --- | --- |
+  | 2 | 13.3 ms | 40 GB/s | 11.1 ms | 0.39 |
+  | 4 | 6.7 ms | 121 GB/s | 16.6 ms | 0.50 |
+
+  A copy between any two GPUs runs at 48.4 GB/s each way, and host-to-GPU at 7.4 GB/s. With 2 GPUs, NCCL has one NVLink pair to work with. With 4, each GPU uses its links to all three others at once, so bus bandwidth triples and 4 GPUs reduce twice as fast as 2. Step time follows: 39.6 ms on 2 GPUs against 34.8 ms on 4, repeatable to 0.03 ms. ω also differed between the two GPU counts (see Deferred to implementation).
+- **Calibration measures B_ic.** On first use of a GPU node type, time one all-reduce at each GPU count in Phase B's grid (1 to n_g within a machine, then across 2 machines), which costs seconds per count. The result fills B_ic(n_g, m) for that type.
 - **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, about 13% of the 20,000 SU budget.
 - **Lease length.** Development uses short leases of a few hours to a day; only the final evaluation may approach the 7-day maximum. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
 - **Node types unknown in advance.** The scheduler reads available node types at lease time. On first use of a type, a short calibration run measures memory, disk and network bandwidth and fills that type's physical quantities (c_h, R_h, B_disk, B_net).
@@ -484,7 +495,8 @@ profile:
 
 - Unified memory: Spark lets execution memory evict cached storage, so c_e · W_k + C overstates pressure. Start with the sum; refine if residuals show bias.
 - Experiment design: linearize the model at the prior for D-optimal selection; estimate Phase C information gain from posterior samples.
-- GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2; separating all-reduce time from compute time.
+- GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2.
+- Overlap ω: the equation fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Check whether this holds across models before choosing between one ω and an ω that depends on N.
 - Memory-sweep ground truth: sweep only at target configurations, with coarse steps refined near the knee.
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
@@ -571,7 +583,7 @@ The central claim to test is that the TSCM extrapolates better than correlationa
 | --- | --- | --- | --- | --- | --- |
 | 1 | Iterative ML with in-memory caching | K-Means, logistic regression / SGD, GBT, ALS | Memory cliff: once cached data no longer fits, every iteration recomputes or rereads it. Maros et al. measured Ernest errors of 126.7–187.0% on K-Means; Bellamy's largest gains were on K-Means and SGD | Memory pressure ρ, spill and recompute threshold h(ρ), memory-shrink profiling runs | Largest |
 | 2 | Shuffle-heavy SQL and graph | Join- and aggregation-heavy TPC-DS queries, PageRank | Shuffle volume grows non-linearly and depends on data characteristics (e.g., unique pages in PageRank); spill begins at larger inputs | Stage-level volume laws, distinct-key and skew features, spill function | Large, mainly when extrapolating to larger inputs |
-| 3 | Multi-node GPU training near its memory limit | FSDP and DDP training spanning 2+ machines, batch sizes near the limit | Step time breaks when communication moves from PCIe to the network; jobs fail past the GPU memory limit; GPU baselines model a single GPU only | Interconnect switch in the step-time equation, out-of-memory model, largest-feasible-batch query | Moderate to large, on multi-node scaling and batch-limit queries |
+| 3 | Multi-node GPU training near its memory limit | FSDP and DDP training spanning 2+ machines, batch sizes near the limit | Step time breaks when communication moves from NVLink or PCIe to the network; jobs fail past the GPU memory limit; GPU baselines model a single GPU only | Interconnect switch in the step-time equation, out-of-memory model, largest-feasible-batch query | Moderate to large, on multi-node scaling and batch-limit queries |
 | 4 | Simple, regular jobs (controls) | Sort, Grep, map-only jobs, scan-dominated queries | Little: they scale predictably (Ernest error 1.5–1.7% on TPC-DS Query 26; 5.82% on Sort in C3O's evaluation) | None specific | Little or none; included to show no added error or profiling cost |
 
 Implications for the evaluation design:
