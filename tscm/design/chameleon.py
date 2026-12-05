@@ -47,6 +47,19 @@ SETUP_HOURS = 0.75  # boot, package install and calibration, on top of the plan'
 ALLREDUCE_BYTES = 512 * 2**20  # an int: it goes on a command line
 ALLREDUCE_PORT = 29400
 
+# Spark as the listener is built against (build.sbt), checked against Apache's published hash.
+SPARK_VERSION = "3.5.1"
+SPARK_URL = (f"https://archive.apache.org/dist/spark/spark-{SPARK_VERSION}/"
+             f"spark-{SPARK_VERSION}-bin-hadoop3.tgz")
+SPARK_SHA512 = ("3d8e3f082c602027d540771e9eba9987f8ea955e978afc29e1349eb6e3f9fe32"
+                "543e3d3de52dff048ebbd789730454c96447c86ff5b60a98d72620a0f082b355")
+SPARK_HOME = "/opt/spark"
+SPARK_TARBALL = "~/spark.tgz"
+SPARK_EVENTS_DIR = "/home/cc/tscm-events"  # spark.tscm.output: where the listener writes
+JAVA_PACKAGE = "openjdk-17-jre-headless"  # Spark 3.5 runs on Java 8, 11 or 17
+LISTENER_JAR = Path("tscm/collect/listener/target/scala-2.12/tscm-listener_2.12-0.1.0.jar")
+REMOTE_LISTENER_JAR = "~/tscm-listener.jar"
+
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
@@ -191,6 +204,12 @@ class Cluster:
         for host in hosts or self.hosts:
             self._rsync(host, source, f"{self.user}@{self._address(host)}:{remote}", excludes)
 
+    def push_file(self, local: str | Path, remote: str,
+                  hosts: Sequence[str] | None = None) -> None:
+        """Copy one local file to ``remote`` on each host."""
+        for host in hosts or self.hosts:
+            self._rsync(host, str(local), f"{self.user}@{self._address(host)}:{remote}")
+
     def pull(self, host: str, remote: str, local: str | Path) -> None:
         """Copy a remote directory's contents into ``local``."""
         Path(local).mkdir(parents=True, exist_ok=True)
@@ -306,16 +325,27 @@ def provision(
         raise
 
 
-def node_setup_script(gpu: bool, repo: str = REMOTE_REPO) -> str:
+def node_setup_script(gpu: bool, spark: bool = False, dcgm: bool = False,
+                      repo: str = REMOTE_REPO) -> str:
     """Packages and the Python environment a node needs, after the repository is copied.
 
-    DCGM is not on the CUDA images. Its profiling module, a separate package in DCGM 4, is
-    needed for SM activity and the PCIe and NVLink counters. The images' package lists go
-    stale, so `apt-get update` comes first. torch comes from the CUDA 12.6 index pinned in
-    pyproject.toml, which matches the images' driver and still supports the V100.
+    The images' package lists go stale, so `apt-get update` comes first. torch comes from
+    the CUDA 12.6 index pinned in pyproject.toml, which matches the images' driver and still
+    supports the V100.
+
+    ``spark`` installs Java and Spark into SPARK_HOME from the tarball `prepare_nodes` puts
+    at SPARK_TARBALL, checking its hash, and adds the listener jar to Spark's classpath.
+
+    ``dcgm`` installs DCGM with its profiling module (a separate package in DCGM 4), for SM
+    activity and PCIe and NVLink traffic. No model term reads those, so it is for diagnostic
+    runs; without it `GpuSampler` uses nvidia-smi, which gives memory and utilization.
     """
+    if dcgm and not gpu:
+        raise ValueError("DCGM needs a GPU node")
     packages = ["fio", "iperf3"]
-    if gpu:
+    if spark:
+        packages.append(JAVA_PACKAGE)
+    if dcgm:
         packages += ["datacenter-gpu-manager-4-cuda12",
                      "datacenter-gpu-manager-4-proprietary-cuda12"]
     lines = [
@@ -324,8 +354,19 @@ def node_setup_script(gpu: bool, repo: str = REMOTE_REPO) -> str:
         f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q {' '.join(packages)} "
         ">/dev/null",
     ]
-    if gpu:
+    if dcgm:
         lines += ["sudo systemctl daemon-reload", "sudo systemctl enable --now nvidia-dcgm"]
+    if spark:
+        lines += [
+            f"if [ ! -x {SPARK_HOME}/sbin/start-master.sh ]; then",
+            f'  echo "{SPARK_SHA512}  {SPARK_TARBALL.replace("~", "$HOME")}" '
+            "| sha512sum -c --quiet",
+            f'  sudo mkdir -p {SPARK_HOME} && sudo chown "$USER:$USER" {SPARK_HOME}',
+            f"  tar -xzf {SPARK_TARBALL} -C {SPARK_HOME} --strip-components=1",
+            "fi",
+            f"cp {REMOTE_LISTENER_JAR} {SPARK_HOME}/jars/",
+            f"mkdir -p {SPARK_EVENTS_DIR}",
+        ]
     lines += [
         "command -v uv >/dev/null || test -x ~/.local/bin/uv || "
         "curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null",
@@ -336,10 +377,48 @@ def node_setup_script(gpu: bool, repo: str = REMOTE_REPO) -> str:
     return "\n".join(lines) + "\n"
 
 
-def prepare_nodes(cluster: Cluster, repo: str | Path, gpu: bool) -> None:
-    """Copy the repository to every node and run `node_setup_script` on all of them at once."""
+def spark_download_script(workers: Sequence[str]) -> str:
+    """Run on the head: fetch Spark once, check it, and copy it to the workers.
+
+    The Apache archive is slow and the tarball is 400 MB, so the head downloads it and the
+    workers get it over the private network (with the key `Cluster.connect_nodes` set up).
+    """
+    tarball = SPARK_TARBALL.replace("~", "$HOME")
+    check = f'echo "{SPARK_SHA512}  {tarball}" | sha512sum -c --quiet'
+    lines = [
+        "set -euo pipefail",
+        f"{check} 2>/dev/null || curl -fsSL -o {tarball} {SPARK_URL}",
+        check,
+    ]
+    lines += [f"scp -q {tarball} {host}:spark.tgz &" for host in workers]
+    if workers:
+        lines.append("wait")
+    return "\n".join(lines) + "\n"
+
+
+def _listener_jar(repo: str | Path, listener_jar: str | Path | None) -> Path:
+    jar = Path(listener_jar) if listener_jar else Path(repo) / LISTENER_JAR
+    if not jar.is_file():
+        raise FileNotFoundError(f"listener jar {jar} not found; run `sbt package` in "
+                                "tscm/collect/listener first")
+    return jar
+
+
+def prepare_nodes(cluster: Cluster, repo: str | Path, gpu: bool, *, spark: bool = False,
+                  dcgm: bool = False, listener_jar: str | Path | None = None) -> None:
+    """Copy the repository (and for Spark, Spark and the listener) to every node, then set up.
+
+    With ``spark``, the listener jar must be built first (``sbt package`` in
+    tscm/collect/listener); ``listener_jar`` defaults to where sbt puts it in ``repo``.
+    """
+    jar = _listener_jar(repo, listener_jar) if spark else None
+    script = node_setup_script(gpu, spark, dcgm)  # validates the options before any copying
     cluster.push(repo, REMOTE_REPO, excludes=REPO_EXCLUDES)
-    cluster.run_all(f"bash -c {shlex.quote(node_setup_script(gpu))}")
+    if spark:
+        cluster.push_file(jar, REMOTE_LISTENER_JAR)
+        download = spark_download_script(cluster.hosts[1:])
+        cluster.run(cluster.head, f"bash -c {shlex.quote(download)}")
+    cluster.run_all(f"bash -c {shlex.quote(script)}")
 
 
 # The batch runner.
@@ -494,19 +573,21 @@ def partition_hosts(hosts: Sequence[str], sizes: Sequence[int]) -> list[list[str
 
 def spark_partition_script(
     hosts: Sequence[str],
-    spark_home: str = "/opt/spark",
+    spark_home: str = SPARK_HOME,
     extra_conf: dict[str, str] | None = None,
 ) -> str:
     """Start a standalone Spark 3.5 cluster on one partition, with AQE off (decision 5).
 
     The first host is the master; it also runs a worker so the partition has len(hosts)
-    workers, matching the machine count the run is recorded with.
+    workers, matching the machine count the run is recorded with. The listener writes each
+    application's events to SPARK_EVENTS_DIR on the host that runs the driver.
     """
     master, conf = hosts[0], {
         "spark.sql.adaptive.enabled": "false",
         "spark.executor.processTreeMetrics.enabled": "true",
         "spark.executor.metrics.pollingInterval": "1s",
         "spark.extraListeners": "org.apache.spark.tscm.TscmListener",
+        "spark.tscm.output": SPARK_EVENTS_DIR,
         **(extra_conf or {}),
     }
     lines = [
@@ -523,7 +604,7 @@ def spark_partition_script(
     return "\n".join(lines) + "\n"
 
 
-def between_runs_script(hosts: Sequence[str], spark_home: str = "/opt/spark") -> str:
+def between_runs_script(hosts: Sequence[str], spark_home: str = SPARK_HOME) -> str:
     """Back-to-back isolation: drop the page cache and restart executors for fresh JVMs."""
     master = hosts[0]
     lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
@@ -759,6 +840,9 @@ def execute_batch(
     key_file: str,
     site: str = "CHI@UC",
     gpus: int = 0,
+    spark: bool = False,
+    dcgm: bool = False,
+    listener_jar: str | Path | None = None,
     image: str | None = None,
     floating_ip: str | None = None,
     budget: Budget | None = None,
@@ -770,17 +854,23 @@ def execute_batch(
     The lease lasts the plan's makespan plus SETUP_HOURS. Split plans longer than a lease
     with `packing.split_lease` first. With a ``budget``, the batch is refused if its
     planned SUs exceed what is available, and the SUs actually used are charged at release.
+    ``spark``, ``dcgm`` and ``listener_jar`` go to `prepare_nodes`; a missing listener jar
+    is reported before the lease is created.
     """
     hours = plan.makespan + SETUP_HOURS
     rate = plan.rate
     planned = plan.lease_nodes * hours * rate
     if budget is not None and not budget.can_issue(planned):
         raise ValueError(f"batch needs about {planned:.1f} SU, only {budget.available:.1f} left")
+    node_setup_script(gpus > 0, spark, dcgm)  # reject bad options before spending SUs
+    if spark:
+        _listener_jar(repo, listener_jar)
     cluster = provision(name, plan.node_type, plan.lease_nodes, hours, key_name=key_name,
                         key_file=key_file, site=site, gpus=gpus, image=image,
                         floating_ip=floating_ip, rate=rate, runner=runner)
     try:
-        prepare_nodes(cluster, repo, gpu=gpus > 0)
+        prepare_nodes(cluster, repo, gpu=gpus > 0, spark=spark, dcgm=dcgm,
+                      listener_jar=listener_jar)
         calibration = calibrate(cluster, calibration_cache) if calibration_cache else None
         records = run_batch(plan, cluster, commands, results_dir)
     finally:

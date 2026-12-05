@@ -181,11 +181,56 @@ def test_unreachable_nodes_release_the_lease(fake_cloud):
     assert fake_cloud["deleted"]
 
 
-def test_setup_installs_dcgm_only_on_gpu_nodes():
+def test_dcgm_is_installed_only_when_asked():
     gpu, cpu = chameleon.node_setup_script(True), chameleon.node_setup_script(False)
-    assert "datacenter-gpu-manager-4-proprietary-cuda12" in gpu and "uv sync --extra gpu" in gpu
+    assert "datacenter-gpu-manager" not in gpu and "uv sync --extra gpu" in gpu
     assert "datacenter-gpu-manager" not in cpu and "uv sync\n" in cpu
-    assert gpu.index("apt-get update") < gpu.index("apt-get install")
+    dcgm = chameleon.node_setup_script(True, dcgm=True)
+    assert "datacenter-gpu-manager-4-proprietary-cuda12" in dcgm and "nvidia-dcgm" in dcgm
+    assert dcgm.index("apt-get update") < dcgm.index("apt-get install")
+    with pytest.raises(ValueError, match="GPU node"):
+        chameleon.node_setup_script(False, dcgm=True)
+
+
+def test_spark_setup_checks_the_tarball_and_adds_the_listener():
+    script = chameleon.node_setup_script(False, spark=True)
+    assert chameleon.JAVA_PACKAGE in script and chameleon.SPARK_SHA512 in script
+    assert script.index("sha512sum -c") < script.index("tar -xzf")
+    assert f"cp ~/tscm-listener.jar {chameleon.SPARK_HOME}/jars/" in script
+    assert "openjdk" not in chameleon.node_setup_script(False)
+
+
+def test_setup_scripts_are_valid_bash():
+    for script in (chameleon.node_setup_script(True, spark=True, dcgm=True),
+                   chameleon.spark_download_script([WORKER]),
+                   chameleon.spark_download_script([])):
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_spark_is_downloaded_once_and_copied_to_workers():
+    script = chameleon.spark_download_script([WORKER, "10.0.0.3"])
+    assert script.count("curl") == 1 and chameleon.SPARK_URL in script
+    assert f"scp -q $HOME/spark.tgz {WORKER}:spark.tgz &" in script and "wait" in script
+
+
+def test_spark_nodes_need_the_built_listener(tmp_path):
+    with pytest.raises(FileNotFoundError, match="sbt package"):
+        chameleon.prepare_nodes(cluster(FakeShell()), tmp_path, gpu=False, spark=True)
+    jar = tmp_path / chameleon.LISTENER_JAR
+    jar.parent.mkdir(parents=True)
+    jar.write_bytes(b"jar")
+    shell = FakeShell()
+    chameleon.prepare_nodes(cluster(shell), tmp_path, gpu=False, spark=True)
+    copied = [argv[-1] for argv in shell.calls if argv[0] == "rsync" and str(jar) in argv]
+    assert copied == [f"cc@{FIP}:~/tscm-listener.jar", f"cc@{WORKER}:~/tscm-listener.jar"]
+    head = shell.commands(HEAD)
+    assert chameleon.SPARK_URL in head[0]  # only the head downloads Spark
+    assert all(chameleon.SPARK_URL not in c for c in shell.commands(WORKER))
+
+
+def test_spark_partitions_send_listener_events_to_a_known_place():
+    script = chameleon.spark_partition_script(["a", "b"])
+    assert f"spark.tscm.output {chameleon.SPARK_EVENTS_DIR}" in script
 
 
 # The batch runner.
@@ -350,6 +395,14 @@ def test_execute_batch_releases_the_lease_when_setup_fails(fake_cloud, tmp_path)
                                 key_name="k", key_file="/k", gpus=4, budget=budget,
                                 runner=shell)
     assert fake_cloud["deleted"] and budget.log[0][0] == "lease-1"
+
+
+def test_execute_batch_checks_the_listener_before_leasing(fake_cloud, tmp_path):
+    plan = BatchPlan("compute_cascadelake_r", 2, 1.0, [slot("a", (0, 1), 0.0, 1.0)])
+    with pytest.raises(FileNotFoundError, match="sbt package"):
+        chameleon.execute_batch(plan, commands, name="b1", repo=tmp_path, results_dir=tmp_path,
+                                key_name="k", key_file="/k", spark=True)
+    assert "lease" not in fake_cloud
 
 
 def test_execute_batch_refuses_a_batch_over_budget(fake_cloud, tmp_path):
