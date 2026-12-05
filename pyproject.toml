@@ -29,6 +29,17 @@ spark = ["pyspark>=3.5,<3.6"]
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
 
+# torch comes from PyTorch's CUDA 12.6 index. Chameleon GPU nodes run driver 560 (CUDA <= 12.6),
+# and the default PyPI build (CUDA 13) drops sm_70, so it cannot use the V100 nodes. cu126
+# covers sm_50 to sm_90, from the M40 to the H100. Blackwell (sm_100) would need a newer index.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126", extra = "gpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

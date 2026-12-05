@@ -9,13 +9,20 @@ import json
 import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# DCGM field ids: framebuffer used, GPU util, SM activity, PCIe tx/rx, NVLink total.
-DCGM_FIELDS = (252, 203, 1002, 1009, 1010, 1011)
+# DCGM field ids: framebuffer used (MiB), GPU util (%), SM activity (0-1), PCIe tx and rx,
+# NVLink tx and rx (bytes/s). The last four and SM activity need DCGM's profiling module
+# (datacenter-gpu-manager-4-proprietary); without it `dcgmi dmon` fails to set watches.
+DCGM_FIELDS = (252, 203, 1002, 1009, 1010, 1011, 1012)
+_DCGM_RATES = ("sm_active", "pcie_tx", "pcie_rx", "nvlink_tx", "nvlink_rx")
 SAMPLE_MS = 1000
-PHASES = ("data_loading", "forward_backward", "communication")
+# Under DDP and FSDP the gradient all-reduce runs inside backward, so no step phase isolates
+# communication: forward_backward holds compute plus the exposed part of it. See
+# `communication_terms` for how to separate the two.
+PHASES = ("data_loading", "forward_backward", "optimizer")
 
 
 def sampler_command(sample_ms: int = SAMPLE_MS) -> list[str]:
@@ -31,9 +38,23 @@ def sampler_command(sample_ms: int = SAMPLE_MS) -> list[str]:
 
 @dataclass
 class GpuSample:
+    """One reading for one GPU. Rate fields are None when the sampler does not report them."""
+
     gpu: int
     memory_mib: float
     utilization: float
+    sm_active: float | None = None
+    pcie_tx: float | None = None
+    pcie_rx: float | None = None
+    nvlink_tx: float | None = None
+    nvlink_rx: float | None = None
+
+
+def _number(text: str) -> float | None:
+    try:
+        return float(text)
+    except ValueError:  # DCGM prints N/A for fields a GPU does not support
+        return None
 
 
 def parse_nvidia_smi(line: str) -> GpuSample | None:
@@ -44,18 +65,32 @@ def parse_nvidia_smi(line: str) -> GpuSample | None:
 
 
 def parse_dcgm(line: str) -> GpuSample | None:
-    """One `dcgmi dmon` row: 'GPU 0  <fb used> <gpu util> ...'. Headers return None."""
+    """One `dcgmi dmon` row: 'GPU 0  <fb used> <gpu util> <sm active> ...'. Headers return None.
+
+    Columns follow DCGM_FIELDS; a row with fewer columns leaves the missing rates as None.
+    """
     parts = line.split()
     if len(parts) < 4 or parts[0] != "GPU" or not parts[1].isdigit():
         return None
-    return GpuSample(int(parts[1]), float(parts[2]), float(parts[3]))
+    memory, utilization = _number(parts[2]), _number(parts[3])
+    if memory is None or utilization is None:
+        return None
+    rates = {name: _number(value) for name, value in zip(_DCGM_RATES, parts[4:], strict=False)}
+    return GpuSample(int(parts[1]), memory, utilization, **rates)
 
 
 class GpuSampler:
-    """Background sampler with a process lifetime around the measured window."""
+    """Background sampler with a process lifetime around the measured window.
 
-    def __init__(self, output: Path, sample_ms: int = SAMPLE_MS):
+    The sampler sees every GPU on the node. ``devices`` lists the physical indices the job
+    uses (the values given to CUDA_VISIBLE_DEVICES); readings for other GPUs are ignored, so
+    runs sharing a node by whole GPUs do not report each other's memory.
+    """
+
+    def __init__(self, output: Path, sample_ms: int = SAMPLE_MS,
+                 devices: Sequence[int] | None = None):
         self.output, self.sample_ms = Path(output), sample_ms
+        self.devices = None if devices is None else frozenset(devices)
         self._process: subprocess.Popen | None = None
         self._handle = None
 
@@ -70,28 +105,46 @@ class GpuSampler:
         self._process.wait(timeout=10)
         self._handle.close()
 
-    def peak_memory_bytes(self) -> float:
-        peak = 0.0
+    def samples(self) -> list[GpuSample]:
+        """Readings for the job's GPUs, in file order."""
+        found = []
         with open(self.output) as handle:
             for line in handle:
                 sample = parse_dcgm(line) or parse_nvidia_smi(line)
-                if sample is not None:
-                    peak = max(peak, sample.memory_mib * 1024.0**2)
-        return peak
+                if sample is not None and (self.devices is None or sample.gpu in self.devices):
+                    found.append(sample)
+        return found
+
+    def peak_memory_bytes(self) -> float:
+        """Largest memory used on any one of the job's GPUs, CUDA context and NCCL included."""
+        return max((s.memory_mib * 1024.0**2 for s in self.samples()), default=0.0)
+
+    def peaks(self) -> dict[str, float]:
+        """Per-field maximum over the job's GPUs; fields the sampler never reported are left out."""
+        result: dict[str, float] = {}
+        for sample in self.samples():
+            for name in ("memory_mib", "utilization", *_DCGM_RATES):
+                value = getattr(sample, name)
+                if value is not None:
+                    result[name] = max(result.get(name, value), value)
+        return result
 
 
 @dataclass
 class StepRecorder:
     """Per-step time split by phase, plus allocator peaks, for step-limited profiling runs.
 
-    Mark phases from the training loop:
+    Mark phases from the training loop, synchronizing CUDA at the end of each so the time lands
+    in the phase that caused it:
 
         with recorder.step() as step:
             with step.phase("data_loading"): batch = next(loader)
             with step.phase("forward_backward"): loss = model(batch); loss.backward()
-            with step.phase("communication"): optimizer.step()
+            with step.phase("optimizer"): optimizer.step(); optimizer.zero_grad()
 
     The first ``warmup`` steps are discarded. Runs execute 10 warmup plus 50 measured steps.
+    For communication, record a second set of steps under ``model.no_sync()`` and pass both
+    summaries to `communication_terms`.
     """
 
     warmup: int = 10
@@ -162,6 +215,56 @@ def _allocator() -> dict[str, float]:
     return {
         "allocated": float(torch.cuda.max_memory_allocated()),
         "reserved": float(torch.cuda.max_memory_reserved()),
+    }
+
+
+def time_allreduce(numel: int, dtype=None, repeats: int = 20, warmup: int = 5) -> float:
+    """Seconds for one all-reduce of ``numel`` elements across the process group, run alone.
+
+    With ``numel`` the model's gradient count this is the communication a step would cost
+    with no overlap. DDP reduces in buckets of about 25 MB, so this single call runs slightly
+    faster than the bucketed total. Every rank must call it.
+    """
+    import torch
+    import torch.distributed as dist
+
+    buffer = torch.zeros(numel, dtype=dtype or torch.float32, device="cuda")
+    for _ in range(warmup):
+        dist.all_reduce(buffer)
+    torch.cuda.synchronize()
+    dist.barrier()
+    started = time.perf_counter()
+    for _ in range(repeats):
+        dist.all_reduce(buffer)
+    torch.cuda.synchronize()
+    return (time.perf_counter() - started) / repeats
+
+
+def communication_terms(synced: dict[str, float], compute_only: dict[str, float],
+                        allreduce: float, ddp_overhead: float = 0.0) -> dict[str, float]:
+    """Split communication out of ``forward_backward``.
+
+    ``synced`` and ``compute_only`` are `StepRecorder.summary` results for the same model and
+    batch, the second recorded under ``model.no_sync()``, which skips the all-reduce. Their
+    difference is the communication left exposed after overlap with backward, plus DDP's own
+    per-step work (copying gradients into buckets), which ``no_sync`` also skips. Pass that
+    work as ``ddp_overhead``: the same difference measured on one GPU, where nothing is
+    communicated. On 4x V100 it was 2.8 ms of a 17 ms backward, and did not depend on order.
+
+    ``allreduce`` (from `time_allreduce`) is the communication's full length. ``omega`` is the
+    overlapped share, the model's ω, clipped to [0, 1] because timing noise can push it out.
+
+    Steps under ``no_sync`` leave replicas with different gradients, so take them in a
+    profiling window, not in a run whose model you keep.
+    """
+    difference = synced["forward_backward"] - compute_only["forward_backward"]
+    exposed = max(difference - ddp_overhead, 0.0)
+    omega = 1.0 - exposed / allreduce if allreduce > 0 else 0.0
+    return {
+        "compute": compute_only["forward_backward"],
+        "communication_exposed": exposed,
+        "communication_total": allreduce,
+        "omega": min(max(omega, 0.0), 1.0),
     }
 
 

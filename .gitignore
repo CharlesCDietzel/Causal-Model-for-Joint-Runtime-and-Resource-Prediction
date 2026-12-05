@@ -218,3 +218,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Chameleon / OpenStack credentials
+*openrc*
+*-openrc.sh
+clouds.yaml
+clouds.yml
+secure.yaml
+app-cred-*

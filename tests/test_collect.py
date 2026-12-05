@@ -269,6 +269,84 @@ def test_gpu_sample_parsers():
     assert gpu_metrics.parse_nvidia_smi("index, memory.used, util") is None
     assert gpu_metrics.parse_dcgm("GPU 1  2048  55  0.1  1  2  3").gpu == 1
     assert gpu_metrics.parse_dcgm("#Entity FB_USED") is None
+    assert gpu_metrics.parse_dcgm("ID") is None
+
+
+# Rows as `dcgmi dmon -e 252,203,1002,1009,1010,1011,1012` printed them on a 4x V100 node.
+DCGM_TRACE = """\
+#Entity   252     203     1002     1009         1010         1011           1012
+ID
+GPU 0     4047    99      0.902    279401000    120000000    23900000000    23800000000
+GPU 1     4100    98      0.910    271100000    118000000    23900000000    23900000000
+GPU 2     3000    40      N/A      293700000    110000000    N/A            N/A
+GPU 3     12000   99      0.900    279800000    125000000    23900000000    23900000000
+"""
+
+
+def test_dcgm_rows_keep_every_rate():
+    sample = gpu_metrics.parse_dcgm(DCGM_TRACE.splitlines()[2])
+    assert (sample.gpu, sample.memory_mib, sample.utilization) == (0, 4047.0, 99.0)
+    assert sample.sm_active == pytest.approx(0.902)
+    assert (sample.pcie_tx, sample.pcie_rx) == (279401000.0, 120000000.0)
+    assert (sample.nvlink_tx, sample.nvlink_rx) == (23.9e9, 23.8e9)
+
+
+def test_dcgm_not_available_fields_become_none():
+    sample = gpu_metrics.parse_dcgm(DCGM_TRACE.splitlines()[4])
+    assert sample.sm_active is None and sample.nvlink_tx is None
+    assert sample.pcie_tx == 293700000.0
+
+
+def test_sampler_counts_only_the_jobs_gpus(tmp_path):
+    trace = tmp_path / "dcgm.txt"
+    trace.write_text(DCGM_TRACE)
+    everything = gpu_metrics.GpuSampler(trace)
+    job = gpu_metrics.GpuSampler(trace, devices=[0, 1])
+    assert everything.peak_memory_bytes() == 12000 * MiB  # GPU 3 belongs to another run
+    assert job.peak_memory_bytes() == 4100 * MiB
+    assert len(job.samples()) == 2
+    peaks = job.peaks()
+    assert peaks["nvlink_rx"] == 23.9e9 and peaks["pcie_tx"] == 279401000.0
+    assert peaks["sm_active"] == pytest.approx(0.910)
+
+
+def test_nvidia_smi_peaks_have_no_rates(tmp_path):
+    trace = tmp_path / "smi.txt"
+    trace.write_text("0, 1024, 87\n1, 2048, 10\n")
+    assert gpu_metrics.GpuSampler(trace).peaks() == {"memory_mib": 2048.0, "utilization": 87.0}
+
+
+def test_communication_is_split_from_backward():
+    synced = {"forward_backward": 0.025}
+    compute_only = {"forward_backward": 0.017}
+    terms = gpu_metrics.communication_terms(synced, compute_only, allreduce=0.020)
+    assert terms["compute"] == 0.017
+    assert terms["communication_exposed"] == pytest.approx(0.008)
+    assert terms["omega"] == pytest.approx(0.6)
+
+
+def test_ddp_overhead_is_not_counted_as_communication():
+    # Timings from 4x V100: no_sync is 2.8 ms faster even on one GPU, where nothing is sent.
+    one = gpu_metrics.communication_terms({"forward_backward": 0.01692},
+                                          {"forward_backward": 0.01413}, allreduce=0.0)
+    overhead = one["communication_exposed"]
+    two = gpu_metrics.communication_terms({"forward_backward": 0.02502},
+                                          {"forward_backward": 0.01416}, allreduce=0.0133,
+                                          ddp_overhead=overhead)
+    assert two["communication_exposed"] == pytest.approx(0.00807, abs=1e-5)
+    assert two["omega"] == pytest.approx(1 - 0.00807 / 0.0133, abs=1e-3)
+
+
+def test_overlap_share_stays_in_range():
+    faster = gpu_metrics.communication_terms({"forward_backward": 0.016},
+                                             {"forward_backward": 0.017}, allreduce=0.02)
+    assert faster["communication_exposed"] == 0.0 and faster["omega"] == 1.0
+    longer = gpu_metrics.communication_terms({"forward_backward": 0.05},
+                                             {"forward_backward": 0.01}, allreduce=0.02)
+    assert longer["omega"] == 0.0
+    single = gpu_metrics.communication_terms({"forward_backward": 0.01},
+                                             {"forward_backward": 0.01}, allreduce=0.0)
+    assert single["omega"] == 0.0
 
 
 def test_step_recorder_discards_warmup():
