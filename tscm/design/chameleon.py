@@ -125,6 +125,21 @@ def su_rate(gpu_count: int) -> float:
 # Cluster: SSH and file copies through the head node.
 
 
+class RemoteCommandError(subprocess.CalledProcessError):
+    """A command that failed on a node, shown with its host and the end of its output."""
+
+    def __init__(self, returncode, cmd, output=None, stderr=None, host: str = ""):
+        super().__init__(returncode, cmd, output, stderr)
+        self.host = host
+
+    def __str__(self) -> str:
+        command = self.cmd[-1] if isinstance(self.cmd, list) else str(self.cmd)
+        first = command.strip().splitlines()[0] if command.strip() else ""
+        shown = "\n".join(part for part in (self.stderr, self.output) if part)[-2000:]
+        return (f"exit {self.returncode} on {self.host}: {first[:200]}"
+                + (f"\n--- remote output (end) ---\n{shown}" if shown else ""))
+
+
 @dataclass
 class Cluster:
     """A provisioned lease. ``hosts`` are private addresses, the head first.
@@ -148,22 +163,33 @@ class Cluster:
     started: float = field(default_factory=time.time)
     hours: float = 0.0
     released_su: float | None = None
+    lease_id: str = ""
+
+    def __post_init__(self) -> None:
+        # Kept apart from the lease object: python-chi sets Lease.id to None on delete.
+        if not self.lease_id:
+            self.lease_id = str(getattr(self.lease, "id", "") or "")
 
     @property
     def head(self) -> str:
         return self.hosts[0]
 
     @property
-    def lease_id(self) -> str:
-        return str(getattr(self.lease, "id", "") or "")
-
-    @property
     def deadline(self) -> float | None:
         """When the lease ends, in time.time() seconds, if its length is known."""
         return self.started + self.hours * 3600.0 if self.hours else None
 
+    @property
+    def known_hosts_file(self) -> Path:
+        """Host keys for this lease only: a new lease's servers have new keys, often behind
+        the same floating IP, so a file shared between leases would refuse them."""
+        if self.known_hosts:
+            return Path(self.known_hosts)
+        lease = self.lease_id or f"{int(self.started)}"
+        return Path.home() / ".ssh" / f"known_hosts_tscm_{self.name}_{lease}"
+
     def _options(self) -> list[str]:
-        known = self.known_hosts or str(Path.home() / ".ssh" / f"known_hosts_tscm_{self.name}")
+        known = self.known_hosts_file
         return ["-i", self.key_file, "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known}",
                 "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30"]
@@ -184,8 +210,13 @@ class Cluster:
 
     def run(self, host: str, command: str, check: bool = True,
             timeout: float | None = None) -> subprocess.CompletedProcess:
-        return self.runner([*self.ssh_command(host), command], capture_output=True, text=True,
-                           check=check, timeout=timeout)
+        """Run ``command`` on ``host``. With ``check``, a failure raises `RemoteCommandError`."""
+        argv = [*self.ssh_command(host), command]
+        result = self.runner(argv, capture_output=True, text=True, check=False, timeout=timeout)
+        if check and result.returncode != 0:
+            raise RemoteCommandError(result.returncode, argv, result.stdout, result.stderr,
+                                     host=host)
+        return result
 
     def run_all(self, command: str, check: bool = True) -> list[subprocess.CompletedProcess]:
         """Run on every node at once; results in host order."""
@@ -220,9 +251,11 @@ class Cluster:
         """Bare-metal servers report ACTIVE before sshd is up; poll each node until it answers."""
         give_up = time.time() + timeout
         for host in self.hosts:
-            while self.run(host, "true", check=False).returncode != 0:
+            while (attempt := self.run(host, "true", check=False)).returncode != 0:
                 if time.time() > give_up:
-                    raise TimeoutError(f"no SSH to {host} after {timeout:.0f} s")
+                    last = (attempt.stderr or "").strip().splitlines()
+                    raise TimeoutError(f"no SSH to {host} after {timeout:.0f} s"
+                                       + (f"; last error: {last[-1]}" if last else ""))
                 time.sleep(interval)
 
     def connect_nodes(self) -> None:
@@ -253,11 +286,24 @@ class Cluster:
             return self.released_su
         if self.lease is not None:
             release_lease(self.lease)
+        if not self.known_hosts:  # our own per-lease file; its servers are gone
+            self.known_hosts_file.unlink(missing_ok=True)
         hours = (time.time() - self.started) / 3600.0
         self.released_su = len(self.hosts) * hours * self.rate
         if budget is not None:
             budget.charge(self.lease_id or self.name, self.released_su)
         return self.released_su
+
+
+def _server_fault(server) -> str:
+    """Nova's fault message for a server in ERROR, or "" if there is none to read."""
+    try:
+        from chi.clients import nova
+
+        fault = getattr(nova().servers.get(server.id), "fault", None) or {}
+        return str(fault.get("message", ""))[:300]
+    except Exception:  # noqa: BLE001 - diagnostics only, never the reason to fail
+        return ""
 
 
 def _server_address(server, kind: str) -> str:
@@ -283,14 +329,21 @@ def provision(
     rate: float | None = None,
     runner: Runner = subprocess.run,
     ssh_timeout: float = 900.0,
+    launch_attempts: int = 3,
+    retry_wait: float = 300.0,
 ) -> Cluster:
     """Reserve ``nodes`` nodes and return them as a reachable `Cluster`.
 
     Launches one bare-metal server per node with ``image`` (CC-Ubuntu24.04, or its CUDA
     variant when ``gpus`` > 0) and SSH key ``key_name``, which must exist at ``site``;
     ``key_file`` is its private key here. ``floating_ip`` reuses an address already
-    allocated to the project; without one, a free address is allocated. If any step fails,
-    the lease is deleted before the error propagates, so a failed launch stops costing SUs.
+    allocated to the project; without one, a free address is allocated.
+
+    A launch can fail transiently, for instance on a node still being cleaned after its
+    previous server: a server that lands in ERROR is deleted and launched again after
+    ``retry_wait`` seconds, up to ``launch_attempts`` launches per node. If any step still
+    fails, the lease is deleted before the error propagates, so a failed launch stops
+    costing SUs; the error names nova's fault message and the physical nodes used.
     """
     use_site(site)
     reservation = create_lease(name, node_type, nodes, hours)
@@ -299,18 +352,29 @@ def provision(
         from chi import server
 
         reservation_id = reservation.node_reservations[0]["id"]
-        servers = [
-            server.Server(f"{name}-{i}", reservation_id=reservation_id,
-                          image_name=image or (GPU_IMAGE if gpus else CPU_IMAGE),
-                          key_name=key_name)
-            for i in range(nodes)
-        ]
-        for s in servers:
-            s.submit(wait_for_active=False, show=None, idempotent=True)
-        for s in servers:
-            s.wait(show=None)  # returns, without raising, if the server lands in ERROR
-            if s.status != "ACTIVE":
-                raise RuntimeError(f"server {s.name} ended in status {s.status}")
+
+        def launch(server_name: str):
+            launched = server.Server(server_name, reservation_id=reservation_id,
+                                     image_name=image or (GPU_IMAGE if gpus else CPU_IMAGE),
+                                     key_name=key_name)
+            launched.submit(wait_for_active=False, show=None, idempotent=True)
+            return launched
+
+        servers = [launch(f"{name}-{i}") for i in range(nodes)]
+        for i in range(nodes):
+            for attempt in range(1, launch_attempts + 1):
+                servers[i].wait(show=None)  # returns, without raising, on ERROR
+                if servers[i].status == "ACTIVE":
+                    break
+                fault = _server_fault(servers[i])
+                if attempt == launch_attempts:
+                    raise RuntimeError(f"server {servers[i].name} ended in status "
+                                       f"{servers[i].status} after {attempt} launches: {fault}")
+                print(f"server {servers[i].name} in {servers[i].status} ({fault}); "
+                      f"relaunching in {retry_wait:.0f} s", flush=True)
+                servers[i].delete(idempotent=True, delete_ips=False)  # keep the floating IP
+                time.sleep(retry_wait)
+                servers[i] = launch(f"{name}-{i}-retry{attempt}")
         servers[0].associate_floating_ip(floating_ip)
         cluster = Cluster(
             name=name, node_type=node_type, rate=rate if rate is not None else su_rate(gpus),
@@ -320,7 +384,11 @@ def provision(
         cluster.wait_for_ssh(ssh_timeout)
         cluster.connect_nodes()
         return cluster
-    except BaseException:
+    except BaseException as error:
+        launched = [f"{s.name} on {getattr(s, 'hypervisor_hostname', None) or '?'}"
+                    for s in locals().get("servers", [])]
+        if launched:  # which physical nodes, to spot one that keeps failing
+            error.add_note("servers: " + ", ".join(launched))
         release_lease(reservation)
         raise
 
@@ -632,23 +700,37 @@ def gpu_visible_devices(indices: Sequence[int]) -> str:
 def calibration_script(peer: str | None) -> str:
     """Measure the physical quantities the model reads. Without a peer, skip the network.
 
-    The peer must be running an iperf3 server (`iperf3_server_command`).
+    The peer must be running an iperf3 server (`iperf3_server_command`). A disk or network
+    test that fails prints ``disk_error=`` or ``net_error=`` with the start of its error
+    output instead, so one failed tool leaves the other measurements usable.
     """
+    fio = (f"fio --name=tscm --filename=$HOME/tscm-fio.tmp --rw=write --bs=1M --size=4G "
+           f"--direct=1 --ioengine=libaio --runtime={CALIBRATION_FIO_SECONDS} --time_based "
+           "--output-format=terse --terse-version=3 --output=$HOME/tscm-fio.out")
     lines = [
         "#!/usr/bin/env bash",
-        "set -euo pipefail",
+        "set -uo pipefail",
         'echo "cores=$(nproc)"',
         "echo \"memory_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)\"",
-        f"fio --name=tscm --rw=write --bs=1M --size=4G --direct=1 --ioengine=libaio "
-        f"--runtime={CALIBRATION_FIO_SECONDS} --time_based --output-format=terse "
-        "--terse-version=3 | awk -F';' '{print \"disk_write_kib_s=\" $48}'",
-        "rm -f tscm.0.0",
+        f"if {fio} 2>$HOME/tscm-fio.err; then",
+        "  awk -F';' 'NF > 48 {print \"disk_write_kib_s=\" $48}' $HOME/tscm-fio.out",
+        "else",
+        "  echo \"disk_error=$(cat $HOME/tscm-fio.err $HOME/tscm-fio.out 2>/dev/null "
+        "| head -c 300 | tr '\\n' ' ')\"",
+        "fi",
+        "rm -f $HOME/tscm-fio.tmp $HOME/tscm-fio.out $HOME/tscm-fio.err",
     ]
     if peer is not None:
-        lines.append(
-            f"iperf3 -c {peer} -t {CALIBRATION_IPERF_SECONDS} -J | python3 -c \"import json,sys; "
-            "d=json.load(sys.stdin); print('net_bits_s=%d' % "
-            "d['end']['sum_received']['bits_per_second'])\"")
+        lines += [
+            f"if iperf3 -c {peer} -t {CALIBRATION_IPERF_SECONDS} -J > $HOME/tscm-iperf.json; then",
+            "  python3 -c \"import json,sys; d=json.load(open(sys.argv[1])); "
+            "print('net_bits_s=%d' % d['end']['sum_received']['bits_per_second'])\" "
+            "$HOME/tscm-iperf.json",
+            "else",
+            "  echo \"net_error=$(head -c 300 $HOME/tscm-iperf.json | tr '\\n' ' ')\"",
+            "fi",
+            "rm -f $HOME/tscm-iperf.json",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -659,25 +741,33 @@ def iperf3_server_command() -> str:
 
 @dataclass(frozen=True)
 class Calibration:
+    """Measured machine quantities. A None bandwidth was not measured; ``errors`` says why."""
+
     cores: int
     memory_bytes: float
-    disk_bytes_s: float
+    disk_bytes_s: float | None
     net_bytes_s: float | None = None
+    errors: str = ""
 
 
 def parse_calibration(output: str) -> Calibration:
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    net = values.get("net_bits_s")
+    disk, net = values.get("disk_write_kib_s", "").strip(), values.get("net_bits_s")
+    errors = "; ".join(f"{key}: {values[key].strip()}" for key in ("disk_error", "net_error")
+                       if key in values)
     return Calibration(
         cores=int(values["cores"]),
         memory_bytes=float(values["memory_kib"]) * 1024.0,
-        disk_bytes_s=float(values["disk_write_kib_s"]) * 1024.0,
+        disk_bytes_s=float(disk) * 1024.0 if disk else None,
         net_bytes_s=float(net) / 8.0 if net is not None else None,
+        errors=errors,
     )
 
 
 def machine_from_calibration(name: str, result: Calibration, gpus: int = 0,
                              rate: float | None = None) -> Machine:
+    if result.disk_bytes_s is None:
+        raise ValueError(f"{name} has no disk bandwidth ({result.errors or 'not measured'})")
     if result.net_bytes_s is None:
         raise ValueError(f"{name} has no network bandwidth: calibrate with two or more nodes")
     return Machine(name, result.cores, result.memory_bytes, result.disk_bytes_s,
@@ -736,6 +826,8 @@ class NodeTypeCalibration:
 
     def complete_for(self, hosts: int) -> bool:
         """Whether a cluster of ``hosts`` nodes could add nothing to this calibration."""
+        if self.machine.disk_bytes_s is None:
+            return False
         if hosts < 2:
             return True
         across = not self.gpus or any(m > 1 for _, m in self.bus)
@@ -827,6 +919,7 @@ class BatchResult:
     calibration: NodeTypeCalibration | None
     su: float
     lease_id: str
+    calibration_error: str = ""
 
 
 def execute_batch(
@@ -871,11 +964,16 @@ def execute_batch(
     try:
         prepare_nodes(cluster, repo, gpu=gpus > 0, spark=spark, dcgm=dcgm,
                       listener_jar=listener_jar)
-        calibration = calibrate(cluster, calibration_cache) if calibration_cache else None
+        calibration, calibration_error = None, ""
+        if calibration_cache:
+            try:
+                calibration = calibrate(cluster, calibration_cache)
+            except (subprocess.SubprocessError, ValueError, StopIteration) as error:
+                calibration_error = str(error)  # the runs do not depend on it
         records = run_batch(plan, cluster, commands, results_dir)
     finally:
         su = cluster.release(budget)
-    return BatchResult(records, calibration, su, cluster.lease_id)
+    return BatchResult(records, calibration, su, cluster.lease_id, calibration_error)
 
 
 # Run on a node by `allreduce_command`.

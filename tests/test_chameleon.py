@@ -93,7 +93,8 @@ def test_release_charges_the_budget_once(fake_cloud):
 
 @pytest.fixture
 def fake_cloud(monkeypatch):
-    state = {"servers": [], "deleted": False, "status": "ACTIVE"}
+    state = {"servers": [], "deleted": False, "status": "ACTIVE", "statuses": [],
+             "server_deletes": []}
 
     class Lease:
         def __init__(self, name, duration=None):
@@ -106,8 +107,9 @@ def fake_cloud(monkeypatch):
         def submit(self, wait_for_active=True, idempotent=False):
             state["lease"] = self
 
-        def delete(self):
+        def delete(self):  # like python-chi, which clears the id
             state["deleted"] = True
+            self.id = None
 
     class Server:
         def __init__(self, name, reservation_id=None, image_name=None, key_name=None):
@@ -121,11 +123,15 @@ def fake_cloud(monkeypatch):
             pass
 
         def wait(self, show=None):
-            pass
+            self.hypervisor_hostname = "node-a"
+            self._status = state["statuses"].pop(0) if state["statuses"] else state["status"]
 
         @property
         def status(self):
-            return state["status"]
+            return getattr(self, "_status", state["status"])
+
+        def delete(self, idempotent=False, delete_ips=True):
+            state["server_deletes"].append((self.name, delete_ips))
 
         def associate_floating_ip(self, fip=None):
             state["fip"] = (self.name, fip)
@@ -170,15 +176,33 @@ def test_provision_allocates_an_address_when_none_is_given(fake_cloud):
 
 def test_failed_server_releases_the_lease(fake_cloud):
     fake_cloud["status"] = "ERROR"
-    with pytest.raises(RuntimeError, match="ERROR"):
-        provision(FakeShell())
+    with pytest.raises(RuntimeError, match="ERROR after 3 launches"):
+        provision(FakeShell(), nodes=1, retry_wait=0)
     assert fake_cloud["deleted"]
+    assert len(fake_cloud["servers"]) == 3  # the first launch and two relaunches
 
 
-def test_unreachable_nodes_release_the_lease(fake_cloud):
-    with pytest.raises(TimeoutError, match="no SSH"):
-        provision(FakeShell(lambda argv: (255, "")), ssh_timeout=0)
+def test_a_server_in_error_is_relaunched_keeping_the_floating_ip(fake_cloud):
+    fake_cloud["statuses"] = ["ERROR"]  # the first launch fails, then all succeed
+    c = provision(FakeShell(), nodes=2, retry_wait=0, floating_ip=FIP)
+    assert [s.name for s in fake_cloud["servers"]] == ["b1-0", "b1-1", "b1-0-retry1"]
+    assert fake_cloud["server_deletes"] == [("b1-0", False)]  # delete_ips=False
+    assert fake_cloud["fip"] == ("b1-0-retry1", FIP) and len(c.hosts) == 2
+    assert not fake_cloud["deleted"]
+
+
+class FailingSsh(FakeShell):
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        return subprocess.CompletedProcess(argv, 255, "", "ssh: connect to host 192.5.86.166 "
+                                           "port 22: No route to host\n")
+
+
+def test_unreachable_nodes_release_the_lease_and_say_why(fake_cloud):
+    with pytest.raises(TimeoutError, match="No route to host") as caught:
+        provision(FailingSsh(), ssh_timeout=0)
     assert fake_cloud["deleted"]
+    assert "servers: b1-0 on node-a, b1-1 on node-a" in caught.value.__notes__
 
 
 def test_dcgm_is_installed_only_when_asked():
@@ -430,3 +454,69 @@ def test_allreduce_command_passes_an_integer_size():
     assert command.endswith(f"--bytes {512 * 2**20}") and "--nproc_per_node=4" in command
     across = chameleon.allreduce_command(4, nnodes=2, node_rank=1, master=HEAD)
     assert f"--nnodes=2 --node_rank=1 --master_addr={HEAD}" in across
+
+
+# Lessons from the first real batch: fio failed during calibration, and the error hid why.
+
+
+def test_remote_failures_show_the_host_and_remote_output():
+    shell = FakeShell(lambda argv: (1, "partial output"))
+    c = cluster(shell)
+    with pytest.raises(chameleon.RemoteCommandError) as caught:
+        c.run(WORKER, "fio --name=tscm\nmore lines")
+    message = str(caught.value)
+    assert f"on {WORKER}" in message and "fio --name=tscm" in message
+    assert "partial output" in message and "more lines" not in message
+    assert isinstance(caught.value, subprocess.CalledProcessError)
+
+
+def test_a_failed_disk_test_leaves_the_calibration_incomplete():
+    output = "cores=80\nmemory_kib=131072000\ndisk_error=fio: error=Invalid argument \n"
+    result = chameleon.parse_calibration(output)
+    assert result.disk_bytes_s is None and "Invalid argument" in result.errors
+    record = chameleon.NodeTypeCalibration("gpu_v100", result, 4, {(2, 1): 4e10}, "now")
+    assert not record.complete_for(1)  # measured again on the next lease
+    with pytest.raises(ValueError, match="no disk bandwidth"):
+        record.to_machine()
+    again = chameleon.NodeTypeCalibration.from_json(json.loads(json.dumps(record.to_json())))
+    assert again.machine.errors == result.errors and again.bus == {(2, 1): 4e10}
+
+
+def test_calibration_script_reports_tool_failures_instead_of_stopping():
+    script = chameleon.calibration_script("10.0.0.2")
+    assert "set -e" not in script and "disk_error=" in script and "net_error=" in script
+
+
+def test_a_failed_calibration_does_not_stop_the_runs(fake_cloud, tmp_path):
+    log = {}
+
+    def respond(argv):
+        if argv[0] == "ssh" and "tscm-fio.tmp" in argv[-1]:  # the benchmark, not apt
+            return 1, ""
+        if argv[0] == "ssh" and "nvidia-smi -L" in argv[-1]:
+            return 0, "4\n"
+        return timed_shell(log).respond(argv)
+
+    plan = BatchPlan("gpu_v100", 1, 2.0, [slot("a", (0,), 0.0, 1.0)])
+    result = chameleon.execute_batch(plan, commands, name="b1", repo=tmp_path,
+                                     results_dir=tmp_path / "out", key_name="k", key_file="/k",
+                                     gpus=4, floating_ip=FIP, runner=FakeShell(respond),
+                                     calibration_cache=tmp_path / "cal.json")
+    assert result.calibration is None and "exit 1" in result.calibration_error
+    assert [r.run_id for r in result.records] == ["a"] and "a" in log
+    assert fake_cloud["deleted"]
+
+
+def test_each_lease_gets_its_own_known_hosts_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(chameleon.Path, "home", lambda: tmp_path)
+    (tmp_path / ".ssh").mkdir()
+    lease = types.SimpleNamespace(id="lease-1")
+    lease.delete = lambda: setattr(lease, "id", None)  # python-chi clears the id on delete
+    first = cluster(FakeShell(), known_hosts=None, lease=lease)
+    second = cluster(FakeShell(), known_hosts=None, lease=types.SimpleNamespace(id="lease-2"))
+    assert first.known_hosts_file != second.known_hosts_file
+    assert f"UserKnownHostsFile={first.known_hosts_file}" in first.ssh_command(HEAD)
+    first.known_hosts_file.write_text("192.5.86.166 ssh-ed25519 OLDKEY\n")
+    path = first.known_hosts_file
+    first.release()
+    assert not path.exists() and first.lease_id == "lease-1"

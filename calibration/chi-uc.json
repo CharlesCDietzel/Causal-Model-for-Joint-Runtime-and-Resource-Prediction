@@ -1,0 +1,18 @@
+{
+  "gpu_v100": {
+    "bus": {
+      "2,1": 38998846885.6639,
+      "4,1": 117471945534.7821
+    },
+    "gpus": 4,
+    "machine": {
+      "cores": 80,
+      "disk_bytes_s": 113991680.0,
+      "errors": "",
+      "memory_bytes": 134752808960.0,
+      "net_bytes_s": null
+    },
+    "measured_at": "2026-12-05T12:32:16+00:00",
+    "node_type": "gpu_v100"
+  }
+}

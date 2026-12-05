@@ -32,6 +32,7 @@ The Scala listener builds separately; see
 | `tscm/query/` | Monte Carlo forward pass, the supported queries, extrapolation guards |
 | `tscm/eval/` | Splits, baselines, metrics and ablations |
 | `tscm/simulate.py` | Synthetic cluster with known parameters, for tests and the example |
+| `calibration/` | Measured Chameleon node types, one file per site; pass as `execute_batch(calibration_cache=...)` |
 
 ## Where the code differs from ARCHITECTURE.md
 
