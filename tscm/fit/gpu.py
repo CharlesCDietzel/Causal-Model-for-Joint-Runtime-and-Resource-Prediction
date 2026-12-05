@@ -18,6 +18,7 @@ from scipy.optimize import least_squares, nnls
 
 from tscm.mechanisms import gpu
 from tscm.mechanisms.gpu import GpuConfig
+from tscm.query import guards
 
 FREE_STEP_PARAMS = ("theta_0", "theta_c", "theta_d", "theta_a", "theta_l")
 
@@ -172,8 +173,13 @@ def fit_gpu_bayes(
                         {"divergences": int(np.sum(mcmc.get_extra_fields()["diverging"]))})
 
 
-def predict_gpu(post: GpuPosterior, cfg: GpuConfig, n_samples: int = 1000, seed: int = 0) -> dict:
-    """Step time, job runtime, peak and required GPU memory, utilization and OOM risk."""
+def predict_gpu(post: GpuPosterior, cfg: GpuConfig, n_samples: int = 1000, seed: int = 0,
+                support: guards.GpuSupport | None = None) -> dict:
+    """Step time, job runtime, peak and required GPU memory, utilization and OOM risk.
+
+    ``flags`` lists the extrapolation guards that apply (`guards.check_gpu`); pass the
+    profiled layouts as ``support`` to also flag GPU counts beyond the training runs.
+    """
     rng = np.random.default_rng(seed)
     index = rng.integers(0, post.n_draws, n_samples)
     outcomes: dict[str, list[float]] = {
@@ -198,4 +204,5 @@ def predict_gpu(post: GpuPosterior, cfg: GpuConfig, n_samples: int = 1000, seed:
                         "hi": float(high)}
     report["largest_batch"] = gpu.largest_batch(
         cfg, post.point["A"], post.point["G0"], post.point["alpha_ckpt"])
+    report["flags"] = guards.check_gpu(cfg, support)
     return report

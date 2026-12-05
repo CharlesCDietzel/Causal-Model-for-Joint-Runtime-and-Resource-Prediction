@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from tscm.mechanisms.gpu import GpuConfig
 from tscm.model import Config
 
 SIZE_LIMIT = 10.0
@@ -62,6 +63,44 @@ def check(
     if residual_applied is False:
         flags.append(Flag("residual_off",
                           "query is outside the residual learner's range; parametric form only"))
+    return flags
+
+
+@dataclass(frozen=True)
+class GpuSupport:
+    """The (GPUs per machine, machines) layouts the GPU training runs covered."""
+
+    layouts: frozenset[tuple[int, int]]
+
+
+def gpu_support_from_runs(cfgs) -> GpuSupport:
+    return GpuSupport(frozenset((c.n_g, c.m) for c in cfgs))
+
+
+def check_gpu(cfg: GpuConfig, support: GpuSupport | None = None) -> list[Flag]:
+    """Flags for one GPU training configuration.
+
+    ``interconnect_extrapolation``: the all-reduce bandwidth for this GPU count was not
+    measured, so the step time uses the nearest measured count's bandwidth.
+    ``gpu_count_extrapolation``: more GPUs or machines than any profiled run, so the fitted
+    communication terms (θ_a, θ_l, ω) are carried past their data.
+    """
+    flags: list[Flag] = []
+    reason = cfg.interconnect.out_of_range(cfg.n_g, cfg.m)
+    if reason is not None:
+        flags.append(Flag("interconnect_extrapolation",
+                          f"{reason}; calibrate this GPU count on the node type"))
+    if support is not None and support.layouts:
+        most_gpus = max(n_g * m for n_g, m in support.layouts)
+        most_machines = max(m for _, m in support.layouts)
+        if cfg.N > most_gpus:
+            flags.append(Flag("gpu_count_extrapolation",
+                              f"{cfg.N} GPUs is more than the {most_gpus} profiled; "
+                              "low confidence in the communication terms"))
+        elif cfg.m > most_machines:
+            flags.append(Flag("gpu_count_extrapolation",
+                              f"{cfg.m} machines is more than the {most_machines} profiled; "
+                              "low confidence in the communication terms"))
     return flags
 
 

@@ -5,6 +5,7 @@ from tscm.fit import gpu as gpu_fit
 from tscm.mechanisms import gpu
 from tscm.mechanisms.gpu import GpuConfig, Interconnect
 from tscm.model import GiB
+from tscm.query import guards
 
 TWO_LEVEL = Interconnect.two_level(within=16e9, across=1.2e9)
 # Bus bandwidths measured on Chameleon gpu_v100 (4x V100 SXM2, NVLink), December 2026.
@@ -185,7 +186,48 @@ def test_noise_estimate_is_kept():
 def test_bayes_prediction_reports_every_gpu_outcome():
     post = gpu_fit.fit_gpu_bayes(simulated_runs(), num_warmup=150, num_samples=150, num_chains=2)
     report = gpu_fit.predict_gpu(post, config(b=32, n_g=4, m=2), n_samples=60)
-    assert {"T_step", "T", "G_peak", "G_req", "u_gpu", "P_oom", "largest_batch"} == set(report)
+    assert {"T_step", "T", "G_peak", "G_req", "u_gpu", "P_oom", "largest_batch",
+            "flags"} == set(report)
+    assert report["flags"] == []
     expected = gpu.step_time(config(b=32, n_g=4, m=2), TRUTH)
     assert report["T_step"]["p50"] == pytest.approx(expected, rel=0.15)
     assert report["P_oom"]["p95"] < 0.01
+
+
+# Extrapolation guards for GPU counts.
+
+
+def gpu_flags(support=None, **changes):
+    return {f.code: f.message for f in guards.check_gpu(config(interconnect=V100, **changes),
+                                                        support)}
+
+
+def test_gpu_counts_beyond_the_measured_bandwidths_are_flagged():
+    flags = gpu_flags(n_g=8)
+    assert "interconnect_extrapolation" in flags
+    assert "2-4 GPUs per machine" in flags["interconnect_extrapolation"]
+
+
+def test_unmeasured_machine_counts_are_flagged():
+    flags = gpu_flags(n_g=4, m=2)
+    assert "never measured on 2 machine(s)" in flags["interconnect_extrapolation"]
+
+
+def test_measured_and_interpolated_counts_are_not_flagged():
+    assert gpu_flags(n_g=2) == {} and gpu_flags(n_g=4) == {}
+    assert gpu_flags(n_g=3) == {}  # between 2 and 4, interpolated
+    assert gpu_flags(n_g=1) == {}  # one GPU communicates nothing
+
+
+def test_two_level_tables_are_never_flagged():
+    flags = guards.check_gpu(config(n_g=16, m=8), None)
+    assert flags == []
+
+
+def test_more_gpus_than_profiled_are_flagged():
+    support = guards.gpu_support_from_runs([config(n_g=n) for n in (1, 2, 4)])
+    assert "gpu_count_extrapolation" not in gpu_flags(support, n_g=4)
+    more = gpu_flags(support, n_g=4, m=2)
+    assert "8 GPUs is more than the 4 profiled" in more["gpu_count_extrapolation"]
+    spread = gpu_flags(support, n_g=2, m=2)  # 4 GPUs, as profiled, but over two machines
+    assert "2 machines is more than the 1 profiled" in spread["gpu_count_extrapolation"]

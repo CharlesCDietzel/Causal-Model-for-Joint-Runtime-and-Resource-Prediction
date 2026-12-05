@@ -1,23 +1,53 @@
-"""Chameleon leases via python-chi, and the shell setup each lease partition needs.
+"""Chameleon leases via python-chi, cluster provisioning, the batch runner and calibration.
+
+The steps of one batch, in order (`execute_batch` runs them all and always releases the lease):
+
+1. `provision`: reserve nodes, launch one bare-metal server per node, attach a floating IP to
+   the first (the head), wait for SSH, and let the nodes reach each other (SSH keys and the
+   image's firewalld, which otherwise admits only SSH).
+2. `prepare_nodes`: copy the repository, install packages (fio, iperf3, DCGM on GPU nodes)
+   and `uv sync`.
+3. `calibrate`: on first use of a node type, measure cores, memory, disk and network
+   bandwidth, and on GPU nodes the all-reduce bus bandwidth B_ic(n_g, m). Cached per type.
+4. `run_batch`: run every slot of a `BatchPlan` on its nodes, in planned order per node,
+   concurrently where the plan overlaps them, and copy each run's results back.
+5. `Cluster.release`: delete the lease and charge the SUs actually used to the budget.
 
 python-chi is imported on first use, so tests can put a stand-in in its place. Lease calls
-need a Chameleon project and credentials in the environment.
+need a Chameleon project and credentials in the environment (an application credential's
+RC file). SSH and rsync run as local subprocesses through the head node's floating IP.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import timedelta
+import json
+import shlex
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from tscm.design.packing import CPU_RATE, GPU_RATE, MAX_LEASE_HOURS, BatchPlan
+from tscm.design.packing import CPU_RATE, GPU_RATE, MAX_LEASE_HOURS, BatchPlan, Budget, Slot
+from tscm.mechanisms.gpu import Interconnect
 from tscm.model import GiB, Machine, MiB
 
 CALIBRATION_FIO_SECONDS = 30
 CALIBRATION_IPERF_SECONDS = 15
-
-
 CHI_API_VERSION = "1.0"
+SSH_USER = "cc"
+CPU_IMAGE = "CC-Ubuntu24.04"
+GPU_IMAGE = "CC-Ubuntu24.04-CUDA"  # CC-Ubuntu26.04-CUDA13 failed to boot on gpu_v100
+REMOTE_REPO = "~/tscm"
+REPO_EXCLUDES = (".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
+SETUP_HOURS = 0.75  # boot, package install and calibration, on top of the plan's makespan
+ALLREDUCE_BYTES = 512 * 2**20  # an int: it goes on a command line
+ALLREDUCE_PORT = 29400
+
+Runner = Callable[..., subprocess.CompletedProcess]
 
 
 def _use_chi_api() -> None:
@@ -31,6 +61,14 @@ def _use_chi_api() -> None:
     from chi import context
 
     context.version = CHI_API_VERSION
+
+
+def use_site(site: str) -> None:
+    """Point python-chi at one site, e.g. "CHI@UC". Credentials must be for that site."""
+    _use_chi_api()
+    import chi
+
+    chi.use_site(site)
 
 
 def available_node_types() -> list[str]:
@@ -59,12 +97,388 @@ def create_lease_for(plan: BatchPlan, name: str, wait: bool = True):
 
 
 def release_lease(reservation) -> None:
-    """End the lease as soon as its batch finishes: idle nodes cost as much as busy ones."""
+    """End the lease as soon as its batch finishes: idle nodes cost as much as busy ones.
+
+    Deleting an active lease stops its charges for the remaining time and terminates its
+    servers.
+    """
     reservation.delete()
 
 
 def su_rate(gpu_count: int) -> float:
     return GPU_RATE if gpu_count > 0 else CPU_RATE
+
+
+# Cluster: SSH and file copies through the head node.
+
+
+@dataclass
+class Cluster:
+    """A provisioned lease. ``hosts`` are private addresses, the head first.
+
+    Only the head has a public (floating) IP; the other nodes are reached through it. SSH
+    uses a known_hosts file of its own, because floating IPs are reused across servers and a
+    stale entry in ~/.ssh/known_hosts would refuse the connection.
+    """
+
+    name: str
+    node_type: str
+    rate: float
+    floating_ip: str
+    hosts: list[str]
+    key_file: str
+    lease: object = None
+    servers: list = field(default_factory=list)
+    user: str = SSH_USER
+    known_hosts: str | None = None
+    runner: Runner = subprocess.run
+    started: float = field(default_factory=time.time)
+    hours: float = 0.0
+    released_su: float | None = None
+
+    @property
+    def head(self) -> str:
+        return self.hosts[0]
+
+    @property
+    def lease_id(self) -> str:
+        return str(getattr(self.lease, "id", "") or "")
+
+    @property
+    def deadline(self) -> float | None:
+        """When the lease ends, in time.time() seconds, if its length is known."""
+        return self.started + self.hours * 3600.0 if self.hours else None
+
+    def _options(self) -> list[str]:
+        known = self.known_hosts or str(Path.home() / ".ssh" / f"known_hosts_tscm_{self.name}")
+        return ["-i", self.key_file, "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known}",
+                "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30"]
+
+    def _address(self, host: str) -> str:
+        return self.floating_ip if host == self.head else host
+
+    def _transport(self, host: str) -> list[str]:
+        """The ssh command up to, not including, the destination."""
+        options = self._options()
+        if host == self.head:
+            return ["ssh", *options]
+        jump = shlex.join(["ssh", *options, "-W", "%h:%p", f"{self.user}@{self.floating_ip}"])
+        return ["ssh", *options, "-o", f"ProxyCommand={jump}"]
+
+    def ssh_command(self, host: str) -> list[str]:
+        return [*self._transport(host), f"{self.user}@{self._address(host)}"]
+
+    def run(self, host: str, command: str, check: bool = True,
+            timeout: float | None = None) -> subprocess.CompletedProcess:
+        return self.runner([*self.ssh_command(host), command], capture_output=True, text=True,
+                           check=check, timeout=timeout)
+
+    def run_all(self, command: str, check: bool = True) -> list[subprocess.CompletedProcess]:
+        """Run on every node at once; results in host order."""
+        with ThreadPoolExecutor(max_workers=len(self.hosts)) as pool:
+            return list(pool.map(lambda host: self.run(host, command, check), self.hosts))
+
+    def _rsync(self, host: str, source: str, destination: str, excludes=()) -> None:
+        self.runner(["rsync", "-az", *(f"--exclude={e}" for e in excludes),
+                     "-e", shlex.join(self._transport(host)), source, destination],
+                    capture_output=True, text=True, check=True)
+
+    def push(self, local: str | Path, remote: str, hosts: Sequence[str] | None = None,
+             excludes: Sequence[str] = ()) -> None:
+        """Copy a local directory's contents to ``remote`` on each host."""
+        source = str(local).rstrip("/") + "/"
+        for host in hosts or self.hosts:
+            self._rsync(host, source, f"{self.user}@{self._address(host)}:{remote}", excludes)
+
+    def pull(self, host: str, remote: str, local: str | Path) -> None:
+        """Copy a remote directory's contents into ``local``."""
+        Path(local).mkdir(parents=True, exist_ok=True)
+        self._rsync(host, f"{self.user}@{self._address(host)}:{remote.rstrip('/')}/",
+                    str(local).rstrip("/") + "/")
+
+    def wait_for_ssh(self, timeout: float = 900.0, interval: float = 15.0) -> None:
+        """Bare-metal servers report ACTIVE before sshd is up; poll each node until it answers."""
+        give_up = time.time() + timeout
+        for host in self.hosts:
+            while self.run(host, "true", check=False).returncode != 0:
+                if time.time() > give_up:
+                    raise TimeoutError(f"no SSH to {host} after {timeout:.0f} s")
+                time.sleep(interval)
+
+    def connect_nodes(self) -> None:
+        """Let the nodes reach one another: SSH from the head, and any port between them.
+
+        The head gets a key of its own, trusted by every node including itself (Spark's
+        start scripts SSH to the master too). Chameleon images run firewalld admitting only
+        SSH, which would block Spark, NCCL and iperf3 between nodes, so each node puts the
+        others' private addresses in firewalld's trusted zone for the life of the lease.
+        """
+        key = self.run(self.head, "test -f ~/.ssh/id_cluster || ssh-keygen -q -t ed25519 -N '' "
+                                  "-f ~/.ssh/id_cluster; cat ~/.ssh/id_cluster.pub").stdout.strip()
+        trust = f"grep -qxF {shlex.quote(key)} ~/.ssh/authorized_keys || " \
+                f"echo {shlex.quote(key)} >> ~/.ssh/authorized_keys"
+        config = (f"Host {' '.join(self.hosts)}\n  IdentityFile ~/.ssh/id_cluster\n"
+                  "  StrictHostKeyChecking accept-new\n")
+        self.run(self.head, f"grep -q id_cluster ~/.ssh/config 2>/dev/null || "
+                            f"printf %s {shlex.quote(config)} >> ~/.ssh/config")
+        peers = " ".join(self.hosts)
+        firewall = ("if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state "
+                    f">/dev/null 2>&1; then for peer in {peers}; do sudo firewall-cmd "
+                    "--zone=trusted --add-source=$peer/32 >/dev/null 2>&1 || true; done; fi")
+        self.run_all(f"{trust}; {firewall}")
+
+    def release(self, budget: Budget | None = None) -> float:
+        """Delete the lease and charge the SUs used, from activation to now. Idempotent."""
+        if self.released_su is not None:
+            return self.released_su
+        if self.lease is not None:
+            release_lease(self.lease)
+        hours = (time.time() - self.started) / 3600.0
+        self.released_su = len(self.hosts) * hours * self.rate
+        if budget is not None:
+            budget.charge(self.lease_id or self.name, self.released_su)
+        return self.released_su
+
+
+def _server_address(server, kind: str) -> str:
+    for addresses in server.addresses.values():
+        for address in addresses:
+            if isinstance(address, dict) and address.get("OS-EXT-IPS:type") == kind:
+                return address["addr"]
+    raise RuntimeError(f"server {server.name} has no {kind} address")
+
+
+def provision(
+    name: str,
+    node_type: str,
+    nodes: int,
+    hours: float,
+    *,
+    key_name: str,
+    key_file: str,
+    site: str = "CHI@UC",
+    gpus: int = 0,
+    image: str | None = None,
+    floating_ip: str | None = None,
+    rate: float | None = None,
+    runner: Runner = subprocess.run,
+    ssh_timeout: float = 900.0,
+) -> Cluster:
+    """Reserve ``nodes`` nodes and return them as a reachable `Cluster`.
+
+    Launches one bare-metal server per node with ``image`` (CC-Ubuntu24.04, or its CUDA
+    variant when ``gpus`` > 0) and SSH key ``key_name``, which must exist at ``site``;
+    ``key_file`` is its private key here. ``floating_ip`` reuses an address already
+    allocated to the project; without one, a free address is allocated. If any step fails,
+    the lease is deleted before the error propagates, so a failed launch stops costing SUs.
+    """
+    use_site(site)
+    reservation = create_lease(name, node_type, nodes, hours)
+    started = time.time()
+    try:
+        from chi import server
+
+        reservation_id = reservation.node_reservations[0]["id"]
+        servers = [
+            server.Server(f"{name}-{i}", reservation_id=reservation_id,
+                          image_name=image or (GPU_IMAGE if gpus else CPU_IMAGE),
+                          key_name=key_name)
+            for i in range(nodes)
+        ]
+        for s in servers:
+            s.submit(wait_for_active=False, show=None, idempotent=True)
+        for s in servers:
+            s.wait(show=None)  # returns, without raising, if the server lands in ERROR
+            if s.status != "ACTIVE":
+                raise RuntimeError(f"server {s.name} ended in status {s.status}")
+        servers[0].associate_floating_ip(floating_ip)
+        cluster = Cluster(
+            name=name, node_type=node_type, rate=rate if rate is not None else su_rate(gpus),
+            floating_ip=floating_ip or _server_address(servers[0], "floating"),
+            hosts=[_server_address(s, "fixed") for s in servers], key_file=key_file,
+            lease=reservation, servers=servers, runner=runner, started=started, hours=hours)
+        cluster.wait_for_ssh(ssh_timeout)
+        cluster.connect_nodes()
+        return cluster
+    except BaseException:
+        release_lease(reservation)
+        raise
+
+
+def node_setup_script(gpu: bool, repo: str = REMOTE_REPO) -> str:
+    """Packages and the Python environment a node needs, after the repository is copied.
+
+    DCGM is not on the CUDA images. Its profiling module, a separate package in DCGM 4, is
+    needed for SM activity and the PCIe and NVLink counters. The images' package lists go
+    stale, so `apt-get update` comes first. torch comes from the CUDA 12.6 index pinned in
+    pyproject.toml, which matches the images' driver and still supports the V100.
+    """
+    packages = ["fio", "iperf3"]
+    if gpu:
+        packages += ["datacenter-gpu-manager-4-cuda12",
+                     "datacenter-gpu-manager-4-proprietary-cuda12"]
+    lines = [
+        "set -euo pipefail",
+        "sudo apt-get update -q >/dev/null",
+        f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q {' '.join(packages)} "
+        ">/dev/null",
+    ]
+    if gpu:
+        lines += ["sudo systemctl daemon-reload", "sudo systemctl enable --now nvidia-dcgm"]
+    lines += [
+        "command -v uv >/dev/null || test -x ~/.local/bin/uv || "
+        "curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null",
+        'export PATH="$HOME/.local/bin:$PATH"',
+        f"cd {repo}",
+        "uv sync --extra gpu" if gpu else "uv sync",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def prepare_nodes(cluster: Cluster, repo: str | Path, gpu: bool) -> None:
+    """Copy the repository to every node and run `node_setup_script` on all of them at once."""
+    cluster.push(repo, REMOTE_REPO, excludes=REPO_EXCLUDES)
+    cluster.run_all(f"bash -c {shlex.quote(node_setup_script(gpu))}")
+
+
+# The batch runner.
+
+
+@dataclass(frozen=True)
+class RunCommand:
+    """What one slot runs, on the first of its hosts.
+
+    ``setup`` runs first, for example `spark_partition_script` for the slot's hosts, or
+    `between_runs_script` when the hosts were used by an earlier slot. ``results`` is a
+    remote directory copied back afterwards.
+    """
+
+    command: str
+    results: str
+    setup: str | None = None
+
+
+@dataclass
+class RunRecord:
+    """What happened to one slot. ``returncode`` is None if it timed out or never started."""
+
+    run_id: str
+    job_id: str
+    phase: str
+    lease_id: str
+    hosts: tuple[str, ...]
+    sharing_mode: str
+    co_runners: tuple[str, ...]
+    start_time: float
+    end_time: float
+    returncode: int | None
+    results: str
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    def row_fields(self) -> dict:
+        """Fields for `store.run_row`, which adds the configuration's own columns."""
+        return {
+            "lease_id": self.lease_id,
+            "node_partition": json.dumps(list(self.hosts)),
+            "sharing_mode": self.sharing_mode,
+            "co_runners": json.dumps(list(self.co_runners)),
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "node_seconds": len(self.hosts) * (self.end_time - self.start_time),
+            "phase": self.phase,
+        }
+
+
+def _predecessors(slot: Slot, slots: Sequence[Slot]) -> list[Slot]:
+    """Slots planned to finish on any of this slot's nodes before it starts.
+
+    Slots the plan overlaps on a node (node-shared mode) run at the same time instead.
+    """
+    return [other for other in slots
+            if other is not slot and set(other.nodes) & set(slot.nodes)
+            and other.end <= slot.start]
+
+
+def run_batch(
+    plan: BatchPlan,
+    cluster: Cluster,
+    commands: Callable[[Slot, list[str]], RunCommand],
+    results_dir: str | Path,
+    timeout_factor: float = 3.0,
+    deadline: float | None = None,
+) -> list[RunRecord]:
+    """Run every slot of ``plan`` on ``cluster``, keeping the planned order on each node.
+
+    A slot starts once the slots planned before it on its nodes have finished, so
+    partitioned slots run side by side, back-to-back slots in sequence, and node-shared
+    slots together. ``commands`` turns a slot and its hosts into a `RunCommand`. Each run
+    is limited to ``timeout_factor`` times its predicted P75 duration and to the lease's
+    end (``deadline``, defaulting to the cluster's), enforced on the node with `timeout`.
+    A failed run is recorded and the batch carries on. Results land in
+    ``results_dir/<run_id>``.
+    """
+    if plan.lease_nodes > len(cluster.hosts):
+        raise ValueError(f"plan needs {plan.lease_nodes} nodes, cluster has {len(cluster.hosts)}")
+    deadline = deadline if deadline is not None else cluster.deadline
+    order = sorted(plan.slots, key=lambda s: (s.start, s.run.run_id))
+    finished = {slot.run.run_id: threading.Event() for slot in order}
+    records: dict[str, RunRecord] = {}
+
+    def execute(slot: Slot) -> None:
+        try:
+            for before in _predecessors(slot, order):
+                finished[before.run.run_id].wait()
+            records[slot.run.run_id] = _execute_slot(
+                slot, cluster, commands, Path(results_dir), timeout_factor, deadline)
+        finally:
+            finished[slot.run.run_id].set()
+
+    with ThreadPoolExecutor(max_workers=max(len(order), 1)) as pool:
+        for future in [pool.submit(execute, slot) for slot in order]:
+            future.result()
+    return [records[slot.run.run_id] for slot in order]
+
+
+def _execute_slot(slot, cluster, commands, results_dir, timeout_factor, deadline) -> RunRecord:
+    hosts = [cluster.hosts[i] for i in slot.nodes]
+    spec = commands(slot, hosts)
+    limit = max(slot.run.hours_p75 * 3600.0 * timeout_factor, 60.0)
+    if deadline is not None:
+        limit = min(limit, deadline - time.time() - 300.0)  # leave time to copy results back
+    record = dict(run_id=slot.run.run_id, job_id=slot.run.job_id, phase=slot.run.phase,
+                  lease_id=cluster.lease_id, hosts=tuple(hosts), sharing_mode=slot.mode,
+                  co_runners=tuple(slot.co_runners), results=str(results_dir / slot.run.run_id))
+    started = time.time()
+    if limit <= 0:
+        return RunRecord(**record, start_time=started, end_time=started, returncode=None,
+                         note="not started: the lease ends too soon")
+    returncode, note = None, ""
+    try:
+        if spec.setup:
+            cluster.run(hosts[0], spec.setup, timeout=limit)
+        remote = f"timeout {int(limit)} bash -lc {shlex.quote(spec.command)}"
+        returncode = cluster.run(hosts[0], remote, check=False, timeout=limit + 60).returncode
+        if returncode == 124:
+            returncode, note = None, f"timed out after {limit:.0f} s"
+    except subprocess.TimeoutExpired:
+        note = f"timed out after {limit:.0f} s"
+    except subprocess.CalledProcessError as error:
+        returncode, note = error.returncode, "setup failed: " + (error.stderr or "")[-500:]
+    ended = time.time()
+    try:
+        cluster.pull(hosts[0], spec.results, results_dir / slot.run.run_id)
+    except subprocess.CalledProcessError as error:
+        note = (note + "; " if note else "") + "results not copied: " + (error.stderr or "")[-300:]
+    return RunRecord(**record, start_time=started, end_time=ended, returncode=returncode,
+                     note=note)
+
+
+# Partition setup scripts.
 
 
 def partition_hosts(hosts: Sequence[str], sizes: Sequence[int]) -> list[list[str]]:
@@ -131,19 +545,35 @@ def gpu_visible_devices(indices: Sequence[int]) -> str:
     return "CUDA_VISIBLE_DEVICES=" + ",".join(str(i) for i in indices)
 
 
-def calibration_script(peer: str) -> str:
-    """First use of a node type: measure the physical quantities the model reads."""
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-echo "cores=$(nproc)"
-echo "memory_kib=$(awk '/MemTotal/ {{print $2}}' /proc/meminfo)"
-fio --name=tscm --rw=write --bs=1M --size=4G --direct=1 --ioengine=libaio \\
-    --runtime={CALIBRATION_FIO_SECONDS} --time_based --output-format=terse --terse-version=3 \\
-    | awk -F';' '{{print "disk_write_kib_s=" $48}}'
-iperf3 -c {peer} -t {CALIBRATION_IPERF_SECONDS} -J \\
-    | python3 -c "import json,sys; d=json.load(sys.stdin); \\
-print('net_bits_s=%d' % d['end']['sum_received']['bits_per_second'])"
-"""
+# Calibration: first use of a node type.
+
+
+def calibration_script(peer: str | None) -> str:
+    """Measure the physical quantities the model reads. Without a peer, skip the network.
+
+    The peer must be running an iperf3 server (`iperf3_server_command`).
+    """
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'echo "cores=$(nproc)"',
+        "echo \"memory_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)\"",
+        f"fio --name=tscm --rw=write --bs=1M --size=4G --direct=1 --ioengine=libaio "
+        f"--runtime={CALIBRATION_FIO_SECONDS} --time_based --output-format=terse "
+        "--terse-version=3 | awk -F';' '{print \"disk_write_kib_s=\" $48}'",
+        "rm -f tscm.0.0",
+    ]
+    if peer is not None:
+        lines.append(
+            f"iperf3 -c {peer} -t {CALIBRATION_IPERF_SECONDS} -J | python3 -c \"import json,sys; "
+            "d=json.load(sys.stdin); print('net_bits_s=%d' % "
+            "d['end']['sum_received']['bits_per_second'])\"")
+    return "\n".join(lines) + "\n"
+
+
+def iperf3_server_command() -> str:
+    """A one-shot iperf3 server in the background: it exits after serving one test."""
+    return "iperf3 -s -1 -D"
 
 
 @dataclass(frozen=True)
@@ -151,25 +581,241 @@ class Calibration:
     cores: int
     memory_bytes: float
     disk_bytes_s: float
-    net_bytes_s: float
+    net_bytes_s: float | None = None
 
 
 def parse_calibration(output: str) -> Calibration:
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    net = values.get("net_bits_s")
     return Calibration(
         cores=int(values["cores"]),
         memory_bytes=float(values["memory_kib"]) * 1024.0,
         disk_bytes_s=float(values["disk_write_kib_s"]) * 1024.0,
-        net_bytes_s=float(values["net_bits_s"]) / 8.0,
+        net_bytes_s=float(net) / 8.0 if net is not None else None,
     )
 
 
-def machine_from_calibration(name: str, result: Calibration, gpus: int = 0) -> Machine:
+def machine_from_calibration(name: str, result: Calibration, gpus: int = 0,
+                             rate: float | None = None) -> Machine:
+    if result.net_bytes_s is None:
+        raise ValueError(f"{name} has no network bandwidth: calibrate with two or more nodes")
     return Machine(name, result.cores, result.memory_bytes, result.disk_bytes_s,
-                   result.net_bytes_s, su_rate(gpus))
+                   result.net_bytes_s, rate if rate is not None else su_rate(gpus))
 
 
 def default_executor_layout(machine: Machine, c_e: int = 4) -> dict[str, float]:
     """Executors per machine and memory per executor, leaving 4 GiB for the OS and daemons."""
     e = max(machine.cores // c_e, 1)
     return {"e": e, "c_e": c_e, "M_e": max((machine.memory - 4 * GiB) / e, 512 * MiB)}
+
+
+def gpu_counts(gpus_per_node: int) -> list[int]:
+    """GPU counts within one machine to measure: powers of two from 2, and the full node."""
+    counts, n = [], 2
+    while n < gpus_per_node:
+        counts.append(n)
+        n *= 2
+    return counts + [gpus_per_node] if gpus_per_node >= 2 else counts
+
+
+def allreduce_command(gpus: int, nnodes: int = 1, node_rank: int = 0, master: str | None = None,
+                      size: int = ALLREDUCE_BYTES, repo: str = REMOTE_REPO) -> str:
+    """torchrun the all-reduce benchmark (`_allreduce_main`) with ``gpus`` GPUs on this node."""
+    rendezvous = f"--master_port={ALLREDUCE_PORT}"
+    if nnodes > 1:
+        rendezvous = (f"--nnodes={nnodes} --node_rank={node_rank} --master_addr={master} "
+                      f"--master_port={ALLREDUCE_PORT}")
+    return (f'cd {repo} && export PATH="$HOME/.local/bin:$PATH" && uv run --extra gpu python -m '
+            f"torch.distributed.run --nproc_per_node={gpus} {rendezvous} "
+            f"-m tscm.design.chameleon allreduce --bytes {int(size)}")
+
+
+def parse_allreduce(output: str) -> tuple[tuple[int, int], float]:
+    """((n_g, m), bus bandwidth) from the benchmark's JSON line on rank 0."""
+    line = next(text for text in reversed(output.splitlines()) if text.startswith("{"))
+    result = json.loads(line)
+    return (int(result["n_g"]), int(result["m"])), float(result["bus_bandwidth"])
+
+
+@dataclass
+class NodeTypeCalibration:
+    """Everything measured on first use of a node type. ``bus`` keys are (n_g, m)."""
+
+    node_type: str
+    machine: Calibration
+    gpus: int
+    bus: dict[tuple[int, int], float]
+    measured_at: str
+
+    def to_machine(self, rate: float | None = None) -> Machine:
+        return machine_from_calibration(self.node_type, self.machine, self.gpus, rate)
+
+    def interconnect(self) -> Interconnect | None:
+        return Interconnect.from_measurements(self.bus) if self.bus else None
+
+    def complete_for(self, hosts: int) -> bool:
+        """Whether a cluster of ``hosts`` nodes could add nothing to this calibration."""
+        if hosts < 2:
+            return True
+        across = not self.gpus or any(m > 1 for _, m in self.bus)
+        return self.machine.net_bytes_s is not None and across
+
+    def to_json(self) -> dict:
+        return {"node_type": self.node_type, "machine": vars(self.machine), "gpus": self.gpus,
+                "bus": {f"{n_g},{m}": value for (n_g, m), value in self.bus.items()},
+                "measured_at": self.measured_at}
+
+    @classmethod
+    def from_json(cls, data: Mapping) -> NodeTypeCalibration:
+        bus = {tuple(int(x) for x in key.split(",")): float(value)
+               for key, value in data["bus"].items()}
+        return cls(data["node_type"], Calibration(**data["machine"]), int(data["gpus"]), bus,
+                   data["measured_at"])
+
+
+def load_calibrations(path: str | Path) -> dict[str, NodeTypeCalibration]:
+    path = Path(path)
+    if not path.exists():
+        return {}
+    return {k: NodeTypeCalibration.from_json(v) for k, v in json.loads(path.read_text()).items()}
+
+
+def save_calibration(path: str | Path, calibration: NodeTypeCalibration) -> None:
+    path = Path(path)
+    stored = {k: v.to_json() for k, v in load_calibrations(path).items()}
+    stored[calibration.node_type] = calibration.to_json()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stored, indent=2, sort_keys=True))
+
+
+def measure_machine(cluster: Cluster) -> Calibration:
+    """Cores, memory and disk on the head; network from the head to a second node if any."""
+    peer = cluster.hosts[1] if len(cluster.hosts) > 1 else None
+    if peer is not None:
+        cluster.run(peer, iperf3_server_command())
+    output = cluster.run(cluster.head, f"bash -c {shlex.quote(calibration_script(peer))}").stdout
+    return parse_calibration(output)
+
+
+def measure_interconnect(cluster: Cluster, gpus_per_node: int) -> dict[tuple[int, int], float]:
+    """B_ic at each GPU count within the head, then across the first two nodes."""
+    bus = dict(parse_allreduce(cluster.run(cluster.head, allreduce_command(n)).stdout)
+               for n in gpu_counts(gpus_per_node))
+    if len(cluster.hosts) > 1 and gpus_per_node >= 1:
+        pair = cluster.hosts[:2]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            runs = [pool.submit(cluster.run, host,
+                                allreduce_command(gpus_per_node, 2, rank, cluster.head))
+                    for rank, host in enumerate(pair)]
+            key, value = parse_allreduce(runs[0].result().stdout)
+            runs[1].result()
+        bus[key] = value
+    return bus
+
+
+def calibrate(cluster: Cluster, cache: str | Path | None = None,
+              force: bool = False) -> NodeTypeCalibration:
+    """Measure the node type on first use and cache it; later calls return the cached record.
+
+    A record made on one node lacks network and cross-machine numbers, so it is measured
+    again once a cluster of two or more nodes of the type is available.
+    """
+    cached = load_calibrations(cache).get(cluster.node_type) if cache else None
+    if cached is not None and not force and cached.complete_for(len(cluster.hosts)):
+        return cached
+    listed = cluster.run(cluster.head, "nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true")
+    gpus = int(listed.stdout.strip() or 0)
+    calibration = NodeTypeCalibration(
+        node_type=cluster.node_type,
+        machine=measure_machine(cluster),
+        gpus=gpus,
+        bus=measure_interconnect(cluster, gpus) if gpus else {},
+        measured_at=datetime.now(UTC).isoformat(timespec="seconds"),
+    )
+    if cache:
+        save_calibration(cache, calibration)
+    return calibration
+
+
+# One batch, end to end.
+
+
+@dataclass
+class BatchResult:
+    records: list[RunRecord]
+    calibration: NodeTypeCalibration | None
+    su: float
+    lease_id: str
+
+
+def execute_batch(
+    plan: BatchPlan,
+    commands: Callable[[Slot, list[str]], RunCommand],
+    *,
+    name: str,
+    repo: str | Path,
+    results_dir: str | Path,
+    key_name: str,
+    key_file: str,
+    site: str = "CHI@UC",
+    gpus: int = 0,
+    image: str | None = None,
+    floating_ip: str | None = None,
+    budget: Budget | None = None,
+    calibration_cache: str | Path | None = None,
+    runner: Runner = subprocess.run,
+) -> BatchResult:
+    """Provision, prepare, calibrate, run the plan, and release the lease whatever happens.
+
+    The lease lasts the plan's makespan plus SETUP_HOURS. Split plans longer than a lease
+    with `packing.split_lease` first. With a ``budget``, the batch is refused if its
+    planned SUs exceed what is available, and the SUs actually used are charged at release.
+    """
+    hours = plan.makespan + SETUP_HOURS
+    rate = plan.rate
+    planned = plan.lease_nodes * hours * rate
+    if budget is not None and not budget.can_issue(planned):
+        raise ValueError(f"batch needs about {planned:.1f} SU, only {budget.available:.1f} left")
+    cluster = provision(name, plan.node_type, plan.lease_nodes, hours, key_name=key_name,
+                        key_file=key_file, site=site, gpus=gpus, image=image,
+                        floating_ip=floating_ip, rate=rate, runner=runner)
+    try:
+        prepare_nodes(cluster, repo, gpu=gpus > 0)
+        calibration = calibrate(cluster, calibration_cache) if calibration_cache else None
+        records = run_batch(plan, cluster, commands, results_dir)
+    finally:
+        su = cluster.release(budget)
+    return BatchResult(records, calibration, su, cluster.lease_id)
+
+
+# Run on a node by `allreduce_command`.
+
+
+def _allreduce_main(size: int) -> None:
+    import os
+
+    import torch
+    import torch.distributed as dist
+
+    from tscm.collect.gpu_metrics import time_allreduce
+
+    dist.init_process_group("nccl")
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    seconds = time_allreduce(size // 4)
+    world, local = dist.get_world_size(), int(os.environ["LOCAL_WORLD_SIZE"])
+    if dist.get_rank() == 0:
+        bus = 2.0 * (world - 1) / world * size / seconds
+        print(json.dumps({"n_g": local, "m": world // local, "bytes": size,
+                          "seconds": seconds, "bus_bandwidth": bus}), flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="tscm node-side helpers")
+    commands = parser.add_subparsers(dest="command", required=True)
+    allreduce = commands.add_parser("allreduce", help="time one all-reduce; print B_ic as JSON")
+    allreduce.add_argument("--bytes", type=int, default=ALLREDUCE_BYTES)
+    arguments = parser.parse_args()
+    _allreduce_main(arguments.bytes)

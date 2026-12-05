@@ -1,0 +1,379 @@
+"""Provisioning, the batch runner and calibration, against stand-ins for python-chi and SSH."""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+import types
+
+import pytest
+
+from tscm.design import chameleon
+from tscm.design.packing import BatchPlan, Budget, RunRequest, Slot
+
+HEAD, WORKER, FIP = "10.0.0.1", "10.0.0.2", "192.5.86.166"
+
+
+class FakeShell:
+    """Stands in for subprocess.run. ``respond(argv)`` returns (returncode, stdout)."""
+
+    def __init__(self, respond=None):
+        self.calls = []
+        self.lock = threading.Lock()
+        self.respond = respond or (lambda argv: (0, ""))
+
+    def __call__(self, argv, capture_output=True, text=True, check=False, timeout=None):
+        with self.lock:
+            self.calls.append(argv)
+        code, out = self.respond(argv)
+        if check and code:
+            raise subprocess.CalledProcessError(code, argv, out, "failed")
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+    def commands(self, host=None):
+        """Remote commands run over ssh, optionally on one host only (the head is the FIP)."""
+        address = FIP if host == HEAD else host
+        return [argv[-1] for argv in self.calls
+                if argv[0] == "ssh" and (host is None or argv[-2] == f"cc@{address}")]
+
+
+def cluster(shell, hosts=(HEAD, WORKER), **changes):
+    base = dict(name="t", node_type="gpu_v100", rate=2.0, floating_ip=FIP, hosts=list(hosts),
+                key_file="/k", known_hosts="/kh", runner=shell)
+    return chameleon.Cluster(**{**base, **changes})
+
+
+# Cluster transport.
+
+
+def test_head_is_reached_directly_and_workers_through_it():
+    c = cluster(FakeShell())
+    head, worker = c.ssh_command(HEAD), c.ssh_command(WORKER)
+    assert head[-1] == f"cc@{FIP}" and not any("ProxyCommand" in a for a in head)
+    assert worker[-1] == f"cc@{WORKER}"
+    proxy = next(a for a in worker if a.startswith("ProxyCommand="))
+    assert f"cc@{FIP}" in proxy and "-W %h:%p" in proxy and "-i /k" in proxy
+    assert "UserKnownHostsFile=/kh" in head  # never ~/.ssh/known_hosts: floating IPs get reused
+
+
+def test_files_are_copied_over_the_same_transport(tmp_path):
+    shell = FakeShell()
+    c = cluster(shell)
+    c.push(tmp_path, "~/tscm", excludes=[".venv"])
+    c.pull(WORKER, "/remote/out", tmp_path / "back")
+    to_head, to_worker, back = shell.calls
+    assert to_head[0] == "rsync" and "--exclude=.venv" in to_head
+    assert to_head[-1] == f"cc@{FIP}:~/tscm" and to_worker[-1] == f"cc@{WORKER}:~/tscm"
+    assert "ProxyCommand" in back[back.index("-e") + 1]
+    assert back[-2] == f"cc@{WORKER}:/remote/out/" and (tmp_path / "back").is_dir()
+
+
+def test_nodes_trust_the_head_key_and_each_other():
+    shell = FakeShell(lambda argv: (0, "ssh-ed25519 AAAA cc@head\n"))
+    cluster(shell).connect_nodes()
+    for host in (HEAD, WORKER):
+        trust = shell.commands(host)[-1]
+        assert "authorized_keys" in trust and "ssh-ed25519 AAAA cc@head" in trust
+        assert "--zone=trusted" in trust and f"{HEAD} {WORKER}" in trust
+    assert any("IdentityFile ~/.ssh/id_cluster" in c for c in shell.commands(HEAD))
+
+
+def test_release_charges_the_budget_once(fake_cloud):
+    budget = Budget(total=1250.0)
+    lease = fake_cloud["module"].lease.Lease("x")
+    c = cluster(FakeShell(), lease=lease, started=time.time() - 1800)
+    su = c.release(budget)
+    assert su == pytest.approx(2 * 0.5 * 2.0, rel=1e-3) and fake_cloud["deleted"]
+    assert c.release(budget) == su and budget.log == [("lease-1", su)]
+
+
+# Provisioning.
+
+
+@pytest.fixture
+def fake_cloud(monkeypatch):
+    state = {"servers": [], "deleted": False, "status": "ACTIVE"}
+
+    class Lease:
+        def __init__(self, name, duration=None):
+            self.name, self.id, self.duration = name, "lease-1", duration
+            self.node_reservations = [{"id": "res-1"}]
+
+        def add_node_reservation(self, amount=None, node_type=None):
+            state["reserved"] = (amount, node_type)
+
+        def submit(self, wait_for_active=True, idempotent=False):
+            state["lease"] = self
+
+        def delete(self):
+            state["deleted"] = True
+
+    class Server:
+        def __init__(self, name, reservation_id=None, image_name=None, key_name=None):
+            self.name, self.reservation_id = name, reservation_id
+            self.image_name, self.key_name = image_name, key_name
+            state["servers"].append(self)
+            fixed = f"10.0.0.{len(state['servers'])}"
+            self.addresses = {"sharednet1": [{"addr": fixed, "OS-EXT-IPS:type": "fixed"}]}
+
+        def submit(self, wait_for_active=True, show=None, idempotent=False):
+            pass
+
+        def wait(self, show=None):
+            pass
+
+        @property
+        def status(self):
+            return state["status"]
+
+        def associate_floating_ip(self, fip=None):
+            state["fip"] = (self.name, fip)
+            self.addresses["sharednet1"].append(
+                {"addr": fip or "192.5.86.200", "OS-EXT-IPS:type": "floating"})
+
+    module = types.ModuleType("chi")
+    module.use_site = lambda site: state.setdefault("site", site)
+    module.context = types.SimpleNamespace(version=None)
+    module.lease = types.SimpleNamespace(Lease=Lease)
+    module.server = types.SimpleNamespace(Server=Server)
+    monkeypatch.setitem(sys.modules, "chi", module)
+    state["module"] = module
+    return state
+
+
+def provision(shell, **changes):
+    args = dict(name="b1", node_type="gpu_v100", nodes=2, hours=2.0, key_name="id_rsa_chameleon",
+                key_file="/k", gpus=4, runner=shell)
+    return chameleon.provision(**{**args, **changes})
+
+
+def test_provision_launches_one_server_per_node(fake_cloud):
+    shell = FakeShell()
+    c = provision(shell, floating_ip=FIP)
+    assert fake_cloud["site"] == "CHI@UC" and fake_cloud["reserved"] == (2, "gpu_v100")
+    servers = fake_cloud["servers"]
+    assert [s.name for s in servers] == ["b1-0", "b1-1"]
+    assert {s.reservation_id for s in servers} == {"res-1"}
+    assert {s.image_name for s in servers} == {chameleon.GPU_IMAGE}
+    assert fake_cloud["fip"] == ("b1-0", FIP)
+    assert c.hosts == [HEAD, WORKER] and c.floating_ip == FIP and c.rate == 2.0
+    assert c.lease_id == "lease-1" and c.hours == 2.0 and not fake_cloud["deleted"]
+    assert any("firewall-cmd" in cmd for cmd in shell.commands(WORKER))
+
+
+def test_provision_allocates_an_address_when_none_is_given(fake_cloud):
+    c = provision(FakeShell(), gpus=0)
+    assert c.floating_ip == "192.5.86.200" and c.rate == 1.0
+    assert {s.image_name for s in fake_cloud["servers"]} == {chameleon.CPU_IMAGE}
+
+
+def test_failed_server_releases_the_lease(fake_cloud):
+    fake_cloud["status"] = "ERROR"
+    with pytest.raises(RuntimeError, match="ERROR"):
+        provision(FakeShell())
+    assert fake_cloud["deleted"]
+
+
+def test_unreachable_nodes_release_the_lease(fake_cloud):
+    with pytest.raises(TimeoutError, match="no SSH"):
+        provision(FakeShell(lambda argv: (255, "")), ssh_timeout=0)
+    assert fake_cloud["deleted"]
+
+
+def test_setup_installs_dcgm_only_on_gpu_nodes():
+    gpu, cpu = chameleon.node_setup_script(True), chameleon.node_setup_script(False)
+    assert "datacenter-gpu-manager-4-proprietary-cuda12" in gpu and "uv sync --extra gpu" in gpu
+    assert "datacenter-gpu-manager" not in cpu and "uv sync\n" in cpu
+    assert gpu.index("apt-get update") < gpu.index("apt-get install")
+
+
+# The batch runner.
+
+
+def slot(run_id, nodes, start, end, mode="partitioned"):
+    return Slot(RunRequest(run_id, "job", len(nodes), 0.01, "gpu_v100"), start, end, nodes, mode)
+
+
+def timed_shell(log, durations=None, codes=None):
+    def respond(argv):
+        if argv[0] == "ssh" and "run " in argv[-1]:
+            run_id = argv[-1].split("run ")[1].split("'")[0].split()[0]
+            log[run_id] = [time.time()]
+            time.sleep((durations or {}).get(run_id, 0.05))
+            log[run_id].append(time.time())
+            return (codes or {}).get(run_id, 0), ""
+        return 0, ""
+    return FakeShell(respond)
+
+
+def commands(s, hosts):
+    return chameleon.RunCommand(f"run {s.run.run_id}", f"/out/{s.run.run_id}")
+
+
+def test_runs_keep_planned_order_per_node_and_overlap_across_nodes(tmp_path):
+    log = {}
+    plan = BatchPlan("gpu_v100", 2, 2.0, [
+        slot("a", (0,), 0.0, 1.0), slot("b", (1,), 0.0, 1.0),
+        slot("c", (0,), 1.0, 2.0, "back_to_back"),
+    ])
+    records = chameleon.run_batch(plan, cluster(timed_shell(log)), commands, tmp_path)
+    assert [r.run_id for r in records] == ["a", "b", "c"] and all(r.ok for r in records)
+    assert log["c"][0] >= log["a"][1]  # c reuses a's node, so it waits
+    assert log["b"][0] < log["a"][1]  # b is on another node, so it overlaps a
+    assert records[0].hosts == (HEAD,) and records[1].hosts == (WORKER,)
+    assert records[2].sharing_mode == "back_to_back"
+
+
+def test_node_shared_runs_go_together(tmp_path):
+    log = {}
+    plan = BatchPlan("gpu_v100", 1, 2.0, [
+        slot("a", (0,), 0.0, 1.0, "node_shared"), slot("b", (0,), 0.5, 1.5, "node_shared"),
+    ])
+    chameleon.run_batch(plan, cluster(timed_shell(log), hosts=[HEAD]), commands, tmp_path)
+    assert log["b"][0] < log["a"][1]
+
+
+def test_a_failed_run_is_recorded_and_the_batch_continues(tmp_path):
+    log = {}
+    plan = BatchPlan("gpu_v100", 1, 2.0, [slot("a", (0,), 0.0, 1.0), slot("b", (0,), 1.0, 2.0)])
+    shell = timed_shell(log, codes={"a": 1, "b": 124})
+    first, second = chameleon.run_batch(plan, cluster(shell, hosts=[HEAD]), commands, tmp_path)
+    assert first.returncode == 1 and not first.ok and "b" in log
+    assert second.returncode is None and "timed out" in second.note
+
+
+def test_runs_are_capped_on_the_node_and_skipped_near_the_lease_end(tmp_path):
+    log = {}
+    plan = BatchPlan("gpu_v100", 1, 2.0, [slot("a", (0,), 0.0, 1.0)])
+    shell = timed_shell(log)
+    chameleon.run_batch(plan, cluster(shell, hosts=[HEAD]), commands, tmp_path)
+    assert shell.commands(HEAD)[0].startswith("timeout 108 bash -lc")  # 3 x 0.01 h
+    late = chameleon.run_batch(plan, cluster(FakeShell(), hosts=[HEAD]), commands, tmp_path,
+                               deadline=time.time() + 60)
+    assert late[0].returncode is None and "too soon" in late[0].note
+
+
+def test_records_fill_the_runs_table(tmp_path):
+    plan = BatchPlan("gpu_v100", 2, 2.0, [slot("a", (0, 1), 0.0, 1.0)])
+    c = cluster(timed_shell({}), lease=types.SimpleNamespace(id="lease-9"))
+    (record,) = chameleon.run_batch(plan, c, commands, tmp_path)
+    fields = record.row_fields()
+    assert fields["lease_id"] == "lease-9"
+    assert json.loads(fields["node_partition"]) == [HEAD, WORKER]
+    assert fields["node_seconds"] == pytest.approx(2 * (record.end_time - record.start_time))
+    assert record.results == str(tmp_path / "a")
+
+
+def test_a_plan_larger_than_the_cluster_is_refused(tmp_path):
+    plan = BatchPlan("gpu_v100", 4, 2.0, [slot("a", (0, 1, 2, 3), 0.0, 1.0)])
+    with pytest.raises(ValueError, match="needs 4 nodes"):
+        chameleon.run_batch(plan, cluster(FakeShell()), commands, tmp_path)
+
+
+# Calibration.
+
+
+MACHINE = "cores=80\nmemory_kib=131072000\ndisk_write_kib_s=512000\n"
+
+
+def calibration_shell():
+    def respond(argv):
+        command = argv[-1] if argv[0] == "ssh" else ""
+        if "nvidia-smi -L" in command:
+            return 0, "4\n"
+        if "fio" in command:
+            net = "net_bits_s=10000000000\n" if "iperf3 -c" in command else ""
+            return 0, MACHINE + net
+        if "allreduce" in command:
+            if "--node_rank=1" in command:
+                return 0, ""
+            n = int(command.split("--nproc_per_node=")[1].split()[0])
+            m = 2 if "--nnodes=2" in command else 1
+            return 0, "noise\n" + json.dumps({"n_g": n, "m": m, "bus_bandwidth": n * 1e10 / m})
+        return 0, ""
+    return FakeShell(respond)
+
+
+def test_gpu_counts_cover_powers_of_two_and_the_full_node():
+    assert chameleon.gpu_counts(4) == [2, 4]
+    assert chameleon.gpu_counts(8) == [2, 4, 8]
+    assert chameleon.gpu_counts(6) == [2, 4, 6]
+    assert chameleon.gpu_counts(1) == []
+
+
+def test_calibration_measures_machine_and_interconnect(tmp_path):
+    shell = calibration_shell()
+    cache = tmp_path / "calibration.json"
+    result = chameleon.calibrate(cluster(shell), cache)
+    assert result.machine.cores == 80 and result.machine.net_bytes_s == 1.25e9
+    assert result.gpus == 4 and result.bus == {(2, 1): 2e10, (4, 1): 4e10, (4, 2): 2e10}
+    assert result.interconnect().bandwidth(4, 1) == 4e10
+    worker = shell.commands(WORKER)
+    assert worker[0] == "iperf3 -s -1 -D" and any("--node_rank=1" in c for c in worker)
+    assert result.to_machine().net_bw == 1.25e9
+
+
+def test_calibration_is_cached_per_node_type(tmp_path):
+    cache = tmp_path / "calibration.json"
+    chameleon.calibrate(cluster(calibration_shell()), cache)
+    again = FakeShell()
+    cached = chameleon.calibrate(cluster(again), cache)
+    assert again.calls == [] and cached.bus[(4, 2)] == 2e10
+
+
+def test_one_node_calibration_is_redone_on_a_larger_cluster(tmp_path):
+    cache = tmp_path / "calibration.json"
+    single = chameleon.calibrate(cluster(calibration_shell(), hosts=[HEAD]), cache)
+    assert single.machine.net_bytes_s is None and (4, 2) not in single.bus
+    assert not single.complete_for(2) and single.complete_for(1)
+    with pytest.raises(ValueError, match="two or more nodes"):
+        single.to_machine()
+    redone = chameleon.calibrate(cluster(calibration_shell()), cache)
+    assert (4, 2) in redone.bus and redone.machine.net_bytes_s is not None
+
+
+def test_calibration_script_skips_the_network_without_a_peer():
+    assert "iperf3" not in chameleon.calibration_script(None)
+    assert "iperf3 -c 10.0.0.2" in chameleon.calibration_script("10.0.0.2")
+
+
+# One batch, end to end.
+
+
+def test_execute_batch_releases_the_lease_when_setup_fails(fake_cloud, tmp_path):
+    shell = FakeShell(lambda argv: (1, "") if "apt-get" in argv[-1] else (0, "key"))
+    plan = BatchPlan("gpu_v100", 2, 2.0, [slot("a", (0, 1), 0.0, 1.0)])
+    budget = Budget(total=1250.0)
+    with pytest.raises(subprocess.CalledProcessError):
+        chameleon.execute_batch(plan, commands, name="b1", repo=tmp_path, results_dir=tmp_path,
+                                key_name="k", key_file="/k", gpus=4, budget=budget,
+                                runner=shell)
+    assert fake_cloud["deleted"] and budget.log[0][0] == "lease-1"
+
+
+def test_execute_batch_refuses_a_batch_over_budget(fake_cloud, tmp_path):
+    plan = BatchPlan("gpu_v100", 16, 2.0, [slot("a", tuple(range(16)), 0.0, 48.0)])
+    with pytest.raises(ValueError, match="SU"):
+        chameleon.execute_batch(plan, commands, name="b1", repo=tmp_path, results_dir=tmp_path,
+                                key_name="k", key_file="/k", budget=Budget(total=1250.0))
+    assert "lease" not in fake_cloud
+
+
+def test_execute_batch_runs_the_plan(fake_cloud, tmp_path):
+    log = {}
+    plan = BatchPlan("gpu_v100", 2, 2.0, [slot("a", (0,), 0.0, 1.0), slot("b", (1,), 0.0, 1.0)])
+    result = chameleon.execute_batch(plan, commands, name="b1", repo=tmp_path,
+                                     results_dir=tmp_path / "out", key_name="k", key_file="/k",
+                                     gpus=4, floating_ip=FIP, runner=timed_shell(log))
+    assert [r.run_id for r in result.records] == ["a", "b"] and set(log) == {"a", "b"}
+    assert fake_cloud["deleted"] and result.lease_id == "lease-1" and result.su >= 0.0
+    assert fake_cloud["lease"].duration.total_seconds() == pytest.approx(
+        (1.0 + chameleon.SETUP_HOURS) * 3600)
+
+
+def test_allreduce_command_passes_an_integer_size():
+    command = chameleon.allreduce_command(4)
+    assert command.endswith(f"--bytes {512 * 2**20}") and "--nproc_per_node=4" in command
+    across = chameleon.allreduce_command(4, nnodes=2, node_rank=1, master=HEAD)
+    assert f"--nnodes=2 --node_rank=1 --master_addr={HEAD}" in across

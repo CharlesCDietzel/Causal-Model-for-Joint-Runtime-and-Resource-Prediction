@@ -38,9 +38,13 @@ class Interconnect:
     - an unmeasured m uses the nearest measured m, the largest below it if there is one.
       Across machines the network sets the bandwidth, so it changes little with m.
     One GPU in total communicates nothing and returns infinity.
+
+    ``uniform`` marks a table that holds at every GPU count by construction (`two_level`),
+    so `out_of_range` never reports it.
     """
 
     bus: tuple[tuple[tuple[int, int], float], ...]
+    uniform: bool = False
 
     def __post_init__(self) -> None:
         if not self.bus:
@@ -56,16 +60,41 @@ class Interconnect:
     @classmethod
     def two_level(cls, within: float, across: float) -> Interconnect:
         """One bandwidth inside a machine and one across machines, at every GPU count."""
-        return cls.from_measurements({(2, 1): within, (1, 2): across})
+        table = cls.from_measurements({(2, 1): within, (1, 2): across})
+        return replace(table, uniform=True)
 
-    def bandwidth(self, n_g: int, m: int) -> float:
-        if n_g * m == 1:
-            return math.inf
+    def _row(self, m: int) -> tuple[int, list[tuple[int, float]]]:
+        """The machine count used for ``m`` and its (n_g, bandwidth) pairs, sorted by n_g."""
         by_m: dict[int, list[tuple[int, float]]] = {}
         for (g, machines), value in self.bus:
             by_m.setdefault(machines, []).append((g, value))
         below = [machines for machines in by_m if machines <= m]
-        row = by_m[max(below) if below else min(by_m)]  # sorted by n_g
+        used = max(below) if below else min(by_m)
+        return used, by_m[used]
+
+    def out_of_range(self, n_g: int, m: int) -> str | None:
+        """Why the bandwidth for (n_g, m) is not backed by a measurement, or None if it is.
+
+        Interpolating between two measured GPU counts counts as backed; using the nearest
+        count or machine count does not.
+        """
+        if self.uniform or n_g * m == 1:
+            return None
+        used, row = self._row(m)
+        counts = [g for g, _ in row]
+        if not counts[0] <= n_g <= counts[-1]:
+            nearest = counts[0] if n_g < counts[0] else counts[-1]
+            return (f"all-reduce bandwidth was measured for {counts[0]}-{counts[-1]} GPUs per "
+                    f"machine on {used} machine(s), not {n_g}; using the value for {nearest}")
+        if used != m:
+            return (f"all-reduce bandwidth was never measured on {m} machine(s); "
+                    f"using the value for {used}")
+        return None
+
+    def bandwidth(self, n_g: int, m: int) -> float:
+        if n_g * m == 1:
+            return math.inf
+        _, row = self._row(m)
         counts = [g for g, _ in row]
         if n_g <= counts[0]:
             return row[0][1]
