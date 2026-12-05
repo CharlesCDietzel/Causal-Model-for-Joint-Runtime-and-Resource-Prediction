@@ -223,6 +223,8 @@ def fake_chi(monkeypatch):
     module = types.ModuleType("chi")
     module.lease = types.SimpleNamespace(Lease=Lease)
     module.hardware = types.SimpleNamespace(get_node_types=lambda: ["b", "a"])
+    module.context = types.SimpleNamespace(version=None)
+    calls["context"] = module.context
     monkeypatch.setitem(sys.modules, "chi", module)
     return calls
 
@@ -233,6 +235,7 @@ def test_lease_lifecycle(fake_chi):
     assert fake_chi["reservation"] == (8, "compute_skylake")
     assert fake_chi["init"][1].total_seconds() == 12 * 3600
     assert fake_chi["submit"] == (True, True) and fake_chi["delete"]
+    assert fake_chi["context"].version == "1.0"
 
 
 def test_lease_longer_than_seven_days_is_refused(fake_chi):
@@ -243,6 +246,7 @@ def test_lease_longer_than_seven_days_is_refused(fake_chi):
 
 def test_node_types_are_read_at_lease_time(fake_chi):
     assert chameleon.available_node_types() == ["a", "b"]
+    assert fake_chi["context"].version == "1.0"
 
 
 def test_partitions_are_disjoint():

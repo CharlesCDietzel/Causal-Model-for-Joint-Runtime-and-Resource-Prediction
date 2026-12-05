@@ -1,7 +1,7 @@
 """Chameleon leases via python-chi, and the shell setup each lease partition needs.
 
-python-chi is imported on first use, so the rest of the package works without the
-``chameleon`` extra. Lease calls need a Chameleon project and credentials in the environment.
+python-chi is imported on first use, so tests can put a stand-in in its place. Lease calls
+need a Chameleon project and credentials in the environment.
 """
 
 from __future__ import annotations
@@ -17,8 +17,25 @@ CALIBRATION_FIO_SECONDS = 30
 CALIBRATION_IPERF_SECONDS = 15
 
 
+CHI_API_VERSION = "1.0"
+
+
+def _use_chi_api() -> None:
+    """Fix python-chi's API version so getters return 1.0 objects, not pre-1.0 dicts.
+
+    Getters such as ``lease.get_lease`` and ``server.get_server`` branch on
+    ``context.version >= "1.0"``. python-chi 1.2.11 already defaults to "1.1", which gives
+    the same types; setting it here keeps them if a later release changes the default.
+    Set on every entry point because python-chi is imported lazily.
+    """
+    from chi import context
+
+    context.version = CHI_API_VERSION
+
+
 def available_node_types() -> list[str]:
     """Node types are unknown in advance, so the scheduler reads them at lease time."""
+    _use_chi_api()
     from chi import hardware
 
     return sorted(hardware.get_node_types())
@@ -28,6 +45,7 @@ def create_lease(name: str, node_type: str, nodes: int, hours: float, wait: bool
     """Reserve ``nodes`` nodes for ``hours`` hours. Spends SUs from when it becomes active."""
     if hours > MAX_LEASE_HOURS:
         raise ValueError(f"a lease cannot exceed {MAX_LEASE_HOURS} hours; split the plan first")
+    _use_chi_api()
     from chi import lease
 
     reservation = lease.Lease(name, duration=timedelta(hours=hours))

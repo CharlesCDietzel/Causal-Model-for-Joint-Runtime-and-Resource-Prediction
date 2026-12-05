@@ -9,8 +9,7 @@ Spark jobs and distributed PyTorch training. The design is in [ARCHITECTURE.md](
 Requires [uv](https://docs.astral.sh/uv/). Python 3.11 is pinned in `.python-version`.
 
 ```bash
-uv sync                      # core package
-uv sync --extra chameleon    # adds python-chi for lease management
+uv sync                      # core package, including python-chi and the OpenStack CLI
 uv sync --extra gpu          # adds torch for step and memory hooks
 uv run pytest -m "not slow"  # fast tests
 uv run pytest                # includes NUTS fits
