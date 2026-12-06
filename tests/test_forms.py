@@ -38,7 +38,9 @@ def test_candidates_keep_anchors_and_put_the_reference_first():
     candidates = lib.STAGE_RUNTIME_LIBRARY.candidates()
     assert candidates[0] == lib.STAGE_RUNTIME_LIBRARY.reference
     assert all(lib.STAGE_RUNTIME_LIBRARY.anchors <= c for c in candidates)
-    assert len(candidates) == 2**4  # four optional terms
+    assert len(candidates) == 2**5  # six optional terms, warm-up fixed
+    # Warm-up's stage-level column equals theta_0's, so only task data could judge it.
+    assert all("warm" in c for c in candidates)
 
 
 def test_coordination_subsets_hold_at_most_two_terms():
@@ -88,7 +90,7 @@ def test_library_terms_match_their_equations():
           "theta_mlogm": 0.3, "theta_m2": 0.01}
     V_in, V_sh, g, n, N, m, B_disk = 8e9, 4e9, 0.2, 40.0, 16.0, 4.0, 2e8
     terms = tier3.runtime_terms(V_in, V_sh, 0.0, g, 0.0, n, N, m, B_disk, 1e9, th, skew=0.5)
-    w, v = np.ceil(n / N), V_in / n
+    w, v = max(n / N, 1.0), V_in / n
     assert terms["sort"] == pytest.approx(w * 2e-9 * v * np.log1p(v / MiB) / (1 - g))
     assert terms["shuffle_local"] == pytest.approx(w * V_sh / n / B_disk)
     assert terms["straggler"] == pytest.approx(1e-8 * 0.5 * v / (1 - g))
@@ -255,6 +257,27 @@ def discovered(family):
     return select.discover(family, extra, bootstrap=50)
 
 
+def test_terms_in_m_keep_their_reference_status_without_machine_counts():
+    library = lib.STAGE_RUNTIME_LIBRARY
+    candidates = library.candidates(machines=False)
+    assert candidates[0] == library.reference
+    assert all("shuffle_remote" in c for c in candidates)
+    assert len(candidates) == len(library.candidates()) // 2
+
+
+def test_discovery_on_one_machine_count_falls_back_for_coordination(family):
+    one_machine = [build_fit_data(d.job, *simulate_runs(
+        d.job, example_params(d.job), family_configs()[:5], seed=40 + i)) for i, d in
+        enumerate(family[:3])]
+    assert select.machine_jobs(one_machine) == 0 and select.machine_jobs(family) == 4
+    forms = select.discover(one_machine, bootstrap=5, regime=False)
+    unit = forms.unit(lib.COORDINATION)
+    assert unit.fallback and "machine count" in unit.reason
+    for op_type in ("scan", "iteration_body", "aggregation"):
+        assert all("shuffle_remote" in f.terms
+                   for f in forms.unit(lib.STAGE_RUNTIME, op_type).forms)
+
+
 def test_discovery_recovers_the_coordination_term(discovered):
     unit = discovered.unit(lib.COORDINATION)
     assert not unit.fallback
@@ -292,7 +315,10 @@ def test_fit_with_discovered_forms_recovers_gc_constants(family, discovered):
     fit = modular.fit_modular(family[0], discovered)
     assert fit.params["c_gc"][1, 0, :2] == pytest.approx([-4.0, 0.8], abs=0.15)
     assert np.all(fit.pinned["gamma1"])
-    assert not fit.pinned["theta_mlogm"] and fit.pinned["theta2"]
+    top = discovered.unit(lib.COORDINATION).top.terms
+    assert "m_log_m" in top
+    for name, param in tier3.COORDINATION_PARAMS.items():
+        assert bool(fit.pinned[param]) == (name not in top)
 
 
 def test_stacked_posterior_mixes_unit_slices(family, discovered):

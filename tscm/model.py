@@ -114,7 +114,11 @@ class Stage:
 
     signature: str
     kind: StageKind = "input"
-    parents: tuple[str, ...] = ()
+    parents: tuple[str, ...] = ()  # Spark's parent stages: data dependencies in one Spark job
+    # Stages that finish before this one is submitted, though Spark records no dependency:
+    # the driver runs one action after another (a listing job, a sort's sampling job, each
+    # K-Means iteration), so their stages are sequential without sharing a Spark job.
+    after: tuple[str, ...] = ()
     stage_type: str = "scan"
     writes_shuffle: bool = False
     writes_output: bool = False
@@ -137,7 +141,7 @@ class Job:
         if len(index) != len(self.stages):
             raise ValueError(f"duplicate stage signatures in job {self.job_id}")
         for stage in self.stages:
-            unknown = set(stage.parents) - index.keys()
+            unknown = set(stage.parents + stage.after) - index.keys()
             if unknown:
                 raise ValueError(f"stage {stage.signature} has unknown parents {sorted(unknown)}")
         _ = self.topological  # raises on a cycle
@@ -157,7 +161,7 @@ class Job:
             if state.get(i) == 1:
                 raise ValueError(f"stage DAG of job {self.job_id} has a cycle")
             state[i] = 1
-            for parent in self.stages[i].parents:
+            for parent in self.predecessors(i):
                 visit(self.index[parent])
             state[i] = 2
             order.append(i)
@@ -169,17 +173,55 @@ class Job:
     def stages_topological(self) -> list[Stage]:
         return [self.stages[i] for i in self.topological]
 
+    def predecessors(self, i: int) -> tuple[str, ...]:
+        """Stages that must finish before stage i starts: Spark parents and driver order."""
+        stage = self.stages[i]
+        return tuple(dict.fromkeys(stage.parents + stage.after))
+
     def longest_path(self, weights):
         """Longest path through the DAG, for weights of shape (..., K)."""
         xp = array_namespace(weights)
         dist: dict[int, object] = {}
         for i in self.topological:
             best = 0.0
-            for parent in self.stages[i].parents:
+            for parent in self.predecessors(i):
                 best = xp.maximum(best, dist[self.index[parent]])
             dist[i] = weights[..., i] + best
         result = 0.0
         for value in dist.values():
+            result = xp.maximum(result, value)
+        return result
+
+    @cached_property
+    def siblings(self) -> tuple[tuple[int, ...], ...]:
+        """Per stage, the earlier stages with the same predecessors.
+
+        Siblings are submitted together, so they share the slots (a join's scans).
+        """
+        preds = [frozenset(self.predecessors(i)) for i in range(len(self.stages))]
+        return tuple(tuple(j for j in range(i) if preds[j] == preds[i])
+                     for i in range(len(self.stages)))
+
+    def makespan(self, weights, busy):
+        """Time from the first stage's submission to the last one's completion.
+
+        ``weights`` are stage durations with the slots to themselves, and ``busy`` their
+        busy slot-seconds over N, both of shape (..., K). Siblings start together and share
+        the slots: Spark's FIFO scheduler serves the earlier-submitted one first, and a later
+        one gets slots as they free up, so it waits out its earlier siblings' busy time. Two
+        scans of a join that each fill the slots take one's busy time plus the other's
+        duration, not the larger duration. Without siblings this is the longest path.
+        """
+        xp = array_namespace(weights, busy)
+        finish: dict[int, object] = {}
+        for i in self.topological:
+            start = 0.0
+            for parent in self.predecessors(i):
+                start = xp.maximum(start, finish[self.index[parent]])
+            waited = sum((busy[..., j] for j in self.siblings[i]), 0.0)
+            finish[i] = start + waited + weights[..., i]
+        result = 0.0
+        for value in finish.values():
             result = xp.maximum(result, value)
         return result
 
@@ -247,6 +289,8 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         theta4=ParamSpec((K,), "nonneg", 3.0, 1.0),
         theta5=ParamSpec((K,), "nonneg", 3.0, 1.0),
         theta_r=ParamSpec((K,), "nonneg", 1e-6, 2e-8),
+        theta_task=ParamSpec((K,), "nonneg", 1.0, 0.1),
+        theta_warm=ParamSpec((K,), "nonneg", 2.0, 0.0),
         # Library terms outside the reference form; zero unless form discovery selects them.
         theta_sort=ParamSpec((K,), "nonneg", 1e-7, 0.0),
         theta_shl=ParamSpec((K,), "nonneg", 3.0, 0.0),

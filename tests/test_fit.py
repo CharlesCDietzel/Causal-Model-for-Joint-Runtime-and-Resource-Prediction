@@ -5,7 +5,14 @@ import pandas as pd
 import pytest
 
 from tscm.fit import bayes, joint, modular, transfer
-from tscm.fit.data import HISTORICAL_WEIGHT, build_fit_data, build_job
+from tscm.fit.data import (
+    HISTORICAL_WEIGHT,
+    build_fit_data,
+    build_job,
+    driver_order,
+    first_wave,
+    free_stage_times,
+)
 from tscm.model import Config, GiB
 from tscm.query import forward as fwd
 from tscm.simulate import DEFAULT_MACHINE, simulate_runs
@@ -38,6 +45,34 @@ def test_build_job_recovers_the_dag(built):
     assert by_name["assign"].reads_cache
     assert by_name["update"].parents == ("assign",)
     assert built.cached
+
+
+def timeline(*rows):
+    """Stage rows of one run from (signature, submission, duration)."""
+    return pd.DataFrame([{"run_id": "r", "stage_signature": s, "iteration": 0,
+                          "submission_time": t, "T_k": d} for s, t, d in rows])
+
+
+def test_driver_order_links_sequential_stages_but_not_concurrent_ones():
+    # A listing job, two scans submitted together, then a stage after both finish.
+    stages = timeline(("list", 0.0, 1.0), ("left", 2.0, 3.0), ("right", 2.0, 4.0),
+                      ("join", 6.0, 1.0))
+    order = driver_order(stages, ["list", "left", "right", "join"])
+    assert order == {"list": (), "left": ("list",), "right": ("list",),
+                     "join": ("left", "right")}
+
+
+def test_free_stage_times_remove_the_wait_for_an_earlier_sibling():
+    stages = timeline(("left", 0.0, 5.0), ("right", 0.0, 8.0))
+    free = free_stage_times(stages, np.array([4.0, 6.0]))
+    assert free.tolist() == [5.0, 4.0]
+
+
+def test_first_wave_is_the_first_n_task_ids_of_each_stage_execution():
+    tasks = pd.DataFrame({"run_id": "r", "stage_signature": ["a"] * 5 + ["b"] * 2,
+                          "iteration": 0, "task_id": [9, 3, 4, 7, 5, 11, 10]})
+    flags = first_wave(tasks, pd.Series({"r": 2}))
+    assert flags.tolist() == [0, 1, 1, 0, 0, 1, 1]
 
 
 def test_build_job_breaks_iteration_cycles(tables):

@@ -201,7 +201,7 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
         t_k, t_r, t_row = data.t_k, data.t_r, data.t_row
         features = tier3.task_features(
             data.t_v_in, data.t_v_sh, data.t_spill, data.g[t_row], r_row[t_row], x["m"][t_r],
-            B_disk[t_r], B_net[t_r])
+            B_disk[t_r], B_net[t_r], data.t_first)
         predicted = tier3.task_cost(
             features, {p: th[p][t_k] for p in tier3.TASK_PARAMS.values()}, speed[t_r])
         _gaussian_log("task", np.log(data.t_duration), jnp.log(jnp.maximum(predicted, LOG_FLOOR)),
@@ -220,10 +220,8 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     _gaussian_log("T_k", np.log(data.T_k), jnp.log(jnp.maximum(predicted, LOG_FLOOR)) + eta[r],
                   th["sigma_T"], row_weight)
 
-    T_k = np.nan_to_num(data.stage_run_mean(data.T_k))
-    paths = np.array([job.longest_path(T_k[i] * x["repeats"][i]) for i in range(data.n_runs)])
-    _gaussian_log("T", np.log(data.T), jnp.log(th["theta_drv"] + paths), th["sigma_job"],
-                  data.weight)
+    _gaussian_log("T", np.log(data.T), jnp.log(th["theta_drv"] + data.makespans()),
+                  th["sigma_job"], data.weight)
 
     observed_peak = data.M_peak > 0
     if observed_peak.any():

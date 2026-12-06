@@ -92,10 +92,12 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
     u_k = tier3.cpu_utilization(terms, T_k, n, x["N"])
 
     weighted = T_k * x["repeats"]
-    T = th["theta_drv"] + job.longest_path(weighted)
+    busy = tier3.slot_time(terms, n, x["N"]) * run_effect * x["repeats"]
+    T = th["theta_drv"] + job.makespan(weighted, busy)
     return {
         "T": T,
         "T_k": T_k,
+        "busy": busy,
         "M_peak": tier3.peak_memory(th["M_base"], x["U_e"], x["c_e"], W, C),
         "M_req_zero_spill": tier3.zero_spill_memory(x["c_e"], W, C, x["f_spark"]),
         "S_total": jnp.sum(S * x["repeats"]),

@@ -186,6 +186,10 @@ def ingest_listener(
         if event["event"] == "stage" and not event.get("failed"):
             finished[event["stage_id"]] = event  # later attempts overwrite earlier ones
 
+    # A job's result stage is created after its parents, so it has the job's largest id.
+    result_stages = {max(e["stage_ids"]) for e in events
+                     if e["event"] == "job" and e["stage_ids"]}
+
     ordered = sorted(finished.values(), key=lambda e: (e["submission_time"], e["stage_id"]))
     raw_signature = {}
     for event in ordered:
@@ -194,6 +198,7 @@ def ingest_listener(
             scopes=event.get("rdd_scopes", []),
             rdd_types=event.get("rdd_types", []),
             sql_plan=plan,
+            result_stage=event["stage_id"] in result_stages,
         )
     indexed = signatures.assign_iterations(
         [(event["stage_id"], raw_signature[event["stage_id"]]) for event in ordered])

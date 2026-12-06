@@ -14,6 +14,91 @@ from tscm.model import Config, Hardware, Job, Stage, config_arrays, stack_config
 
 HISTORICAL_WEIGHT = 0.5
 MAX_TASKS_PER_STAGE_RUN = 16
+ORDER_TOLERANCE = 0.01  # seconds: listener timestamps are in milliseconds
+MIN_FREE_SHARE = 0.25  # a waiting stage keeps at least this share of its observed window
+
+
+def driver_order(stages: pd.DataFrame, signatures: list[str]) -> dict[str, tuple[str, ...]]:
+    """Per signature, the earlier signatures that finish before it is submitted.
+
+    Compares first iterations, run by run: A precedes B when B's first iteration was
+    submitted after A's first one completed in at least half the runs having both. Only
+    signatures earlier in first-submission order are candidates, as with parents. Edges
+    implied by others are dropped, so each stage keeps its immediate predecessors.
+    """
+    first = stages[stages["iteration"] == 0]
+    start = first.pivot_table(index="run_id", columns="stage_signature",
+                              values="submission_time", aggfunc="min")
+    end = (first.assign(end=first["submission_time"] + first["T_k"])
+           .pivot_table(index="run_id", columns="stage_signature", values="end", aggfunc="max"))
+    direct: dict[str, set[str]] = {}
+    for j, later in enumerate(signatures):
+        direct[later] = set()
+        for earlier in signatures[:j]:
+            both = start[later].notna() & end[earlier].notna()
+            if not both.any():
+                continue
+            follows = start[later][both] >= end[earlier][both] - ORDER_TOLERANCE
+            if follows.mean() >= 0.5:
+                direct[later].add(earlier)
+    reach: dict[str, set[str]] = {}
+    for signature in signatures:  # first-submission order is a topological order here
+        reach[signature] = set().union(*(reach[p] | {p} for p in direct[signature]))
+    return {
+        signature: tuple(sorted(p for p in preds
+                                if not any(p in reach[q] for q in preds if q != p)))
+        for signature, preds in direct.items()
+    }
+
+
+def busy_slot_time(stages: pd.DataFrame, tasks: pd.DataFrame | None,
+                   slots: pd.Series) -> np.ndarray:
+    """Per stage execution, the summed task run time over the run's N slots.
+
+    A stage without task rows is taken to have kept min(n, N) slots busy for its window.
+    """
+    N = stages["run_id"].map(slots).to_numpy(dtype=float)
+    fallback = np.minimum(stages["n"].to_numpy(dtype=float), N) / N * stages["T_k"].to_numpy(
+        dtype=float)
+    if tasks is None or tasks.empty:
+        return fallback
+    keys = ["run_id", "stage_signature", "iteration"]
+    total = tasks.groupby(keys)["duration"].sum()
+    summed = total.reindex(pd.MultiIndex.from_frame(stages[keys])).to_numpy(dtype=float)
+    return np.where(np.isnan(summed), fallback, summed / N)
+
+
+def first_wave(tasks: pd.DataFrame, slots: pd.Series) -> np.ndarray:
+    """1 for a task among the first N launched in its stage execution, else 0.
+
+    Spark numbers tasks in launch order, so the N lowest task ids are the first wave.
+    """
+    launched = tasks.groupby(["run_id", "stage_signature", "iteration"])["task_id"].rank(
+        method="first") - 1
+    return (launched < tasks["run_id"].map(slots)).to_numpy(dtype=float)
+
+
+def free_stage_times(stages: pd.DataFrame, busy: np.ndarray) -> np.ndarray:
+    """Each stage's window less the time it waited for slots held by an earlier stage.
+
+    Stages submitted together (a join's two scans) overlap, and under FIFO the later one
+    gets only the slots the earlier one leaves. Its window then holds the earlier stage's
+    work too, which the stage runtime equation does not model: Job.makespan adds it back.
+    The wait is the earlier stage's busy slot-time during the overlap, taken as spread
+    evenly over its window.
+    """
+    T_k = stages["T_k"].to_numpy(dtype=float)
+    free = T_k.copy()
+    start = stages["submission_time"].to_numpy(dtype=float)
+    end = start + T_k
+    for indices in stages.groupby("run_id", sort=False).indices.values():
+        order = indices[np.argsort(start[indices], kind="stable")]
+        for position, later in enumerate(order):
+            for earlier in order[:position]:
+                overlap = min(end[earlier], end[later]) - start[later]
+                if overlap > ORDER_TOLERANCE:
+                    free[later] -= busy[earlier] * overlap / max(T_k[earlier], 1e-9)
+    return np.maximum(free, MIN_FREE_SHARE * T_k)
 
 
 def build_job(
@@ -27,11 +112,14 @@ def build_job(
     """Derive the job's stage DAG from observed stages.
 
     Collapsing iterations onto one signature turns an iterative loop into a cycle, so
-    parents are kept only when they come earlier in first-submission order.
+    parents are kept only when they come earlier in first-submission order. Spark's
+    parents link stages of one Spark job only; ``driver_order`` adds the order in which the
+    driver ran its jobs.
     """
     ordered = stages.sort_values(["submission_time", "iteration"], kind="stable")
     signatures = list(dict.fromkeys(ordered["stage_signature"]))
     position = {signature: i for i, signature in enumerate(signatures)}
+    follows = driver_order(stages, signatures)
     by_run = runs.set_index("run_id")
     shuffle_partitions = by_run["shuffle_partitions"]
     cfgs = {row["run_id"]: config_from_row(row) for row in runs.to_dict("records")}
@@ -64,6 +152,7 @@ def build_job(
             signature=signature,
             kind=kind,
             parents=parents,
+            after=tuple(p for p in follows[signature] if p not in parents),
             stage_type=optypes.with_repetition(str(rows["stage_type"].mode().iloc[0]), repeated),
             writes_shuffle=bool((rows["V_sh"] > 0).any()),
             writes_output=bool((rows["V_out"] > 0).any()),
@@ -96,8 +185,9 @@ class FitData:
     n: np.ndarray
     S: np.ndarray
     g: np.ndarray
-    T_k: np.ndarray
+    T_k: np.ndarray  # stage windows less FIFO waiting (free_stage_times)
     C: np.ndarray
+    busy: np.ndarray  # busy slot-seconds over N (busy_slot_time)
     # One row per sampled task.
     t_r: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     t_k: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
@@ -107,10 +197,17 @@ class FitData:
     t_v_in: np.ndarray = field(default_factory=lambda: np.empty(0))
     t_v_sh: np.ndarray = field(default_factory=lambda: np.empty(0))
     t_spill: np.ndarray = field(default_factory=lambda: np.empty(0))
+    t_first: np.ndarray = field(default_factory=lambda: np.empty(0))  # 1 in the first wave
 
     @property
     def n_runs(self) -> int:
         return len(self.run_ids)
+
+    def makespans(self) -> np.ndarray:
+        """Per run, Job.makespan of the observed stage times (iteration means, repeated)."""
+        T_k = np.nan_to_num(self.stage_run_mean(self.T_k)) * self.x["repeats"]
+        busy = np.nan_to_num(self.stage_run_mean(self.busy)) * self.x["repeats"]
+        return self.job.makespan(T_k, busy)
 
     def stage_run_mean(self, values: np.ndarray) -> np.ndarray:
         """Mean over iterations, as a (runs, stages) array; NaN where a stage did not run."""
@@ -142,6 +239,8 @@ def build_fit_data(
     r = stages["run_id"].map(run_index).to_numpy(dtype=int)
     k = stages["stage_signature"].map(job.index).to_numpy(dtype=int)
     weight = np.where(runs["source"].to_numpy() == "historical", HISTORICAL_WEIGHT, 1.0)
+    slots = pd.Series({run_id: cfg.N for run_id, cfg in zip(run_ids, cfgs, strict=True)})
+    busy = busy_slot_time(stages, tasks, slots)
     data = FitData(
         job=job,
         hardware=hardware,
@@ -159,16 +258,18 @@ def build_fit_data(
         n=stages["n"].to_numpy(dtype=float),
         S=stages["S"].to_numpy(dtype=float),
         g=stages["g"].to_numpy(dtype=float),
-        T_k=stages["T_k"].to_numpy(dtype=float),
+        T_k=free_stage_times(stages, busy),
         C=stages["C"].to_numpy(dtype=float),
+        busy=busy,
     )
     if tasks is None or tasks.empty:
         return data
 
     # Sampling caps the likelihood size; decision 3 needs tasks as observations, not all of them.
     keep = tasks[tasks["run_id"].isin(run_index) & tasks["stage_signature"].isin(job.index)]
-    keep = keep.groupby(["run_id", "stage_signature", "iteration"], group_keys=False).sample(
-        frac=1.0, random_state=seed)
+    keys = ["run_id", "stage_signature", "iteration"]
+    keep = keep.assign(first=first_wave(keep, slots))
+    keep = keep.groupby(keys, group_keys=False).sample(frac=1.0, random_state=seed)
     keep = keep.groupby(["run_id", "stage_signature", "iteration"]).head(MAX_TASKS_PER_STAGE_RUN)
     keep = keep[keep["duration"] > 0]
     row_of = stages.reset_index().set_index(["run_id", "stage_signature", "iteration"])["index"]
@@ -185,4 +286,5 @@ def build_fit_data(
     data.t_v_in = keep["v_in"].to_numpy(dtype=float)
     data.t_v_sh = keep["v_sh"].to_numpy(dtype=float)
     data.t_spill = keep["spill"].to_numpy(dtype=float)
+    data.t_first = keep["first"].to_numpy(dtype=float)
     return data

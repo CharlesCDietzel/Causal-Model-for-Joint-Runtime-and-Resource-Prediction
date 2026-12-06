@@ -135,7 +135,7 @@ The equations in this section are the **reference forms**. Each is one candidate
 
 | Provenance | Terms | Source |
 | --- | --- | --- |
-| Definition or accounting identity (never replaced) | U_e; n_k; ρ_k as demand over capacity; waves ⌈n_k/N⌉; critical-path sum; u_k as compute share; GPU state bytes P(β_w+β_g+β_o)/z | Spark's unified memory manager; BSP task scheduling; ZeRO (Rajbhandari et al., SC 2020) |
+| Definition or accounting identity (never replaced) | U_e; n_k; ρ_k as demand over capacity; waves max(n_k/N, 1); stage makespan (critical path with shared slots); u_k as compute share; GPU state bytes P(β_w+β_g+β_o)/z | Spark's unified memory manager; BSP task scheduling; ZeRO (Rajbhandari et al., SC 2020) |
 | Published scaling law | θ_0 + θ_1·s/m + θ_2·log m + θ_3·m; 2(N−1)/N · bytes / B_ic; b·Φ/F_gpu; (m−1)/m remote shuffle share; (1 − 1/ρ) share of demand above capacity | Ernest (Venkataraman et al., NSDI 2016); ring all-reduce (Patarasuk & Yuan, 2009) and NCCL's bus bandwidth; roofline; combinatorics under uniform partitioning |
 | Heuristic (a candidate only, replaced if discovery finds better) | Logistic smoothing in h(ρ); GC equation; skew multiplier in W_k; max(compute, load) in T_step; interference slowdown 1 + βL; volume power law | Chosen for shape (monotone, bounded, threshold at ρ = 1) |
 
@@ -202,20 +202,25 @@ The first measurements show where the reference forms miss (Chameleon, `compute_
 
 ### Tier 3: stage runtime
 
-Stage runtime extends Ernest from "input size over machines" to the stage's own volumes, waves and memory regime. With waves w_k = ceil(n_k / N):
+Stage runtime extends Ernest from "input size over machines" to the stage's own volumes, waves and memory regime. With waves w_k = max(n_k / N, 1) and r_k the recomputed share of cached partitions (Tier 2):
 
 ```latex
-T_k = \theta_{0,k} + w_k \left[ \theta_{1,k} \frac{V_k^{in}}{n_k (1 - g_k)} + \theta_{4,k} \frac{S_k}{n_k B_{disk}} + \theta_{5,k} \frac{V_k^{sh}}{n_k B_{net}} \cdot \frac{m-1}{m} \right] + \theta_{2,k} \log m + \theta_{3,k} \, m
+T_k = \theta_{0,k} + \theta_{w,k} + w_k \left[ \theta_{t,k} + (\theta_{1,k} + \theta_{r,k} r_k) \frac{V_k^{in}}{n_k (1 - g_k)} + \theta_{4,k} \frac{S_k}{n_k B_{disk}} + \theta_{5,k} \frac{V_k^{sh}}{n_k B_{net}} \cdot \frac{m-1}{m} \right] + \theta_{r,k} \, q(r_k) \frac{V_k^{in}}{n_k (1 - g_k)} + \theta_{2} \log m + \theta_{3} \, m
 ```
 
-- θ_1: compute cost per byte, inflated by GC.
+- θ_1: compute cost per byte, inflated by GC. θ_r: the same for a recomputed cached partition.
+- θ_t: fixed cost per task (launch, deserialization, opening the split), paid every wave.
+- θ_w: first-wave warm-up (JIT compilation of the stage's generated code, class loading, first reads), paid once per slot and so once per stage.
 - θ_4: spill cost; zero in the in-memory regime because S_k = 0.
 - θ_5: shuffle cost; (m − 1)/m is the share of shuffle data read remotely.
-- θ_2, θ_3: Ernest's aggregation and per-machine coordination terms.
+- q(r) = (1 − r)(1 − (1 − r)^min(n,N)): the recompute tail. With a share r of the cache evicted, the mean task recomputes r of a partition, but the stage ends with its last task, which is a miss with probability 1 − (1 − r)^min(n,N) and then runs (1 − r) of a recompute longer. It fades as waves multiply.
+- θ_2, θ_3: Ernest's aggregation and per-machine coordination terms, shared by the job's stages.
 
 Given observed V, S, g and n, T_k is linear in θ, so it is fitted with non-negative least squares exactly as Ernest is.
 
-Job runtime is the longest path through the stage DAG plus driver overhead: T = θ_drv + max over paths of the sum of T_k. For a linear chain this is a sum; for iterative jobs, iterations × per-iteration path.
+Each of these corrects a miss on Chameleon (see Chameleon environment, first fit). Waves are fluid because Spark hands a freed slot the next task at once: 48 unequal tasks (32 full splits and 16 remainders) on 32 slots took 1.5 task times, not 2. Task durations have an intercept: 2.3 s in Sort's sampling stage, against 0.048 s/MiB. Without θ_t that cost folds into θ_0 and θ_1 at one wave and goes missing at many. The first wave of tasks is slower than later ones, and a join's scan that ran first had tasks 2–4 s slower than its twin that ran second. One-wave stages reading a partly evicted cache end with their slowest task: K-Means at 80% of its cache resident had a median task of 0.48 s, a slowest of 1.49 s and a stage of 1.53 s.
+
+Job runtime is the makespan of the stage DAG plus driver overhead, T = θ_drv + makespan. A stage starts when its predecessors finish: its Spark parents, and the stages the driver ran before submitting it. Spark records parents only within one Spark job, but drivers run jobs one after another (a listing job, a sort's sampling job, each K-Means iteration), so the stage DAG also gets an edge from A to B when B was submitted after A completed in most runs. Stages with the same predecessors (a join's scans) are submitted together and share the N slots: under FIFO the later one waits out the earlier one's busy slot-time b_k = (n_k / (w_k N)) × (the per-task terms of T_k). So stage k finishes at its start plus the busy time of its earlier siblings plus T_k. Without siblings this is the longest path, and for iterative jobs, iterations × per-iteration path.
 
 ### Tier 3: resource outcomes
 
@@ -294,19 +299,22 @@ Operator types are used instead of workload types for three reasons. They recur 
 
 A library lists candidate terms, each with a mechanism. A candidate model is a non-negative combination of a subset that contains the anchor terms, and the reference form is one such subset. Terms enter linearly, so the NNLS initialization and the NumPyro fit work unchanged for every candidate. This is the Performance Model Normal Form of Extra-P (Calotoiu et al., SC 2013; multi-parameter version, CLUSTER 2016), restricted to terms with a mechanism.
 
-**Spark stage runtime T_k.** Per-task terms are multiplied by the waves w_k, as in the reference form.
+**Spark stage runtime T_k.** Per-task terms are multiplied by the waves w_k, as in the reference form. Terms marked "in m" are judged only once at least 3 jobs have runs on more than one machine count. Until then every candidate keeps the reference form's choice of them, rather than dropping a cost the data cannot show (all remote-shuffle features are zero at m = 1). The warm-up term always keeps its reference status in selection: its stage-level column, w · (1/w), equals θ_0's, so only the first-wave flag on task durations separates them, and the stage-time scorer would drop it as redundant. The first discovery run did drop it from shuffle-map stages, and those forms then overpredicted every multi-wave held-out run by 10–15%.
 
-| Term | Mechanism | Anchor |
-| --- | --- | --- |
-| θ_0 | Stage scheduling overhead | Yes |
-| V^in / (n(1 − g)) | Per-byte compute, inflated by GC | Yes |
-| (V^in/n) · log(V^in/n) / (1 − g) | In-task sort or tree aggregation | |
-| S / (n B_disk) | Spill write and reread | Yes (zero without spill) |
-| V^sh / (n B_net) · (m − 1)/m | Remote shuffle read | |
-| V^sh / (n B_disk) | Local shuffle write | |
-| skew · V^in / n, outside the waves | Straggler: the last task holds the hot key | |
+| Term | Mechanism | Anchor | Reference |
+| --- | --- | --- | --- |
+| θ_0 | Stage scheduling overhead | Yes | Yes |
+| V^in / (n(1 − g)) | Per-byte compute, inflated by GC | Yes | Yes |
+| r V^in / (n(1 − g)), plus the recompute tail outside the waves | Recomputing evicted cached partitions | Yes (zero without cache) | Yes |
+| S / (n B_disk) | Spill write and reread | Yes (zero without spill) | Yes |
+| 1 | Per-task overhead | | Yes |
+| 1 / w, so once per stage | First-wave warm-up | | Yes |
+| V^sh / (n B_net) · (m − 1)/m | Remote shuffle read (in m) | | Yes |
+| (V^in/n) · log(V^in/n) / (1 − g) | In-task sort or tree aggregation | | |
+| V^sh / (n B_disk) | Local shuffle write | | |
+| skew · V^in / n, outside the waves | Straggler: the last task holds the hot key | | |
 
-**Job-level coordination terms in m:** log m (tree aggregation and broadcast), m (serial per-machine driver work), m log m (driver-side merge of per-machine results) and m² (all-to-all shuffle connection setup). A subset holds at most two of them, because Phase B has only three values of m.
+**Job-level coordination terms in m:** log m (tree aggregation and broadcast), m (serial per-machine driver work), m log m (driver-side merge of per-machine results) and m² (all-to-all shuffle connection setup). A subset holds at most two of them, because Phase B has only three values of m. All are in m, so until 3 jobs span several machine counts the unit falls back to its reference form, log m and m.
 
 **Tier 1 volumes V_k:** the reference power law with the entries of z(d, p) chosen by sparse selection, plus a saturating candidate log V = log min(a·s^b, c·D·r) for aggregation outputs. The saturating candidate reflects that an aggregation emits at most one record per distinct key (D distinct keys, r bytes per record).
 
@@ -508,7 +516,7 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 **Data characteristics d** are computed once per input from a 0.1% sample: record count, mean record size, HyperLogLog distinct count of the main key, share of records held by the top 1% of keys, and fraction of zero values for numeric data.
 
-**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash their operator scopes plus the names and types of their RDDs, normalized like plans. Not the call site: Spark takes it from the first frame outside Spark core, and inside MLlib which frame that is changed between runs of one K-Means program, splitting its stages. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
+**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash their operator scopes plus the names and types of their RDDs, normalized like plans. Both hash whether the stage is its Spark job's result stage (the job's largest stage id) or a shuffle-map stage. A global sort's range-partitioner sample is a result stage that reads the whole input and writes nothing; the sort's map stage has the same plan and scopes but writes the shuffle, and took a quarter of the time. K-Means' caching pass and its iterations differ the same way. Not the call site: Spark takes it from the first frame outside Spark core, and inside MLlib which frame that is changed between runs of one K-Means program, splitting its stages. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
 
 **Storage.** Two Parquet tables:
 
@@ -522,7 +530,7 @@ Fitting is modular first, then joint: each node is fitted on its observed parent
 0. **Forms.** Run Functional-form discovery on the pooled profiling data. Steps 1–6 then fit each retained form of each node; the equations they name are the reference forms.
 1. **Tier 1.** For each stage, robust linear regression (Huber loss) of log V_k on log s and z(d, p), with b_k ≥ 0.
 2. **Tier 2.** Fit W_k from task-level peakExecutionMemory against V_k / n_k and skew. Tasks in stages without spill are exact observations; tasks in spilling stages are capped at usable memory and enter as lower bounds (censored likelihood). Then fit (τ, λ) and the GC parameters by bounded nonlinear least squares (scipy least_squares, method trf) using observed ρ, S and g. Runs from Phase A step 2 are what make τ identifiable.
-3. **Tier 3.** Fit the per-task compute, spill and shuffle terms from task-level durations, then fit stage-level T_k with θ_2 and θ_3 shared across all stages of the job. The six-column NNLS fit per stage is kept only as the initialization and the Ernest baseline. Fit θ_drv on job-level residuals.
+3. **Tier 3.** Fit the per-task terms from task-level durations, then fit stage-level T_k with θ_2 and θ_3 shared across all stages of the job. A task is in its stage's first wave when its task id is among the stage's N lowest (Spark numbers tasks in launch order). Stage times are observed windows less the time a stage waited for an earlier sibling's slots, its busy slot-time over the overlap (summed task run time over N). Both fits weight errors by the fitted value rather than the observed one (a gamma-GLM working weight). Runtimes add up, so the mean is what matters, and error relative to each observation pulls the fit toward short values when the outcome is bimodal, as a join's scans are when either may run first and pay the warm-up. The six-column NNLS fit per stage is kept only as the initialization and the Ernest baseline. Fit θ_drv on job-level residuals.
 4. **Noise.** Estimate σ_i from residuals and replicate runs; estimate the per-run random-effect variance from correlated stage residuals.
 5. **Joint refinement (optional).** Implement the whole forward pass in JAX or PyTorch with softplus-parameterized non-negative parameters. Initialize from steps 1–4 and minimize the sum over nodes of squared log errors, feeding predicted (not observed) parents downstream. This reduces error compounding when predictions chain through Tier 1 → Tier 2 → Tier 3.
 6. **Residual learners.** Fit last, on residuals of the refined model.
@@ -540,7 +548,7 @@ Every query is an intervention do(x) on Tier 0 followed by a forward pass throug
 1. Draw one retained form per node with the stacking weights, then that form's parameters (posterior sample or bootstrap refit) and a run effect η_run.
 2. Compute Tier 1: V_k and n_k for every stage.
 3. Compute Tier 2: W_k, C, ρ_k, S_k, g_k.
-4. Compute Tier 3: T_k with exact ceil for waves; T by longest path; u_k, M_peak.
+4. Compute Tier 3: T_k and busy slot-time b_k; T by makespan; u_k, M_peak.
 5. Repeat 1,000 times; report P50, P95 and the 90% interval.
 
 **Supported queries:**
@@ -597,7 +605,7 @@ These decisions are fixed for v1, and the sections above already reflect them. I
 | 3 | Few observations per stage | Tier 2 terms and the per-task compute term are fitted from task-level metrics, so each task is an observation. θ_2 and θ_3 are shared across a job's stages. Hierarchical priors are used from the first fitting milestone. |
 | 4 | One fitting path | NumPyro is the single fitting path. Modular NNLS fits serve only as initialization and as the Ernest baseline. |
 | 5 | Spark environment | Spark 3.5 with the standalone cluster manager inside each lease; Adaptive Query Execution disabled; input copied to a per-partition HDFS or local disk, whichever sets up faster for that job. spark.buffer.pageSize is fixed at 1 MiB, so measured W does not depend on memory settings. Shuffle partitions are fixed per job (a Tier 0 setting), large enough per task to clear the page floor in Phase A step 2. Executors log GC. |
-| 6 | Stage signatures | SQL jobs: hash of the physical-plan operator chain (operator names and key expressions, not literal values). RDD jobs: hash of operator scopes plus normalized RDD names and types (not the call site, which varies between runs inside MLlib). A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. |
+| 6 | Stage signatures | SQL jobs: hash of the physical-plan operator chain (operator names and key expressions, not literal values). RDD jobs: hash of operator scopes plus normalized RDD names and types (not the call site, which varies between runs inside MLlib). Both include result stage against shuffle-map stage. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. |
 | 7 | Input size for GPU training | Split into dataset size, which sets steps per epoch and total runtime, and per-step inputs (batch size, sequence length or image size), which set step time and memory. |
 | 8 | Job specification | One YAML file per job declares the entry point, job parameters p with types, data characteristics d to extract, profiling sweep values and the workload family. |
 | 9 | Chameleon environment | See below. |
@@ -645,10 +653,10 @@ profile:
   | K-Means (cache recomputed) | Slowdown against generous memory | 1.5 | 1.46 | 1.52 | 1.66 |
   | K-Means (cache recomputed) | Slowdown against generous memory | 3 | 1.59 | 1.88 | 2.00 |
 
-  Spill amounts agree within 5% across scales. The recompute slowdown agrees at ρ = 1.5 but grows with scale at ρ = 3, by 26% at 16%, so small-input profiling underpredicts the cost of the recompute regime there. Each recomputed partition rereads and decodes its input, and that cost per iteration does not scale with ρ alone. Every run at f_spark succeeded except K-Means at 2 GiB executors (the user-memory floor) and one aggregation run skipped below the page floor.
-- **First fit and form discovery (lease 2, December 2026).** The 111 successful runs were ingested (90 training, 21 held out) and fitted per job, with form discovery on the training runs only. That needed the Tier 1 split rule (Spark's task counts, matched for every stage execution) and separate jobs for the uniform- and Zipf-key aggregations, whose plans differ. Results:
+  Spill amounts agree within 5% across scales. The recompute slowdown agrees at ρ = 1.5 but grows with scale at ρ = 3, by 26% at 16%, so small-input profiling seemed to underpredict the cost of the recompute regime there. The fitted model accounts for it: refitted on 2% runs, it predicts the 8% and 16% recompute runs within 10% (see first fit below). Every run at f_spark succeeded except K-Means at 2 GiB executors (the user-memory floor) and one aggregation run skipped below the page floor.
+- **First fit and form discovery (lease 2, December 2026).** The 111 successful runs were ingested (90 training, 21 held out) and fitted per job, with form discovery on the training runs only. That needed the Tier 1 split rule (Spark's task counts, matched for every stage execution) and separate jobs for the uniform- and Zipf-key aggregations, whose plans differ. Held-out runs are at 8% and 16% of s_target, so they test size and regime extrapolation at once. The first fit missed both:
 
-  | Job | Training MAPE | Held-out MAPE | Held-out ratio, predicted/observed |
+  | Job | First fit: training MAPE | First fit: held-out MAPE | Held-out ratio, predicted/observed |
   | --- | --- | --- | --- |
   | Hash aggregation | 7% | 54% (40% with reference forms) | 1.05 at generous memory, 1.1–2.1 at ρ = 1.5 and 3 |
   | Hash aggregation, Zipf key | 7% | none held out | |
@@ -657,10 +665,30 @@ profile:
   | K-Means, cache on disk | 6% | none held out | |
   | Sort | 29% | 36% | 0.60–0.67 |
 
-  Held-out runs are at 8% and 16% of s_target, so they test size and regime extrapolation at once. Sort and the join are underpredicted even at generous memory, a Tier 1 or Tier 3 scaling miss. K-Means is underpredicted most in the recompute regime, the scale effect in the table above. Discovery selected:
-  - **Spill:** a step, log(S/V) = c (a constant share of the shuffle volume once a stage spills), in every bootstrap resample. It was admissible only after the boundary requirement was dropped (see Symbolic regression for the regime functions).
-  - **GC:** forms in the heap ratio alone, with no ρ term, retained as two forms with the top one winning 16% of resamples. The seed form was rejected because one aggregation stage's GC fell as ρ rose.
-  - **Coordination:** no terms. Stage runtime dropped the remote-shuffle term. Every run was on one machine (see the driver-host failure above), so neither cost was in the data, and forms selected here would understate them on more machines.
+  The causes were structural, not in any one fitted constant. Sort's training runs were already 30% low, which pointed at how stage times add up to T rather than at extrapolation:
+  - **Merged stages.** Sort's range-partitioner sample and its map stage shared a signature, as did K-Means' caching pass and its iterations. Fixed by hashing the stage kind (see Instrumentation).
+  - **Missing driver order.** Spark's parents link stages within one Spark job only. Listing, sampling and iteration jobs looked parallel, so the longest path took the largest of them, and θ_drv absorbed the rest as a constant (23 s for K-Means). Fixed by the driver-order edges and the makespan (see Tier 3: stage runtime).
+  - **Shared slots.** The join's scans run together. The longest path took the larger where FIFO gives about the sum of busy times, and the wait leaked into θ_0 (3.4–3.7 s against 0.5 s elsewhere).
+  - **Whole waves, and per-task costs folded into θ_1.** 48 tasks on 32 slots took 1.5 task times. Task durations had intercepts and a slower first wave that one-wave runs could not separate from θ_0 and θ_1.
+  - **The recompute tail.** One-wave stages over a partly evicted cache end with their slowest task, a miss.
+  - **Fitting for the median.** Error relative to each observation pulled task and stage fits toward the short values.
+
+  After these fixes, the store was rebuilt from the raw events and refitted (results/fit/20261206-034253):
+
+  | Job | Training MAPE, reference / discovered | Held-out MAPE, reference / discovered | Held-out 90% coverage, reference |
+  | --- | --- | --- | --- |
+  | Hash aggregation | 3.5% / 1.7% | 17% / 23% | 40% |
+  | Hash aggregation, Zipf key | 2.9% / 1.0% | none held out | |
+  | Sort-merge join | 2.0% / 2.0% | 7.1% / 6.5% | 100% |
+  | K-Means, cache in memory | 3.8% / 4.1% | 2.2% / 2.0% | 100% |
+  | K-Means, cache on disk | 3.9% / 4.3% | none held out | |
+  | Sort | 1.8% / 1.6% | 6.6% / 7.7% | 83% |
+
+  Held-out ratios under the reference forms are now 0.87–0.98 for Sort, 1.06–1.09 for the join and 0.94–1.00 for K-Means, at generous memory and in both regimes. The aggregation's remaining error is its deepest-spill runs (ρ ≈ 3), overpredicted by 25–41% although predicted spill bytes are only 5–48% high. Its spill cost θ_4 is fitted from runs at 2.8 GB, where spill landed in the page cache. Discovery on the refitted store selected:
+  - **Spill:** a step, S/V = c (a constant share of the shuffle volume once a stage spills), in every bootstrap resample. It was admissible only after the boundary requirement was dropped (see Symbolic regression for the regime functions).
+  - **GC:** forms in the heap ratio alone, with no ρ term, retained as two forms with the top one winning 67% of resamples (16% in the first fit). The seed form was rejected because one aggregation stage's GC fell as ρ rose.
+  - **Coordination and remote shuffle:** the reference forms, because no job had runs on more than one machine count (see the driver-host failure above). The first fit, before that rule, dropped both.
+  - **Stage runtime:** the reference form with and without the per-task term for shuffle-map stages, which is unstable (the top form won 14% of resamples); the reference form by fallback for the other operator types. A first discovery run on the refitted store dropped the warm-up term from shuffle-map stages and overpredicted multi-wave held-out runs by 10–15%; warm-up is now kept out of stage-level selection (see Term libraries).
   - **W and V:** the reference forms, by fallback for most operator types (fewer than 3 jobs each).
 - **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, more than twice this work's 1,250 SU share (see Budget plan).
 - **Lease length.** Leases last a few hours to a day at most (see Budget plan); the 7-day maximum is out of reach of the budget. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
@@ -676,9 +704,9 @@ profile:
 - Thresholds for form discovery (10% stability, K = 5, the fallback at 3 jobs or 20 stage instances): tune on milestone 1 data, then freeze before any test split is evaluated.
 - Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan). Sweep f_spark as well as M_e: the deployment question is still the smallest M_e, but the knee in M_e mixes the pool with user memory.
 - M_base: add an executor plugin that reports old-generation usage after collection (see Instrumentation). Until then M_base is fitted from peak heap metrics and overstates the base.
-- Recompute at scale: the K-Means recompute slowdown at ρ = 3 grew 26% from 2% to 16% of s_target. Check on more iterative jobs whether a term in the data volume per executor is needed alongside the recompute fraction, before milestone 3 evaluates regime extrapolation.
-- Size extrapolation: the first fit underpredicted Sort and the join by 20–40% at 8–16% of s_target, even at generous memory. Find which Tier 1 or Tier 3 term misses before Phase B data arrives.
-- Discovery from one machine count: forms selected from runs that all have the same m drop the coordination and remote-shuffle terms they cannot see. Either rerun discovery once runs span several m, or fall back to reference forms for those units when they do not.
+- Task launch and finish times: the listener records each task's run time but not when it started, so a stage's wait for an earlier sibling's slots is inferred from busy slot-time spread evenly over the sibling's window. Record TaskInfo.launchTime and finishTime and measure the wait instead.
+- Warm-up order: the first-wave warm-up belongs to whichever sibling runs first, which varies between runs of one join, so the per-stage θ_w averages it. A job-level warm-up paid by the first stage to run may fit better once more SQL jobs are profiled.
+- Recompute at scale, beyond these jobs: the recompute tail and the mean-unbiased task fit took K-Means' held-out recompute runs (8–16% of s_target) from 0.52–0.64× to 0.94–1.00×. Check on logistic regression, the other iterative job, before milestone 3 evaluates regime extrapolation.
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
 ## Implementation plan
@@ -748,7 +776,7 @@ def forward(job, x, params, eta_run):
         g = tier2.gc_fraction(rho, x.M_e, params[k])
         T = tier3.stage_runtime(V_in, V_sh, S, g, n, x, params[k]) * exp(eta_run)
         out[k] = dict(V_in=V_in, V_sh=V_sh, n=n, W=W, rho=rho, S=S, g=g, T=T)
-    T_job = params.theta_drv + job.longest_path(lambda k: out[k]["T"])
+    T_job = params.theta_drv + job.makespan(lambda k: out[k]["T"], lambda k: out[k]["busy"])
     M_peak = params.M_base + min(x.U_e, max(x.c_e * o["W"] for o in out.values()) + C)
     return T_job, M_peak, out
 ```

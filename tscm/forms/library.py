@@ -32,6 +32,12 @@ class Term:
     mechanism: str
     anchor: bool = False
     reference: bool = False
+    # Identifiable only from runs on several machine counts: its feature is a function of
+    # m alone, or vanishes at m = 1.
+    machines: bool = False
+    # Identifiable only from task durations: at stage level its column equals theta_0's,
+    # so stage-time scoring cannot judge it.
+    task_level: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,11 +62,27 @@ class Library:
     def reference(self) -> frozenset[str]:
         return frozenset(t.name for t in self.terms if t.reference)
 
-    def candidates(self, available: frozenset[str] | None = None) -> list[frozenset[str]]:
+    @property
+    def machine_terms(self) -> frozenset[str]:
+        return frozenset(t.name for t in self.terms if t.machines)
+
+    def candidates(self, available: frozenset[str] | None = None,
+                   machines: bool = True) -> list[frozenset[str]]:
         """Every subset containing the anchors, restricted to ``available`` terms.
 
-        The reference form is always first, so ties and fallbacks resolve to it.
+        The reference form is always first, so ties and fallbacks resolve to it. Terms the
+        selection data cannot judge keep the reference form's choice in every candidate:
+        task-level terms always, and terms in m when ``machines`` is False.
         """
+        fixed = frozenset(t.name for t in self.terms if t.task_level)
+        if not machines:
+            fixed |= self.machine_terms
+        if fixed:
+            return [c for c in self._subsets(available)
+                    if c & fixed == self.reference & fixed]
+        return self._subsets(available)
+
+    def _subsets(self, available: frozenset[str] | None) -> list[frozenset[str]]:
         names = self.names if available is None else self.names & available
         if self.exclusive:
             ordered = sorted(names, key=lambda n: (n not in self.reference, n))
@@ -88,22 +110,26 @@ STAGE_RUNTIME_LIBRARY = Library(STAGE_RUNTIME, (
     Term("fixed", ("theta0",), "Stage scheduling overhead", anchor=True, reference=True),
     Term("compute", ("theta1",), "Per-byte compute, inflated by GC", anchor=True,
          reference=True),
+    Term("task", ("theta_task",), "Per-task overhead: launch, deserialization, opening the "
+         "split; paid once per wave", reference=True),
+    Term("warm", ("theta_warm",), "First-wave warm-up: JIT compilation, class loading, first "
+         "reads; paid once per slot", reference=True, task_level=True),
     Term("recompute", ("theta_r",), "Recomputing evicted cached partitions (zero without "
          "cache)", anchor=True, reference=True),
     Term("spill", ("theta4",), "Spill write and reread (zero without spill)", anchor=True,
          reference=True),
     Term("sort", ("theta_sort",), "In-task sort or tree aggregation, n log n"),
     Term("shuffle_remote", ("theta5",), "Remote shuffle read, (m - 1)/m of the data",
-         reference=True),
+         reference=True, machines=True),
     Term("shuffle_local", ("theta_shl",), "Local shuffle write to disk"),
     Term("straggler", ("theta_skew",), "Straggler: the last task holds the hot key"),
 ))
 
 COORDINATION_LIBRARY = Library(COORDINATION, (
-    Term("log_m", ("theta2",), "Tree aggregation and broadcast", reference=True),
-    Term("m", ("theta3",), "Serial per-machine driver work", reference=True),
-    Term("m_log_m", ("theta_mlogm",), "Driver-side merge of per-machine results"),
-    Term("m2", ("theta_m2",), "All-to-all shuffle connection setup"),
+    Term("log_m", ("theta2",), "Tree aggregation and broadcast", reference=True, machines=True),
+    Term("m", ("theta3",), "Serial per-machine driver work", reference=True, machines=True),
+    Term("m_log_m", ("theta_mlogm",), "Driver-side merge of per-machine results", machines=True),
+    Term("m2", ("theta_m2",), "All-to-all shuffle connection setup", machines=True),
 ), max_optional=MAX_COORDINATION_TERMS)
 
 WORKING_SET_LIBRARY = Library(WORKING_SET, (
@@ -159,8 +185,8 @@ INTERFERENCE_LIBRARY = Library(INTERFERENCE, (
 
 # Parameters per node, for stacking: a draw takes all of a unit's parameters from one form.
 UNIT_PARAMS = {
-    STAGE_RUNTIME: ("theta0", "theta1", "theta_r", "theta_sort", "theta4", "theta5",
-                    "theta_shl", "theta_skew"),
+    STAGE_RUNTIME: ("theta0", "theta1", "theta_task", "theta_warm", "theta_r", "theta_sort",
+                    "theta4", "theta5", "theta_shl", "theta_skew"),
     COORDINATION: ("theta2", "theta3", "theta_mlogm", "theta_m2", "theta_drv"),
     WORKING_SET: ("omega0", "omega1", "omega2", "omega3"),
     VOLUME: ("a_in", "b_in", "phi_in", "sat_in", "a_sh", "b_sh", "phi_sh", "sat_sh",

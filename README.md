@@ -47,7 +47,6 @@ The design could not be implemented literally in these places.
 | --- | --- | --- | --- |
 | `h(ρ)` | `(1 − 1/ρ) σ(...)` | First factor clamped at 0 | Unclamped, spill is negative for ρ < 1 |
 | Stage input | `V_in` is `inputMetrics.bytesRead` | Adds shuffle reads | Shuffle-reading stages read no input files, so `log V` is undefined for them |
-| Cached-data recompute | Described, but no term in `T_k` | Added `θ_r · r_k · V_in / (n_k (1 − g_k))` in the waves bracket | The memory cliff of the top-priority workload family has no other path into runtime |
 | `U_storage` | Undefined | The whole unified pool, `U_e` | Storage can borrow all of it while execution is idle |
 | Storage | Two tables | Adds a `tasks` table | Decisions 2 and 3 need per-task peak memory and duration |
 | `u_k` | Compute time / `T_k` | Also scaled by slots filled, `n_k / (w_k N)` | Otherwise 4 tasks on 16 slots report full utilization |
@@ -109,24 +108,43 @@ from the pool, so its working sets are inflated.
 
 `experiments/fit_store.py` fits each of the six jobs (the Zipf-key aggregation is its own
 job, since its plan differs) and runs form discovery with PySR on the training runs only.
-It then scores the held-out runs under the reference and the discovered forms. On the
-latest run (`results/fit/`, about 5 minutes):
+It then scores the held-out runs (8% and 16% of `s_target`, at generous memory and `ρ` = 1.5
+and 3) under the reference and the discovered forms. It takes about 6 minutes.
 
-- **Training error** is 6–10% MAPE for the aggregations, the join and K-Means with a
-  disk-backed cache, 21% for K-Means and 28–29% for Sort.
-- **Held-out error** (8% and 16% of `s_target`, at generous memory and `ρ` = 1.5 and 3) is
-  25–54% MAPE. Sort and the join are underpredicted by 20–40% even at generous memory, a
-  size-scaling miss. K-Means is underpredicted most in the recompute regime (0.52–0.64× of
-  observed), the scale effect the memory test found. The aggregation's regime runs are
-  overpredicted by up to 2×.
-- **Spill:** selection chose a step at `ρ = 1`, a constant fraction of the shuffle volume
-  once a stage spills, in every bootstrap resample.
-- **GC:** the selected forms depend on the heap ratio only, with no `ρ` term. They are
-  unstable (the top form won 16% of resamples).
-- **Coordination and network:** selection dropped every coordination term and the
-  remote-shuffle term, because no run used more than one machine.
-- Discovered forms changed prediction error little, and made it worse for the
-  aggregation's held-out runs (54% against 40%).
+The first fit missed badly: 25–54% held-out MAPE, with Sort and the join 20–40% low even at
+generous memory and K-Means at 0.52–0.64× of observed in the recompute regime. The causes were
+in how stage times combine, not in any one constant (details in ARCHITECTURE.md, Chameleon
+environment):
+
+- a result stage and a shuffle-map stage with the same operators shared a signature
+- the stage DAG lacked the order in which the driver ran its Spark jobs, so sequential stages
+  looked parallel
+- concurrent stages (a join's scans) were not charged for sharing slots
+- waves were whole, and per-task overhead and first-wave warm-up had no terms
+- one-wave stages over a partly evicted cache end with their slowest task
+- the fits were relative to each observation, which pulls toward the short values
+
+After those fixes and a rebuild of the store from the raw events
+(`results/fit/20261206-034253`):
+
+| Job | Training MAPE | Held-out MAPE | Held-out 90% coverage |
+| --- | --- | --- | --- |
+| Hash aggregation | 3.5% | 17% | 40% |
+| Hash aggregation, Zipf key | 2.9% | none held out | |
+| Sort-merge join | 2.0% | 7.1% | 100% |
+| K-Means, cache in memory | 3.8% | 2.2% | 100% |
+| K-Means, cache on disk | 3.9% | none held out | |
+| Sort | 1.8% | 6.6% | 83% |
+
+These are the reference forms; the discovered ones are within 1.5 points, except the
+aggregation's held-out error (23%). The aggregation's misses are its deepest-spill runs,
+overpredicted by 25–41%: its spill cost was fitted at 2.8 GB, where spill landed in the
+page cache.
+
+Discovery selected a step for spill (a constant share of the shuffle volume once a stage
+spills) and heap-only GC forms. It kept the reference coordination and remote-shuffle terms,
+because no job ran on more than one machine count, and the reference stage runtime, with or
+without the per-task term for shuffle-map stages.
 
 Getting there fixed several faults that only real data exposed. The task-count rule now
 follows Spark's file splits (see ARCHITECTURE.md, Tier 1); with the old rule the aggregation's
@@ -184,11 +202,14 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
   collection (ARCHITECTURE.md, Instrumentation).
 - Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection, and the
   heap-only forms that do are unstable.
-- Held-out runs at 8–16% of `s_target` are predicted to 25–54% MAPE, and Sort's training
-  error is 28%. Size scaling and the recompute cost at scale need work before Phase C.
-- Forms discovered from one-machine data drop the coordination and remote-shuffle terms.
-  Discovery must rerun once multi-machine runs exist, or those units should fall back to
-  the reference forms when the training runs span a single machine count.
+- The aggregation's deepest-spill held-out runs are overpredicted by 25–41%; its spill cost
+  `θ_4` comes from 2.8 GB runs whose spill stayed in the page cache.
+- A stage's wait for an earlier sibling's slots is inferred, not measured: the listener does
+  not record task launch and finish times.
+- Warm-up belongs to whichever of a join's scans runs first, which varies between runs, so
+  the per-stage warm-up term only averages it.
+- Coordination and remote-shuffle forms are the reference forms until 3 jobs have runs on
+  more than one machine count; no Spark run has yet.
 - `s` is bytes on disk, and the experiment measures the input file size with `stat` from the
   next lease on. Lease 2's size (332.05 MiB per file) was inferred from Sort's scans.
 - NUTS takes about 5 minutes for 13 runs on 16 cores, not the design's "seconds to a minute".

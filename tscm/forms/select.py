@@ -190,16 +190,19 @@ def _wave_features(data: FitData, fit: ModularFit) -> dict[str, np.ndarray]:
         x["queueing"])
     speed = tier3.compute_speed(x["kappa"], x["beta_c"], x["L_node"], x["queueing"])[r]
     r_row = recompute_fraction(data, fit.params)
-    per_task = tier3.task_features(data.V_in / data.n, data.V_sh / data.n, data.S / data.n,
-                                   data.g, r_row, x["m"][r], B_disk[r], B_net[r])
     w = tier3.waves(data.n, x["N"][r])
+    per_task = tier3.task_features(data.V_in / data.n, data.V_sh / data.n, data.S / data.n,
+                                   data.g, r_row, x["m"][r], B_disk[r], B_net[r], first=1.0 / w)
     columns = {name: w * per_task[name] * (speed if name in tier3.SPEED_SCALED else 1.0)
                for name in tier3.TASK_PARAMS}
+    columns["recompute"] = columns["recompute"] + speed * per_task["compute"] * \
+        tier3.recompute_tail(r_row, data.n, x["N"][r])
     columns["straggler"] = speed * x["skew"][r] * per_task["compute"]
     return columns
 
 
-_TERM_COLUMN = {"compute": "compute", "recompute": "recompute", "sort": "sort",
+_TERM_COLUMN = {"compute": "compute", "task": "task", "warm": "warm", "recompute": "recompute",
+                "sort": "sort",
                 "spill": "spill", "shuffle_remote": "shuffle", "shuffle_local": "shuffle_local",
                 "straggler": "straggler"}
 
@@ -379,6 +382,11 @@ def op_types(datasets: Sequence[FitData], forms: Forms) -> list[str]:
     return seen
 
 
+def machine_jobs(datasets: Sequence[FitData]) -> int:
+    """Jobs whose runs span more than one machine count."""
+    return sum(bool(np.ptp(d.x["m"]) > 0) for d in datasets)
+
+
 def _instances(datasets, forms, op_type) -> int:
     return int(sum(_stage_rows(d, forms, op_type).sum() for d in datasets))
 
@@ -403,13 +411,23 @@ def discover(
     base = {d.job.job_id: fit_modular(d) for d in datasets}
     by_id = {d.job.job_id: d for d in datasets}
     total = sum(d.r.size for d in datasets)
+    # Terms in m need jobs profiled on several machine counts; until MIN_JOBS have been,
+    # they keep their reference form rather than being dropped for lack of evidence.
+    machines = machine_jobs(datasets) >= MIN_JOBS
 
-    coordination_candidates = lib.COORDINATION_LIBRARY.candidates()
-    coordination = select_unit(
-        lib.COORDINATION, JOB_LEVEL, coordination_candidates,
-        {c: len(c) for c in coordination_candidates},
-        {j: coordination_scorer(by_id[j], base[j]) for j in by_id},
-        total, lib.COORDINATION_LIBRARY.reference, _term_form, seed, bootstrap)
+    if machines:
+        coordination_candidates = lib.COORDINATION_LIBRARY.candidates()
+        coordination = select_unit(
+            lib.COORDINATION, JOB_LEVEL, coordination_candidates,
+            {c: len(c) for c in coordination_candidates},
+            {j: coordination_scorer(by_id[j], base[j]) for j in by_id},
+            total, lib.COORDINATION_LIBRARY.reference, _term_form, seed, bootstrap)
+    else:
+        coordination = Unit(
+            lib.COORDINATION, JOB_LEVEL, (_term_form(lib.COORDINATION_LIBRARY.reference),),
+            fallback=True, instances=total, jobs=len(datasets),
+            reason=f"{machine_jobs(datasets)} job(s) ran on more than one machine count; "
+                   f"terms in m need {MIN_JOBS}")
     units = [coordination]
     with_coordination = Forms(units=(coordination,), group_by=group_by)
     refit = {d.job.job_id: fit_modular(d, with_coordination) for d in datasets}
@@ -425,7 +443,7 @@ def discover(
              lambda d, t: working_set_scorer(d, base[d.job.job_id], shell, t)),
             (volume_library, lambda d, t: volume_scorer(d, shell, t)),
         ):
-            candidates = library.candidates()
+            candidates = library.candidates(machines=machines)
             units.append(select_unit(
                 library.node, op_type, candidates, {c: len(c) for c in candidates},
                 {d.job.job_id: make(d, op_type) for d in datasets}, instances,

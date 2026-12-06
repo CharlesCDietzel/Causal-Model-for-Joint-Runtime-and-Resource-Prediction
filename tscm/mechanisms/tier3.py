@@ -9,20 +9,22 @@ from tscm.model import SPARK_RESERVED, MiB, array_namespace
 # Terms of the stage runtime equation, in the order "why is it slow?" reports them. The
 # reference form uses compute, recompute, spill, shuffle, fixed and coordination; the rest
 # are library candidates that stay zero unless form discovery selects them.
-TERMS = ("compute", "recompute", "sort", "spill", "shuffle", "shuffle_local", "straggler",
-         "fixed", "coordination")
+TERMS = ("compute", "task", "warm", "recompute", "sort", "spill", "shuffle",
+         "shuffle_local", "straggler", "fixed", "coordination")
 
 # Per-task features and the parameter multiplying each. Compute-like ones also take the
 # machine-type speed factor.
 TASK_PARAMS = {
     "compute": "theta1",
+    "task": "theta_task",
+    "warm": "theta_warm",
     "recompute": "theta_r",
     "sort": "theta_sort",
     "spill": "theta4",
     "shuffle": "theta5",
     "shuffle_local": "theta_shl",
 }
-SPEED_SCALED = frozenset({"compute", "recompute", "sort"})
+SPEED_SCALED = frozenset({"compute", "task", "warm", "recompute", "sort"})
 
 # Job-level coordination terms in m, and their parameters.
 COORDINATION_PARAMS = {"log_m": "theta2", "m": "theta3", "m_log_m": "theta_mlogm",
@@ -30,8 +32,25 @@ COORDINATION_PARAMS = {"log_m": "theta2", "m": "theta3", "m_log_m": "theta_mlogm
 
 
 def waves(n, N):
+    """Task waves: n / N, and at least one.
+
+    Spark hands a freed slot the next task at once, so waves do not run in lockstep: 48
+    tasks on 32 slots take about 1.5 task times when the tasks differ in size, as the split
+    rule makes them (32 full splits and 16 remainders). Sort's 48-task input stage took
+    13.2 s with 11.6 s of busy slot time; whole waves, ceil(n / N), would give 15.5 s.
+    """
     xp = array_namespace(n, N)
-    return xp.ceil(n / N)
+    return xp.maximum(n / N, 1.0)
+
+
+def slot_time(terms, n, N):
+    """A stage's busy slot-seconds over N: its task time if it had the slots to itself.
+
+    The per-task terms of ``runtime_terms`` are per wave; n / (waves N) of the slots are
+    busy in a wave. Stage overheads (theta_0, coordination) hold no slot.
+    """
+    busy = sum(terms[name] for name in TASK_PARAMS)
+    return n / (waves(n, N) * N) * busy
 
 
 MIN_SHARE = 0.05  # queueing form: a link never keeps less than 5% of its bandwidth
@@ -58,11 +77,22 @@ def compute_speed(kappa, beta_c, L_node, queueing=0.0):
     return kappa * slowdown(beta_c, L_node, queueing)
 
 
-def task_features(v_in, v_sh, spill, g, r, m, B_disk, B_net):
-    """Per-task cost features, each multiplying the parameter named in TASK_PARAMS."""
+def task_features(v_in, v_sh, spill, g, r, m, B_disk, B_net, first=0.0):
+    """Per-task cost features, each multiplying the parameter named in TASK_PARAMS.
+
+    ``first`` is 1 for a task in its stage's first wave and 0 after; averaged over a
+    stage's waves it is 1 / waves.
+    """
     xp = array_namespace(v_in, g)
     return {
         "compute": v_in / (1.0 - g),
+        # A fixed cost per task, mostly executor CPU: deserializing the task, opening the
+        # split. Task durations show it as an intercept (2.3 s in Sort's sampling stage).
+        "task": xp.ones_like(v_in),
+        # Warm-up, paid by the first task on each slot: JIT compilation of the stage's
+        # generated code, class loading, first reads. A join's scan running first had
+        # tasks 2-4 s slower than its twin running second.
+        "warm": first * xp.ones_like(v_in),
         "recompute": r * v_in / (1.0 - g),
         # In-task sort or tree aggregation: n log n comparisons, with n in MiB of input.
         "sort": v_in * xp.log1p(v_in / MiB) / (1.0 - g),
@@ -93,17 +123,33 @@ def coordination(m, th):
     return sum(th.get(param, 0.0) * features[name] for name, param in COORDINATION_PARAMS.items())
 
 
+def recompute_tail(r, n, N):
+    """Expected extra length, in full recomputes, of a stage's last task over its mean task.
+
+    With a share r of cached partitions evicted, tasks mix hits and misses. The mean task
+    recomputes r of a partition, but the stage ends with its last task, a miss with
+    probability 1 - (1 - r)^min(n, N) in the final wave, which then runs (1 - r) of a
+    recompute longer. K-Means at 80% of its cache resident: median task 0.48 s, slowest
+    1.49 s, stage 1.53 s. Paid once per stage, so it fades as waves multiply.
+    """
+    xp = array_namespace(r, n, N)
+    miss = 1.0 - xp.power(1.0 - xp.clip(r, 0.0, 1.0), xp.minimum(n, N))
+    return (1.0 - r) * miss
+
+
 def runtime_terms(V_in, V_sh, S, g, r, n, N, m, B_disk, B_net, th, speed=1.0, skew=0.0):
     """Each term of the stage runtime equation, in seconds."""
     xp = array_namespace(V_in, g, th["theta1"])
     w = waves(n, N)
-    per_task = task_features(V_in / n, V_sh / n, S / n, g, r, m, B_disk, B_net)
+    per_task = task_features(V_in / n, V_sh / n, S / n, g, r, m, B_disk, B_net, first=1.0 / w)
     terms = {}
     for name, param in TASK_PARAMS.items():
         scale = speed if name in SPEED_SCALED else 1.0
         terms[name] = w * th.get(param, 0.0) * scale * per_task[name]
-    # The last task holds the hot key, so it runs once more after the waves finish.
-    straggler = th.get("theta_skew", 0.0) * speed * skew * per_task["compute"]
+    # The last task holds the hot key, or (recompute_tail) misses the cache, so it runs
+    # on after the waves finish. It holds one slot, so it is not busy time.
+    straggler = (th.get("theta_skew", 0.0) * skew
+                 + th.get("theta_r", 0.0) * recompute_tail(r, n, N)) * speed * per_task["compute"]
     terms["straggler"] = straggler * xp.ones_like(w)
     terms["fixed"] = th["theta0"] * xp.ones_like(w)
     terms["coordination"] = coordination(m, th) * xp.ones_like(w)

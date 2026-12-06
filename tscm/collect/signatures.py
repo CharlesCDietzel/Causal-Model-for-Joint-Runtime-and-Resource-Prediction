@@ -1,8 +1,9 @@
 """Stage signatures, which match stages across runs whose stage ids differ.
 
 SQL jobs hash the physical-plan operator chain, keeping operator names and key expressions
-but not literal values. RDD jobs hash their operator scopes and lineage. A signature
-repeating within a job gets iteration indices 0, 1, 2 and so on.
+but not literal values. RDD jobs hash their operator scopes and lineage. Both hash whether
+the stage is a Spark job's result stage or a shuffle-map stage. A signature repeating within
+a job gets iteration indices 0, 1, 2 and so on.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ def stage_signature(
     scopes: list[str],
     rdd_types: list[str] | None = None,
     sql_plan: str | None = None,
+    result_stage: bool = False,
 ) -> str:
     """Signature of one stage.
 
@@ -63,10 +65,18 @@ def stage_signature(
     KMeans.scala:223" in another). RDD names are normalized like plans, since the RDD of a
     Dataset (Dataset.rdd, as MLlib uses) is named with the Dataset's plan, expression ids
     and file counts included.
+
+    A result stage and a shuffle-map stage over the same operators are different work. A
+    global sort's range-partitioner sample is a result stage that reads the whole input and
+    writes nothing; the sort's map stage has the same plan and scopes but writes the
+    shuffle. K-Means' caching pass and its iterations differ the same way. Without
+    ``result_stage`` each pair shares a signature, and the fit averages the two.
     """
+    kind = "result" if result_stage else "map"
     if sql_plan is not None:
-        return _digest("sql", sorted(scopes), normalize_plan(sql_plan))
-    return _digest("rdd", sorted(scopes), sorted(normalize_plan(name) for name in rdd_types or []))
+        return _digest("sql", kind, sorted(scopes), normalize_plan(sql_plan))
+    return _digest("rdd", kind, sorted(scopes),
+                   sorted(normalize_plan(name) for name in rdd_types or []))
 
 
 def assign_iterations(stages: list[tuple[int, str]]) -> dict[int, tuple[str, int]]:

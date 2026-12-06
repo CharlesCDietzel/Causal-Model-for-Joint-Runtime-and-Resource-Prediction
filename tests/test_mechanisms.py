@@ -63,7 +63,7 @@ def test_stage_runtime_matches_the_design_equation_by_hand():
           "theta2": 0.7, "theta3": 0.1}
     V_in, V_sh, S, g, n, N, m, B_disk, B_net = 8e9, 4e9, 1e9, 0.2, 40.0, 16.0, 4.0, 2e8, 1e9
     terms = tier3.runtime_terms(V_in, V_sh, S, g, 0.0, n, N, m, B_disk, B_net, th)
-    w = np.ceil(n / N)
+    w = max(n / N, 1.0)  # fluid waves
     expected = 2.0 + w * (
         1e-8 * V_in / (n * (1 - g)) + 3.0 * S / (n * B_disk)
         + 1.5 * V_sh / (n * B_net) * (m - 1) / m
@@ -104,6 +104,43 @@ def test_longest_path_takes_the_slower_branch_of_a_diamond():
         Stage("d", parents=("b", "c")),
     ))
     assert job.longest_path(np.array([1.0, 5.0, 2.0, 1.0])) == 7.0
+
+
+def test_siblings_wait_out_earlier_siblings_busy_time():
+    # A join: two scans submitted together share the slots, then the join stage.
+    job = Job("j", "f", (
+        Stage("list"), Stage("left", after=("list",)), Stage("right", after=("list",)),
+        Stage("join", parents=("left", "right")),
+    ))
+    weights, busy = np.array([1.0, 4.0, 4.0, 2.0]), np.array([0.0, 3.0, 3.0, 1.5])
+    assert job.siblings == ((), (), (1,), ())
+    assert job.makespan(weights, busy) == pytest.approx(1.0 + 3.0 + 4.0 + 2.0)
+    assert job.longest_path(weights) == pytest.approx(7.0)
+
+
+def test_makespan_of_a_chain_is_its_longest_path():
+    job = Job("j", "f", (Stage("a"), Stage("b", after=("a",)), Stage("c", parents=("b",))))
+    weights = np.array([1.0, 5.0, 2.0])
+    assert job.makespan(weights, 0.8 * weights) == job.longest_path(weights) == 8.0
+
+
+def test_waves_are_fluid_past_one():
+    assert tier3.waves(np.array([8.0, 32.0, 48.0, 96.0]), 32.0).tolist() == [1.0, 1.0, 1.5, 3.0]
+
+
+def test_warm_up_is_paid_once_per_stage():
+    th = {"theta0": 0.0, "theta1": 0.0, "theta_warm": 2.0}
+    for n in (16.0, 32.0, 320.0):
+        terms = tier3.runtime_terms(1e9, 0.0, 0.0, 0.0, 0.0, n, 32.0, 1.0, 2e8, 1e9, th)
+        assert terms["warm"] == pytest.approx(2.0)
+
+
+def test_recompute_tail_is_zero_without_eviction_and_with_all_of_it():
+    assert tier3.recompute_tail(0.0, 32.0, 32.0) == 0.0
+    assert tier3.recompute_tail(1.0, 32.0, 32.0) == 0.0
+    # A fifth evicted: some task in the wave almost surely misses, and runs 0.8 longer.
+    assert tier3.recompute_tail(0.2, 32.0, 32.0) == pytest.approx(0.8, abs=1e-3)
+    assert tier3.recompute_tail(0.01, 1.0, 32.0) == pytest.approx(0.99 * 0.01)
 
 
 def test_longest_path_broadcasts_over_draws():

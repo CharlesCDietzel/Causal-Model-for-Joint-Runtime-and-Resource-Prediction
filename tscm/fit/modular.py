@@ -518,7 +518,27 @@ def task_features_rows(data: FitData, th: dict, rows=None):
     t_r, t_row = data.t_r[rows], data.t_row[rows]
     return tier3.task_features(
         data.t_v_in[rows], data.t_v_sh[rows], data.t_spill[rows], data.g[t_row], r_row[t_row],
-        data.x["m"][t_r], B_disk[t_r], B_net[t_r])
+        data.x["m"][t_r], B_disk[t_r], B_net[t_r], data.t_first[rows])
+
+
+MEAN_PASSES = 3
+
+
+def mean_nnls(design, y, scale, passes=MEAN_PASSES, floor=1e-3):
+    """NNLS for E[y] with error relative to the fitted mean (a gamma-GLM working weight).
+
+    Starts from error relative to ``scale`` and reweights by the prediction. Runtimes add
+    up, so the mean is what matters; error relative to each observation would pull the
+    fit toward the short ones when the outcome is bimodal, as a join's scans are when
+    either may run first and pay the JVM warm-up.
+    """
+    solution = np.zeros(design.shape[1])
+    for _ in range(passes):
+        scaled = design / scale[:, None]
+        norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
+        solution = nnls(scaled / norm, y / scale)[0] / norm
+        scale = np.maximum(design @ solution, floor * np.mean(y))
+    return solution
 
 
 def _fit_runtime(data: FitData, fit: ModularFit) -> None:
@@ -541,10 +561,8 @@ def _fit_runtime(data: FitData, fit: ModularFit) -> None:
         y = data.t_duration[rows]
         design = np.column_stack([
             features[n] * (speed[t_r] if n in tier3.SPEED_SCALED else 1.0) for n in names])
-        # Weighting by 1/y turns NNLS's absolute error into relative error.
-        scaled = design / y[:, None]
-        norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
-        solution = nnls(scaled / norm, np.ones_like(y))[0] / norm
+        # Stage time and busy slot-time sum task durations, so the mean task must be right.
+        solution = mean_nnls(design, y, y)
         for column, name in enumerate(names):
             param = tier3.TASK_PARAMS[name]
             if np.any(design[:, column]):
@@ -585,7 +603,9 @@ def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, s
     terms = tier3.runtime_terms(
         data.V_in, data.V_sh, data.S, data.g, r_row, data.n, data.x["N"][r], data.x["m"][r],
         B_disk[r], B_net[r], stage_params | {"theta0": 0.0}, speed[r], data.x["skew"][r])
-    wave_time = sum(terms[name] for name in tier3.TASK_PARAMS)
+    # Known given the task terms: theta_skew is left out, so the straggler term is the
+    # recompute tail alone.
+    wave_time = sum(terms[name] for name in tier3.TASK_PARAMS) + terms["straggler"]
     y = data.T_k - wave_time
     m = data.x["m"][r]
 
@@ -601,10 +621,13 @@ def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, s
         # With one machine count, coordination terms cannot be told from theta_0.
         coordination_columns = np.zeros_like(coordination_columns)
     design = np.column_stack([np.eye(K)[k], straggler_columns, coordination_columns])
-    weight = 1.0 / data.T_k
-    scaled = design * weight[:, None]
-    norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
-    solution = nnls(scaled / norm, y * weight)[0] / norm
+    # Relative to the fitted stage time (wave_time is known, so it joins the scale).
+    scale = data.T_k
+    for _ in range(MEAN_PASSES):
+        scaled = design / scale[:, None]
+        norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
+        solution = nnls(scaled / norm, y / scale)[0] / norm
+        scale = np.maximum(wave_time + design @ solution, 1e-3)
     th["theta0"] = solution[:K]
     th["theta_skew"][straggler_free] = solution[K:K + straggler_free.sum()]
     for name, value in zip(coordination, solution[K + straggler_free.sum():], strict=True):
@@ -613,10 +636,7 @@ def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, s
     predicted = (wave_time + th["theta0"][k] + th["theta_skew"][k] * straggler
                  + tier3.coordination(m, th))
     fit.diagnostics["stage_log_residuals"] = np.log(data.T_k) - np.log(predicted)
-    T_k = np.nan_to_num(data.stage_run_mean(data.T_k))
-    T_paths = np.array([
-        data.job.longest_path(T_k[i] * data.x["repeats"][i]) for i in range(data.n_runs)])
-    th["theta_drv"] = np.array(max(float(np.median(data.T - T_paths)), 0.0))
+    th["theta_drv"] = np.array(max(float(np.median(data.T - data.makespans())), 0.0))
 
 
 def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
@@ -669,10 +689,7 @@ def _fit_noise(data: FitData, fit: ModularFit) -> None:
         th["sigma_task"] = np.array(max(float(np.std(gap)), SIGMA_FLOOR))
 
     if data.n_runs > 1:
-        T_k = np.nan_to_num(data.stage_run_mean(data.T_k))
-        paths = np.array([
-            data.job.longest_path(T_k[i] * data.x["repeats"][i]) for i in range(data.n_runs)])
-        gap = np.log(data.T) - np.log(paths + th["theta_drv"])
+        gap = np.log(data.T) - np.log(data.makespans() + th["theta_drv"])
         th["sigma_job"] = np.array(max(float(np.std(gap)), SIGMA_FLOOR))
 
 

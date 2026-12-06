@@ -88,6 +88,26 @@ def minimal_events(failed=False):
     ]
 
 
+def test_result_and_shuffle_map_stages_get_different_signatures():
+    # A sort's range-partitioner sample (a job's result stage) and its map stage share
+    # scopes and plan; only the stage kind tells them apart.
+    def stage(stage_id, start):
+        return {**minimal_events()[2], "stage_id": stage_id, "submission_time": start,
+                "completion_time": start + 1000}
+    events = [
+        {"event": "app_start", "time": 0},
+        {"event": "job", "job_id": 0, "stage_ids": [0], "sql_execution_id": None},
+        stage(0, 1000),
+        {"event": "job", "job_id": 1, "stage_ids": [1, 2], "sql_execution_id": None},
+        stage(1, 3000), stage(2, 5000),
+        {"event": "app_end", "time": 9000},
+    ]
+    _, stages, _ = store.ingest_listener(events, config(), "r", "j", "f")
+    sample, scan, final = stages["stage_signature"]
+    assert sample == final != scan
+    assert stages["iteration"].tolist() == [0, 0, 1]
+
+
 def test_failed_attempts_are_dropped():
     _, stages, _ = store.ingest_listener(minimal_events(failed=True), config(), "r", "j", "f")
     assert stages.empty
