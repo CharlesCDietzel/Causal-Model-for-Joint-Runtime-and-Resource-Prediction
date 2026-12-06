@@ -33,6 +33,8 @@ run whose pool share per task would fall below MIN_TASK_PAGES pages is skipped.
     source <openrc> && uv run python experiments/memory_regime.py run \\
         --key-name NAME --key-file PATH [--floating-ip IP]
     uv run python experiments/memory_regime.py analyze results/memory-regime/<lease id>
+    uv run python experiments/memory_regime.py ingest results/memory-regime/<lease id> \\
+        [--store results/store]
 """
 
 from __future__ import annotations
@@ -80,6 +82,7 @@ EXECUTOR, FRACTION = "executor", "fraction"  # what a shrunk run shrinks
 RHOS = (0.8, 1.25, 1.5, 2.0, 3.0, 5.0)
 TRAIN_FRACTIONS = (0.005, 0.01, 0.02, 0.08)
 RESULTS = Path("results/memory-regime")
+STORE = Path("results/store")
 
 
 @dataclass(frozen=True)
@@ -417,21 +420,27 @@ def live_heap_mib(run_dir: Path) -> list[float]:
     return after
 
 
+_PLANNED_FIELDS = ("job", "fraction", "m", "rho", "shrink", "heap_mib", "evaluation",
+                   "dataset", "M_e_mib", "f_spark", "W", "C", "clamped")
+# The first lease's manifest predates these fields.
+_FIRST_LEASE = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None, "heap_mib": None,
+                "evaluation": False}
+
+
+def planned_from(entry: dict) -> Planned:
+    return Planned(**{k: entry.get(k, _FIRST_LEASE.get(k)) for k in _PLANNED_FIELDS})
+
+
 def summarize(out: Path) -> pd.DataFrame:
     manifest = json.loads((out / "manifest.json").read_text())
     machine = Machine(manifest["node_type"], 0, 0.0, 0.0, 0.0)
     generous = manifest.get("generous_mib", GENEROUS_MIB)
     skew = manifest.get("skew", {})
     part_bytes = manifest.get("part_bytes", PART_BYTES)
-    # The first lease's manifest predates these fields.
-    defaults = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None, "heap_mib": None,
-                "evaluation": False}
     rows = []
     for entry in manifest["runs"]:
-        fields = {k: entry.get(k, defaults.get(k)) for k in (
-            "job", "fraction", "m", "rho", "shrink", "heap_mib", "evaluation", "dataset",
-            "M_e_mib", "f_spark", "W", "C", "clamped")}
-        p, run_id = Planned(**fields), entry["run_id"]
+        p, run_id = planned_from(entry), entry["run_id"]
+        fields = {k: getattr(p, k) for k in _PLANNED_FIELDS}
         record = entry.get("record") or {}
         row = {"run_id": run_id, **fields, "phase": p.phase, "ok": record.get("ok"),
                "note": record.get("note", ""), **_log_counts(out / run_id / "driver.log")}
@@ -480,6 +489,75 @@ def analyze(args) -> None:
     frame.to_csv(Path(args.out) / "summary.csv", index=False)
 
 
+# Ingestion into the runs / stages / tasks store.
+
+
+_GRANT = re.compile(r"Granted executor ID \S+/(\d+) on hostPort ([^\s:]+):")
+
+
+def task_hosts(run_dir: Path) -> set[str]:
+    """Hosts whose executors ran at least one task, from the driver log's executor grants.
+
+    Until spark.driver.host was set, executors on every host but the driver's failed to
+    resolve the driver and died, so runs planned on two machines ran on one.
+    """
+    log = run_dir / "driver.log"
+    granted = dict(_GRANT.findall(log.read_text(errors="replace"))) if log.exists() else {}
+    return {granted[e["executor_id"]] for e in _task_events(run_dir)
+            if e["executor_id"] in granted}
+
+
+def store_phase(p: Planned) -> str:
+    """A1 and A2 for Phase A steps 1 and 2, as the evaluation harness names them; else B."""
+    if p.m == 1 and p.fraction <= 0.02 and not p.evaluation:
+        return "A1" if p.rho is None else "A2"
+    return "B"
+
+
+def ingest_store(args) -> None:
+    """Append a lease's successful runs to the store, evaluation runs marked as such.
+
+    Run ids get the lease id's first 8 characters as a prefix, since every lease reuses
+    the plan's names. Ingesting a lease twice adds nothing. A run is recorded with the
+    machines that ran its tasks, which for the first two leases' two-machine runs is one.
+    """
+    out = Path(args.out)
+    manifest = json.loads((out / "manifest.json").read_text())
+    if "calibration" not in manifest:
+        raise SystemExit(f"{out} has no calibration, so no machine for the runs table")
+    machine = chameleon.NodeTypeCalibration.from_json(manifest["calibration"]).to_machine(
+        rate=chameleon.CPU_RATE)
+    generous = manifest.get("generous_mib", GENEROUS_MIB)
+    skew = manifest.get("skew", {})
+    part_bytes = manifest.get("part_bytes", PART_BYTES)
+    records, sources = [], {}
+    for entry in manifest["runs"]:
+        record = entry.get("record")
+        if not record:
+            continue
+        p = planned_from(entry)
+        record = {k: v for k, v in record.items() if k != "ok"}
+        records.append(chameleon.RunRecord(**{
+            **record, "hosts": tuple(record["hosts"]), "co_runners": tuple(record["co_runners"])}))
+        job = JOBS[p.job]
+        events = sorted((out / entry["run_id"] / "events").glob("*.jsonl"))
+        cfg = config(p, machine, generous, skew, part_bytes)
+        used = len(task_hosts(out / entry["run_id"]))
+        if 0 < used != p.m:
+            print(f"  {entry['run_id']}: planned on {p.m} machines, ran on {used}")
+            cfg = cfg.with_(m=used)
+        sources[entry["run_id"]] = chameleon.RunSource(
+            cfg, job.job_id, job.family,
+            events[0] if events else out / entry["run_id"] / "events" / "missing.jsonl",
+            {"source": store.EVALUATION if p.evaluation else store.PROFILING,
+             "phase": store_phase(p)})
+    ingested, skipped = chameleon.ingest_batch(
+        records, sources, store.Store(Path(args.store)), id_prefix=manifest["lease_id"][:8] + "-")
+    print(f"ingested {len(ingested)} runs into {args.store}")
+    for run_id, reason in sorted(skipped.items()):
+        print(f"  skipped {run_id}: {reason}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -489,8 +567,11 @@ def main() -> None:
     go.add_argument("--floating-ip")
     look = sub.add_parser("analyze")
     look.add_argument("out")
+    load = sub.add_parser("ingest")
+    load.add_argument("out")
+    load.add_argument("--store", default=str(STORE))
     args = parser.parse_args()
-    {"run": run, "analyze": analyze}[args.command](args)
+    {"run": run, "analyze": analyze, "ingest": ingest_store}[args.command](args)
 
 
 if __name__ == "__main__":

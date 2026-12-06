@@ -500,7 +500,7 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 **Data characteristics d** are computed once per input from a 0.1% sample: record count, mean record size, HyperLogLog distinct count of the main key, share of records held by the top 1% of keys, and fraction of zero values for numeric data.
 
-**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash the call site plus lineage operator types. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
+**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash their operator scopes plus the names and types of their RDDs, normalized like plans. Not the call site: Spark takes it from the first frame outside Spark core, and inside MLlib which frame that is changed between runs of one K-Means program, splitting its stages. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
 
 **Storage.** Two Parquet tables:
 
@@ -589,7 +589,7 @@ These decisions are fixed for v1, and the sections above already reflect them. I
 | 3 | Few observations per stage | Tier 2 terms and the per-task compute term are fitted from task-level metrics, so each task is an observation. θ_2 and θ_3 are shared across a job's stages. Hierarchical priors are used from the first fitting milestone. |
 | 4 | One fitting path | NumPyro is the single fitting path. Modular NNLS fits serve only as initialization and as the Ernest baseline. |
 | 5 | Spark environment | Spark 3.5 with the standalone cluster manager inside each lease; Adaptive Query Execution disabled; input copied to a per-partition HDFS or local disk, whichever sets up faster for that job. spark.buffer.pageSize is fixed at 1 MiB, so measured W does not depend on memory settings. Shuffle partitions are fixed per job (a Tier 0 setting), large enough per task to clear the page floor in Phase A step 2. Executors log GC. |
-| 6 | Stage signatures | SQL jobs: hash of the physical-plan operator chain (operator names and key expressions, not literal values). RDD jobs: hash of call site plus lineage operator types. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. |
+| 6 | Stage signatures | SQL jobs: hash of the physical-plan operator chain (operator names and key expressions, not literal values). RDD jobs: hash of operator scopes plus normalized RDD names and types (not the call site, which varies between runs inside MLlib). A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. |
 | 7 | Input size for GPU training | Split into dataset size, which sets steps per epoch and total runtime, and per-step inputs (batch size, sequence length or image size), which set step time and memory. |
 | 8 | Job specification | One YAML file per job declares the entry point, job parameters p with types, data characteristics d to extract, profiling sweep values and the workload family. |
 | 9 | Chameleon environment | See below. |
@@ -626,9 +626,9 @@ profile:
   A copy between any two GPUs runs at 48.4 GB/s each way, and host-to-GPU at 7.4 GB/s. With 2 GPUs, NCCL has one NVLink pair to work with. With 4, each GPU uses its links to all three others at once, so bus bandwidth triples and 4 GPUs reduce twice as fast as 2. Step time follows: 39.6 ms on 2 GPUs against 34.8 ms on 4, repeatable to 0.03 ms. ω also differed between the two GPU counts (see Deferred to implementation).
 - **Calibration measures B_ic.** On first use of a GPU node type, time one all-reduce at each GPU count in Phase B's grid (1 to n_g within a machine, then across 2 machines), which costs seconds per count. The result fills B_ic(n_g, m) for that type.
 - **Measured on `compute_cascadelake_r` (CHI@UC, December 2026).** 96 hardware threads, 187.5 GiB of memory, disk writes at 378 MB/s and 2.57 GB/s between nodes (25 GbE). Runs used 4 executors of 8 cores per node.
-- **Memory pressure behaves as a ratio for spill, and approximately for recompute.** The test reached the same ρ at three scales by shrinking f_spark at 32 GiB executors: 2% of s_target on one machine (Phase A step 2), 8% on one machine (4 times the data per executor) and 16% on two (adding the network). Results from two leases, about 3.3 SU:
+- **Memory pressure behaves as a ratio for spill, and approximately for recompute.** The test reached the same ρ at three scales by shrinking f_spark at 32 GiB executors: 2% of s_target (Phase A step 2), 8% (4 times the data per executor) and 16% (8 times), all on one machine. The 16% runs were planned on two machines to add the network, but no executor on the second machine started: the driver advertised its hostname, which the other node could not resolve. Every run planned on two machines, in both leases, ran on the driver's machine alone. Setting spark.driver.host to the driver's address fixes this, but the two-machine runs have not been repeated. Results from two leases, about 3.3 SU:
 
-  | Job | Measure | ρ | 2%, 1 machine | 8%, 1 machine | 16%, 2 machines |
+  | Job | Measure | ρ | 2%, 1 machine | 8%, 1 machine | 16%, 1 machine |
   | --- | --- | --- | --- | --- | --- |
   | Sort | Spill per input byte | 1.5 | 0.79 | 0.79 | 0.78 |
   | Sort | Spill per input byte | 3 | 0.79 | 0.79 | 0.78 |

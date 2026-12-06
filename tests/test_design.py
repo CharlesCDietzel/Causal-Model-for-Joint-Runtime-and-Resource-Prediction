@@ -292,6 +292,8 @@ def test_spark_setup_restarts_daemons_and_caps_workers():
     assert script.index("stop-master.sh") < script.index("start-master.sh")
     assert "start-worker.sh spark://a:7077 -c 32 -m 1024m" in script
     assert "spark.master spark://a:7077" in script
+    # Executors on other hosts cannot resolve the driver's hostname, only its address.
+    assert "spark.driver.host a" in script
 
 
 def test_between_runs_clears_caches_and_restarts_executors():

@@ -116,11 +116,15 @@ def test_normalization_keeps_operators_and_key_expressions():
     assert a != b
 
 
-def test_rdd_signature_uses_call_site_and_types():
-    a = signatures.stage_signature([], "map at Job.scala:42", ["MapPartitionsRDD"])
-    b = signatures.stage_signature([], "map at Job.scala:42", ["MapPartitionsRDD"])
-    c = signatures.stage_signature([], "reduce at Job.scala:42", ["MapPartitionsRDD"])
-    assert a == b != c
+def test_rdd_signature_uses_scopes_and_normalized_lineage():
+    # The RDD of a Dataset is named with its plan, ids and file counts included.
+    named = "*(1) Project [f0#{0}] InMemoryFileIndex({1} paths)[file:/data/part-0000{1}]"
+    a = signatures.stage_signature(["map"], ["MapPartitionsRDD", named.format(12, 8)])
+    b = signatures.stage_signature(["map"], ["MapPartitionsRDD", named.format(97, 2)])
+    c = signatures.stage_signature(["reduce"], ["MapPartitionsRDD", named.format(12, 8)])
+    d = signatures.stage_signature(["map"], ["ShuffledRDD", named.format(12, 8)])
+    assert a == b
+    assert len({a, c, d}) == 3
 
 
 def test_stages_of_one_plan_are_separated_by_their_operators():

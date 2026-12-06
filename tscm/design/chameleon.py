@@ -31,9 +31,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
+
+from tscm.collect import store
 from tscm.design.packing import CPU_RATE, GPU_RATE, MAX_LEASE_HOURS, BatchPlan, Budget, Slot
 from tscm.mechanisms.gpu import Interconnect
-from tscm.model import GiB, Machine, MiB
+from tscm.model import Config, GiB, Machine, MiB
 
 CALIBRATION_FIO_SECONDS = 30
 CALIBRATION_IPERF_SECONDS = 15
@@ -616,6 +619,79 @@ def interference_fields(
     return fields
 
 
+@dataclass(frozen=True)
+class RunSource:
+    """What a batch record leaves out and ingestion needs: the run's configuration and job."""
+
+    cfg: Config
+    job_id: str
+    family: str
+    events: Path  # the listener's JSON-lines output
+    fields: Mapping[str, object] = field(default_factory=dict)  # e.g. source, phase
+
+
+def ingest_batch(
+    records: Sequence[RunRecord],
+    sources: Mapping[str, RunSource],
+    target: store.Store,
+    id_prefix: str = "",
+) -> tuple[list[str], dict[str, str]]:
+    """Append a finished batch's successful runs to the store; return (ingested, skipped).
+
+    Each run's row gets the lease bookkeeping of its record and, once every run's I/O
+    rates are measured, the interference columns of `interference_fields`. Failed runs
+    are skipped, but still count as co-runners of the runs they overlapped, with zero
+    measured load. Run ids get ``id_prefix``, which keeps ids unique across leases that
+    reuse a plan's names; a run already in the store is skipped, so ingesting twice is
+    harmless.
+    """
+    stored = set(target.load("runs")["run_id"])
+    tables, skipped = {}, {}
+    for record in records:
+        source = sources.get(record.run_id)
+        if source is None:
+            skipped[record.run_id] = "no configuration for this run"
+        elif not record.ok:
+            skipped[record.run_id] = f"returncode {record.returncode} {record.note}".strip()
+        elif not Path(source.events).exists():
+            skipped[record.run_id] = f"no listener events at {source.events}"
+        else:
+            # Start, end and T come from Spark's own events; the record's clock (the
+            # driver machine's) only orders runs against each other for interference.
+            fields = {k: v for k, v in record.row_fields().items()
+                      if k not in ("start_time", "end_time")}
+            tables[record.run_id] = store.ingest_listener(
+                store.read_events(Path(source.events)), source.cfg, id_prefix + record.run_id,
+                source.job_id, source.family, **{**fields, **source.fields})
+    if not tables:
+        return [], skipped
+
+    runs, stages, tasks = (pd.concat([t[i] for t in tables.values()], ignore_index=True)
+                           for i in range(3))
+    rates = {run_id[len(id_prefix):]: rate for run_id, rate in store.io_rates(runs, stages).items()}
+    prefixed = lambda ids: {id_prefix + i: v for i, v in ids.items()}  # noqa: E731
+    for run_id, columns in interference_fields(records, rates).items():
+        if run_id not in tables:
+            continue
+        row = runs["run_id"] == id_prefix + run_id
+        runs.loc[row, "co_runners"] = json.dumps(
+            [id_prefix + i for i in json.loads(columns["co_runners"])])
+        for key in ("co_runner_shuffle_rate", "co_runner_disk_rate"):
+            runs.loc[row, key] = json.dumps(prefixed(json.loads(columns[key])))
+        for key in ("L_node", "L_net", "L_disk"):
+            runs.loc[row, key] = columns[key]
+
+    new = ~runs["run_id"].isin(stored)
+    for run_id in runs.loc[~new, "run_id"]:
+        skipped[run_id[len(id_prefix):]] = "already in the store"
+    keep = set(runs.loc[new, "run_id"])
+    if keep:
+        target.append("runs", runs[new].reset_index(drop=True))
+        target.append("stages", stages[stages["run_id"].isin(keep)].reset_index(drop=True))
+        target.append("tasks", tasks[tasks["run_id"].isin(keep)].reset_index(drop=True))
+    return sorted(keep), skipped
+
+
 def _predecessors(slot: Slot, slots: Sequence[Slot]) -> list[Slot]:
     """Slots planned to finish on any of this slot's nodes before it starts.
 
@@ -730,9 +806,14 @@ def spark_partition_script(
     cap what each worker offers: with cores = e x c_e, every worker hosts exactly e
     executors. The listener writes each application's events to SPARK_EVENTS_DIR on the
     host that runs the driver, unless the run sets spark.tscm.output itself.
+
+    The driver runs on the first host and advertises it by address: by default it
+    advertises its hostname, which the other hosts cannot resolve, so every executor
+    there dies at start-up and the run silently uses one machine.
     """
     master, conf = hosts[0], {
         "spark.master": f"spark://{hosts[0]}:7077",
+        "spark.driver.host": hosts[0],
         "spark.sql.adaptive.enabled": "false",
         "spark.executor.processTreeMetrics.enabled": "true",
         "spark.executor.metrics.pollingInterval": "1s",

@@ -34,6 +34,10 @@ TASK_COLUMNS = (
     "peak_execution_memory", "v_in", "v_sh", "spill",
 )
 TABLES = {"runs": RUN_COLUMNS, "stages": STAGE_COLUMNS, "tasks": TASK_COLUMNS}
+# Values of the runs table's source column. Evaluation runs are held-out tests: they are
+# stored with the rest so the harness can score against them, but are never used for
+# fitting or form selection.
+PROFILING, HISTORICAL, EVALUATION = "profiling", "historical", "evaluation"
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,11 @@ class Store:
             return frame[frame["job_id"] == job_id].reset_index(drop=True)
         runs = self.load("runs", job_id)["run_id"]
         return frame[frame["run_id"].isin(runs)].reset_index(drop=True)
+
+
+def training_runs(runs: pd.DataFrame) -> pd.DataFrame:
+    """The runs a fit or form selection may use: everything but evaluation runs."""
+    return runs[runs["source"] != EVALUATION].reset_index(drop=True)
 
 
 def machine_from_row(row) -> Machine:
@@ -133,7 +142,7 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "L_net": cfg.L_net,
         "L_disk": cfg.L_disk,
         "node_seconds": np.nan,
-        "source": "profiling",
+        "source": PROFILING,
         "phase": "",
         **{f"p_{k}": v for k, v in cfg.p.items()},
         **{f"d_{k}": v for k, v in cfg.d.items()},
@@ -158,7 +167,9 @@ def ingest_listener(
     """Turn one application's listener events into (runs, stages, tasks) rows.
 
     Only each stage's last attempt is kept, and failed attempts are dropped, so the
-    tables describe the execution that actually produced the result.
+    tables describe the execution that actually produced the result. ``run_fields`` fill
+    or override runs-table columns; start, end and T come from the application's own
+    events, and node_seconds defaults to T m unless a batch record gives the slot's.
     """
     plans = {e["execution_id"]: e["physical_plan"] for e in events if e["event"] == "sql"}
     sql_of_stage = {
@@ -177,7 +188,6 @@ def ingest_listener(
         plan = plans.get(sql_of_stage.get(event["stage_id"]))
         raw_signature[event["stage_id"]] = signatures.stage_signature(
             scopes=event.get("rdd_scopes", []),
-            call_site=event.get("call_site", ""),
             rdd_types=event.get("rdd_types", []),
             sql_plan=plan,
         )
@@ -251,8 +261,9 @@ def ingest_listener(
     span = [e for e in events if e["event"] in ("app_start", "app_end")]
     start = min((e["time"] for e in span), default=float("nan")) / 1000.0
     end = max((e["time"] for e in span), default=float("nan")) / 1000.0
-    run = run_row(cfg, run_id, job_id, family, start_time=start, end_time=end, T=end - start,
-                  M_peak=peak_memory, node_seconds=(end - start) * cfg.m, **run_fields)
+    measured = dict(start_time=start, end_time=end, T=end - start, M_peak=peak_memory,
+                    node_seconds=(end - start) * cfg.m)
+    run = run_row(cfg, run_id, job_id, family, **{**measured, **run_fields})
     return (
         pd.DataFrame([run]),
         pd.DataFrame(stage_rows, columns=list(STAGE_COLUMNS)),

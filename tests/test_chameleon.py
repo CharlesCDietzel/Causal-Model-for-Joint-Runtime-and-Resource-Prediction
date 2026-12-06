@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -382,6 +383,48 @@ def test_interference_follows_actual_overlap_and_nodes():
     assert fields["a"]["L_net"] == pytest.approx(0.5 * 10.0 + 30.0)
     assert fields["a"]["L_disk"] == pytest.approx(0.5 * 20.0)
     assert fields["e"]["L_node"] == 0.0 and json.loads(fields["e"]["co_runners"]) == []
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_a_batch_is_ingested_with_lease_and_interference_columns(tmp_path):
+    from tscm.collect import store
+    from tscm.model import Config, GiB
+    from tscm.simulate import DEFAULT_MACHINE
+
+    cfg = Config(s=1e8, m=1, machine=DEFAULT_MACHINE, M_e=2 * GiB, c_e=4)
+    records = [record("a", ["n0"], 0.0, 100.0), record("b", ["n0"], 50.0, 150.0),
+               chameleon.RunRecord("c", "job", "B", "lease-1", ("n1",), "partitioned", (),
+                                   0.0, 100.0, 1, "", "OutOfMemoryError")]
+    events = {"a": "spark_events_2000000.jsonl", "b": "spark_events_4000000.jsonl",
+              "c": "spark_events_2000000.jsonl"}
+    sources = {run_id: chameleon.RunSource(cfg, "job", "f", FIXTURES / name,
+                                           {"source": store.EVALUATION} if run_id == "b" else {})
+               for run_id, name in events.items()}
+    target = store.Store(tmp_path)
+    ingested, skipped = chameleon.ingest_batch(records, sources, target, id_prefix="L1-")
+    assert ingested == ["L1-a", "L1-b"]
+    assert skipped == {"c": "returncode 1 OutOfMemoryError"}
+
+    runs = target.load("runs").set_index("run_id")
+    a = runs.loc["L1-a"]
+    assert a["lease_id"] == "lease-1" and a["phase"] == "B" and a["source"] == store.PROFILING
+    # T comes from Spark's events; node-seconds from the slot the lease paid for.
+    assert a["T"] < 100.0 and a["node_seconds"] == pytest.approx(100.0)
+    # b overlapped half of a on the same node; c, though failed, overlapped all of a.
+    assert json.loads(a["co_runners"]) == ["L1-b", "L1-c"]
+    assert a["L_node"] == pytest.approx(0.5)
+    rates = store.io_rates(target.load("runs"), target.load("stages"))
+    assert a["L_disk"] == pytest.approx(0.5 * rates["L1-b"][1]) and a["L_disk"] > 0
+    assert set(target.load("stages")["run_id"]) == {"L1-a", "L1-b"}
+    assert store.training_runs(target.load("runs"))["run_id"].tolist() == ["L1-a"]
+
+    # A second ingestion adds nothing.
+    again, skipped = chameleon.ingest_batch(records, sources, target, id_prefix="L1-")
+    assert again == [] and skipped["a"] == "already in the store"
+    assert len(target.load("runs")) == 2 and len(target.load("tasks")) == len(
+        target.load("tasks").drop_duplicates(["run_id", "task_id"]))
 
 
 def test_a_plan_larger_than_the_cluster_is_refused(tmp_path):

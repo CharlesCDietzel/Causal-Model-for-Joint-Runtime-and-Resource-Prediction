@@ -78,7 +78,10 @@ exceeded the 25% MAPE check in-sample (worst 74%).
 
 - the listener built with `sbt package`
 - the Spark install with its hash check
-- standalone clusters of one and two machines, side by side and back to back
+- standalone clusters on one machine, side by side and back to back. Runs planned on two
+  machines ran on one: the second node's executors could not resolve the driver's hostname
+  and died at start-up. `spark_partition_script` now sets `spark.driver.host`; no run has
+  tested the fix yet.
 - SSH between nodes and the firewall trust
 - network calibration with `iperf3` (2.57 GB/s; the node type is now in `calibration/chi-uc.json`)
 
@@ -95,8 +98,15 @@ experiment design, Tier 2, Chameleon environment):
 - **Spill is close to a step at `ρ = 1`,** unlike the reference `h(ρ)`.
 - **GC barely rises with `ρ`** under this method.
 
-**Not yet done with that data.** The runs sit in `results/` (git-ignored). No code turns them
-into store rows, so neither the model fit nor form discovery has seen them.
+**Ingested, not yet fitted.** `memory_regime.py ingest` turns a lease's results into the
+runs, stages and tasks tables through `chameleon.ingest_batch`. It adds the lease
+bookkeeping and the interference columns, and records each run with the machines that
+actually ran its tasks. Evaluation runs are stored with `source = "evaluation"`, which
+`store.training_runs` drops. Lease 2 gave 111 runs in `results/store` (git-ignored). Of
+these, 90 are training runs (62 of them Phase A step 2 runs) and 21 are evaluation runs.
+The 6 failed runs are skipped. Every job's training runs build into `FitData`. Neither the
+fit nor form discovery has run on them yet. Lease 1 is not ingested: its pages were sized
+from the pool, so its working sets are inflated.
 
 **Tested on Chameleon GPU hardware (one `gpu_v100` node, CHI@UC).**
 
@@ -126,8 +136,9 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
 
 **Never run against real systems:**
 
-- Spark beyond two machines: the Chameleon runs used one or two, so `θ_2`, `θ_3` and the
-  coordination terms have no real data from Phase B's `m ∈ {2, 4, 8}` grid.
+- Spark on more than one machine: every Chameleon run ran on one, so `θ_2`, `θ_3`, the
+  network terms and the coordination terms have no real data from Phase B's `m ∈ {2, 4, 8}`
+  grid.
 - Multi-machine GPU training and `B_ic` across machines.
 - The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
@@ -135,7 +146,8 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
 - Interference: `interference_fields` and `store.io_rates` fill the `L` columns from measured
   rates, but no node-shared Spark runs exist to fit the β values.
 - The loop from design to data: nothing yet turns experiment-design runs into `RunRequest`s,
-  or a finished batch into store rows and a refit.
+  or triggers a refit once a batch is in the store. `chameleon.ingest_batch` covers the
+  step from batch to store rows.
 
 **Known gaps:**
 

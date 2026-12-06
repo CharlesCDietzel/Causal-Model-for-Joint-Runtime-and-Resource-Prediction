@@ -1,7 +1,7 @@
 """Stage signatures, which match stages across runs whose stage ids differ.
 
 SQL jobs hash the physical-plan operator chain, keeping operator names and key expressions
-but not literal values. RDD jobs hash the call site plus lineage operator types. A signature
+but not literal values. RDD jobs hash their operator scopes and lineage. A signature
 repeating within a job gets iteration indices 0, 1, 2 and so on.
 """
 
@@ -49,7 +49,6 @@ def _digest(*parts: Iterable[str] | str) -> str:
 
 def stage_signature(
     scopes: list[str],
-    call_site: str = "",
     rdd_types: list[str] | None = None,
     sql_plan: str | None = None,
 ) -> str:
@@ -57,14 +56,17 @@ def stage_signature(
 
     ``scopes`` are the operator names of the stage's RDDs. Hashing them alongside the
     normalized plan separates the stages of a single SQL execution, which share a plan.
+    RDD stages hash their scopes and lineage, the names and types of their RDDs. The
+    stage's call site is left out: Spark takes it from the first frame outside Spark
+    core, and in MLlib which frame that is varies between runs of one program (one
+    K-Means stage was "rdd at Instrumentation.scala:62" in one run and "map at
+    KMeans.scala:223" in another). RDD names are normalized like plans, since the RDD of a
+    Dataset (Dataset.rdd, as MLlib uses) is named with the Dataset's plan, expression ids
+    and file counts included.
     """
     if sql_plan is not None:
         return _digest("sql", sorted(scopes), normalize_plan(sql_plan))
-    return _digest("rdd", _normalize_call_site(call_site), sorted(rdd_types or []))
-
-
-def _normalize_call_site(call_site: str) -> str:
-    return _NUMBER.sub("?", call_site.split("\n", 1)[0]).strip()
+    return _digest("rdd", sorted(scopes), sorted(normalize_plan(name) for name in rdd_types or []))
 
 
 def assign_iterations(stages: list[tuple[int, str]]) -> dict[int, tuple[str, int]]:
