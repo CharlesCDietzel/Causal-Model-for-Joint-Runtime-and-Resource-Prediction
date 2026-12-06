@@ -139,10 +139,8 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
 
 **Known gaps:**
 
-- `profiling.phase_a_step2` still shrinks `M_e`, the method the Chameleon runs refuted. The
-  experiment script uses `profiling.fraction_for_pressure`. The planner does not yet follow the
-  redesigned step 2: f_spark at two executor memories over `ρ ≈ 0.8, 1.25, 2, 4`, skipping runs
-  below the page floor.
+- The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
+  K-Means, failing at about 128 MiB. Other jobs may need more or less.
 - `M_base` is fitted from peak heap metrics, which at generous memory mostly count uncollected
   garbage. Measuring it needs an executor plugin reporting old-generation usage after
   collection (ARCHITECTURE.md, Instrumentation).

@@ -6,7 +6,7 @@ import pytest
 
 from tscm.design import chameleon, packing, profiling
 from tscm.design.packing import RunRequest
-from tscm.model import SPARK_RESERVED, GiB
+from tscm.model import SPARK_RESERVED, GiB, MiB
 
 
 def run(run_id, nodes=1, hours=1.0, phase="B", gain=1.0, node_type="cpu", evaluation=False):
@@ -19,15 +19,35 @@ def run(run_id, nodes=1, hours=1.0, phase="B", gain=1.0, node_type="cpu", evalua
 def test_phase_a_step1_uses_three_fractions_on_one_machine():
     runs = profiling.phase_a_step1(48 * GiB)
     assert [r.input_fraction for r in runs] == [0.005, 0.01, 0.02]
-    assert all(r.machines == 1 for r in runs)
+    assert all(r.machines == 1 and r.memory_fraction is None for r in runs)
 
 
-def test_memory_shrink_reaches_the_target_pressure():
-    W, C, c_e, f = 0.5 * GiB, 2 * GiB, 4, 0.6
-    for run_ in profiling.phase_a_step2(0.02, W, C, c_e, f):
-        U_e = f * (run_.executor_memory - SPARK_RESERVED)
-        rho = (c_e * W + C) / U_e
-        assert rho == pytest.approx(float(run_.note.split("=")[1]))
+def test_step2_shrinks_the_pool_to_each_target_at_two_heaps():
+    W, C, c_e = 32 * MiB, 256 * MiB, 4
+    plan = profiling.phase_a_step2(0.02, W, C, c_e, generous_memory=32 * GiB)
+    assert {r.executor_memory for r in plan} == {32 * GiB, profiling.SMALL_EXECUTOR_MEMORY}
+    assert len(plan) == 2 * len(profiling.PRESSURE_TARGETS)
+    for run_ in plan:
+        assert run_.machines == 1 and run_.input_fraction == 0.02
+        U_e = run_.memory_fraction * (run_.executor_memory - SPARK_RESERVED)
+        assert (c_e * W + C) / U_e == pytest.approx(float(run_.note.split("=")[1]))
+
+
+def test_step2_skips_runs_below_the_floors():
+    c_e = 8
+    # A tiny working set at the generous heap: rho = 4 leaves under 4 pages per task.
+    with pytest.warns(UserWarning, match="pages"):
+        plan = profiling.phase_a_step2(0.02, 1 * MiB, 0.0, c_e, generous_memory=32 * GiB,
+                                       small_memory=32 * GiB, targets=(4.0,))
+    assert plan == []
+    # A large cache at the small heap: rho = 0.8 needs f_spark above 1.
+    with pytest.warns(UserWarning, match="spark.memory.fraction"):
+        plan = profiling.phase_a_step2(0.02, 64 * MiB, 4 * GiB, c_e, generous_memory=32 * GiB,
+                                       targets=(0.8,))
+    assert [r.executor_memory for r in plan] == [32 * GiB]
+    # Close to f_spark = 1, the pool leaves too little user memory for 8 tasks.
+    assert "user memory" in profiling.step2_floor(0.9, 4 * GiB, c_e)
+    assert profiling.step2_floor(0.3, 4 * GiB, c_e) is None
 
 
 def test_phase_b_keeps_two_machine_counts_per_fraction():

@@ -9,7 +9,7 @@ from tscm.design import profiling
 from tscm.fit.bayes import fit_bayes
 from tscm.fit.data import build_fit_data, build_job
 from tscm.fit.modular import fit_modular
-from tscm.model import Config, GiB
+from tscm.model import DEFAULT_MEMORY_FRACTION, Config, GiB
 from tscm.query import guards, queries
 from tscm.query.forward import Posterior
 from tscm.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
@@ -19,15 +19,17 @@ EXECUTOR = dict(machine=DEFAULT_MACHINE, e=2, c_e=4, p={"k": 8, "max_iter": 10},
 
 
 def planned_configs() -> list[Config]:
-    """Phase A step 1, memory-shrink runs at the largest fraction, then a Phase B design."""
+    """Phase A step 1, pool-shrink runs at the largest fraction, then a Phase B design."""
     plan = profiling.phase_a_step1(48 * GiB)
     largest = max(run.input_fraction for run in plan)
     cached_per_executor = 1.22 * largest * S_TARGET / 2  # what step 1 would have measured
-    plan += profiling.phase_a_step2(largest, W=0.05 * GiB, C=cached_per_executor, c_e=4)
+    plan += profiling.phase_a_step2(largest, W=0.05 * GiB, C=cached_per_executor, c_e=4,
+                                    generous_memory=48 * GiB)
     plan += profiling.phase_b()
     return [
         Config(s=run.input_fraction * S_TARGET, m=run.machines,
-               M_e=run.executor_memory or 24 * GiB, **EXECUTOR)
+               M_e=run.executor_memory or 24 * GiB,
+               f_spark=run.memory_fraction or DEFAULT_MEMORY_FRACTION, **EXECUTOR)
         for run in plan
     ]
 

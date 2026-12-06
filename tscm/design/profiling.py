@@ -1,21 +1,29 @@
 """Profiling phases A, B and C, for Spark and GPU jobs.
 
-The key idea: memory pressure is a ratio, so shrinking executor memory at a small input
-reaches the spill and GC regimes of a full-size run without paying for one.
+The key idea: memory pressure is a ratio, so shrinking Spark's unified memory pool at a
+small input reaches the spill and GC regimes of a full-size run without paying for one.
 """
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
 
-from tscm.model import SPARK_RESERVED
+from tscm.model import SPARK_RESERVED, GiB, MiB
 
 DEFAULT_FRACTIONS = (0.005, 0.01, 0.02)
-PRESSURE_TARGETS = (1.5, 3.0)
+# Step 2 pressures: one point below 1 pins the spill threshold from the no-spill side.
+PRESSURE_TARGETS = (0.8, 1.25, 2.0, 4.0)
+SMALL_EXECUTOR_MEMORY = 4 * GiB  # step 2's second heap, so rho and M_e/M_base vary apart
+PAGE_SIZE = 1 * MiB  # spark.buffer.pageSize, fixed so measured W ignores memory settings
+MIN_TASK_PAGES = 4  # pool share per task below which sorters fail instead of spilling
+# User memory, (1 - f_spark)(M_e - 300 MB), per concurrent task. K-Means at c_e = 8 died
+# of heap exhaustion with about 1 GiB per executor (128 MiB per task); this doubles that.
+MIN_USER_MEMORY_PER_TASK = 256 * MiB
 INTERVAL_TARGET = 0.20  # stop Phase C once the 90% interval is within +/-20%
 GPU_WARMUP_STEPS = 10
 GPU_MEASURED_STEPS = 50
@@ -27,6 +35,7 @@ class PlannedRun:
     input_fraction: float
     machines: int
     executor_memory: float | None = None
+    memory_fraction: float | None = None  # spark.memory.fraction; None keeps Spark's 0.6
     note: str = ""
 
 
@@ -36,24 +45,27 @@ def phase_a_step1(
 ) -> list[PlannedRun]:
     """One machine at three input fractions with plenty of memory: Tier 1, omega_1, M_base."""
     return [
-        PlannedRun("A", fraction, 1, generous_memory, "single-machine profile")
+        PlannedRun("A", fraction, 1, generous_memory, note="single-machine profile")
         for fraction in fractions
     ]
 
 
 def memory_for_pressure(rho: float, W: float, C: float, c_e: int, f_spark: float = 0.6) -> float:
-    """M_e reaching a target pressure: rho = (c_e W + C) / (f_spark (M_e - 300 MB))."""
+    """M_e reaching a target pressure: rho = (c_e W + C) / (f_spark (M_e - 300 MB)).
+
+    Not used by Phase A step 2, which shrinks f_spark instead (see `fraction_for_pressure`).
+    """
     return SPARK_RESERVED + (c_e * W + C) / (rho * f_spark)
 
 
 def fraction_for_pressure(rho: float, W: float, C: float, c_e: int, M_e: float) -> float:
     """spark.memory.fraction reaching a target pressure at fixed executor memory M_e.
 
-    The alternative to `memory_for_pressure` for Phase A step 2. Shrinking M_e also
-    shrinks user memory, (1 - f_spark)(M_e - 300 MB), which holds what the unified pool
-    does not, such as the Parquet row group each task is reading; on Chameleon,
-    M_e-shrunk runs died of OutOfMemoryError there before the pool could spill. Shrinking
-    f_spark reaches the same rho with user memory left large.
+    How Phase A step 2 reaches rho. Shrinking M_e instead would also shrink user memory,
+    (1 - f_spark)(M_e - 300 MB), which holds what the unified pool does not, such as the
+    Parquet row group each task is reading; on Chameleon, M_e-shrunk runs died of
+    OutOfMemoryError there before the pool could spill. Shrinking f_spark reaches the
+    same rho with user memory left large.
     """
     fraction = (c_e * W + C) / (rho * (M_e - SPARK_RESERVED))
     if not 0.0 < fraction <= 1.0:
@@ -61,20 +73,69 @@ def fraction_for_pressure(rho: float, W: float, C: float, c_e: int, M_e: float) 
     return fraction
 
 
+def step2_floor(
+    f_spark: float,
+    M_e: float,
+    c_e: int,
+    page_size: float = PAGE_SIZE,
+    min_task_pages: int = MIN_TASK_PAGES,
+    min_user_memory_per_task: float = MIN_USER_MEMORY_PER_TASK,
+) -> str | None:
+    """Why a step 2 run at (f_spark, M_e) would fail rather than spill, or None if it would not.
+
+    Page floor: each task's share of the pool, U_e / c_e, must hold a few Tungsten pages,
+    or sorters fail with "Unable to acquire memory". User-memory floor: what is left
+    outside the pool must hold every concurrent task's objects.
+    """
+    usable = M_e - SPARK_RESERVED
+    pool_share = f_spark * usable / c_e
+    if pool_share < min_task_pages * page_size:
+        return (f"pool share per task {pool_share / MiB:.1f} MiB is under "
+                f"{min_task_pages} pages")
+    user_share = (1.0 - f_spark) * usable / c_e
+    if user_share < min_user_memory_per_task:
+        return (f"user memory per task {user_share / MiB:.0f} MiB is under "
+                f"{min_user_memory_per_task / MiB:.0f} MiB")
+    return None
+
+
 def phase_a_step2(
     fraction: float,
     W: float,
     C: float,
     c_e: int,
-    f_spark: float = 0.6,
+    generous_memory: float,
+    small_memory: float = SMALL_EXECUTOR_MEMORY,
     targets: Sequence[float] = PRESSURE_TARGETS,
+    page_size: float = PAGE_SIZE,
+    min_task_pages: int = MIN_TASK_PAGES,
+    min_user_memory_per_task: float = MIN_USER_MEMORY_PER_TASK,
 ) -> list[PlannedRun]:
-    """Repeat the largest fraction with memory shrunk to rho of about 1.5 and 3."""
-    return [
-        PlannedRun("A", fraction, 1, memory_for_pressure(rho, W, C, c_e, f_spark),
-                   f"memory shrink to rho={rho}")
-        for rho in targets
-    ]
+    """Repeat the largest fraction at each target rho, at two executor memories.
+
+    rho is reached by shrinking spark.memory.fraction at fixed M_e. The two executor
+    memories let rho and the heap ratio M_e/M_base vary independently, as the GC form
+    needs. W (per-task working set) and C (cached bytes per executor) come from step 1's
+    run at this fraction. A run that would need f_spark above 1, or that falls below the
+    page or user-memory floor (`step2_floor`), is skipped with a warning, not planned.
+    """
+    runs = []
+    for M_e in (generous_memory, small_memory):
+        for rho in targets:
+            try:
+                f_spark = fraction_for_pressure(rho, W, C, c_e, M_e)
+            except ValueError as error:
+                reason = str(error)
+            else:
+                reason = step2_floor(f_spark, M_e, c_e, page_size, min_task_pages,
+                                     min_user_memory_per_task)
+            if reason:
+                warnings.warn(f"skipping step 2 at rho={rho}, M_e={M_e / GiB:.3g} GiB: {reason}",
+                              stacklevel=2)
+                continue
+            runs.append(PlannedRun("A", fraction, 1, M_e, memory_fraction=f_spark,
+                                   note=f"f_spark shrink to rho={rho}"))
+    return runs
 
 
 def _log_det(rows: np.ndarray, ridge: float = 1e-6) -> float:
