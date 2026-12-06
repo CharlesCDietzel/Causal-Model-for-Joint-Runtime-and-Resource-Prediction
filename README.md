@@ -98,15 +98,41 @@ experiment design, Tier 2, Chameleon environment):
 - **Spill is close to a step at `ρ = 1`,** unlike the reference `h(ρ)`.
 - **GC barely rises with `ρ`** under this method.
 
-**Ingested, not yet fitted.** `memory_regime.py ingest` turns a lease's results into the
-runs, stages and tasks tables through `chameleon.ingest_batch`. It adds the lease
-bookkeeping and the interference columns, and records each run with the machines that
-actually ran its tasks. Evaluation runs are stored with `source = "evaluation"`, which
-`store.training_runs` drops. Lease 2 gave 111 runs in `results/store` (git-ignored). Of
-these, 90 are training runs (62 of them Phase A step 2 runs) and 21 are evaluation runs.
-The 6 failed runs are skipped. Every job's training runs build into `FitData`. Neither the
-fit nor form discovery has run on them yet. Lease 1 is not ingested: its pages were sized
+**Ingested and fitted.** `memory_regime.py ingest` turns a lease's results into the runs,
+stages and tasks tables through `chameleon.ingest_batch`. It adds the lease bookkeeping and
+the interference columns. It also records each run with the machines that actually ran its
+tasks, and its input as bytes on disk. Evaluation runs are stored with
+`source = "evaluation"`, which `store.training_runs` drops. Lease 2 gave 111 runs in
+`results/store` (git-ignored): 90 training runs, 62 of them Phase A step 2 runs, and 21
+evaluation runs. The 6 failed runs are skipped. Lease 1 is not ingested: its pages were sized
 from the pool, so its working sets are inflated.
+
+`experiments/fit_store.py` fits each of the six jobs (the Zipf-key aggregation is its own
+job, since its plan differs) and runs form discovery with PySR on the training runs only.
+It then scores the held-out runs under the reference and the discovered forms. On the
+latest run (`results/fit/`, about 5 minutes):
+
+- **Training error** is 6–10% MAPE for the aggregations, the join and K-Means with a
+  disk-backed cache, 21% for K-Means and 28–29% for Sort.
+- **Held-out error** (8% and 16% of `s_target`, at generous memory and `ρ` = 1.5 and 3) is
+  25–54% MAPE. Sort and the join are underpredicted by 20–40% even at generous memory, a
+  size-scaling miss. K-Means is underpredicted most in the recompute regime (0.52–0.64× of
+  observed), the scale effect the memory test found. The aggregation's regime runs are
+  overpredicted by up to 2×.
+- **Spill:** selection chose a step at `ρ = 1`, a constant fraction of the shuffle volume
+  once a stage spills, in every bootstrap resample.
+- **GC:** the selected forms depend on the heap ratio only, with no `ρ` term. They are
+  unstable (the top form won 16% of resamples).
+- **Coordination and network:** selection dropped every coordination term and the
+  remote-shuffle term, because no run used more than one machine.
+- Discovered forms changed prediction error little, and made it worse for the
+  aggregation's held-out runs (54% against 40%).
+
+Getting there fixed several faults that only real data exposed. The task-count rule now
+follows Spark's file splits (see ARCHITECTURE.md, Tier 1); with the old rule the aggregation's
+error was 350%. Stage signatures no longer depend on MLlib call sites. A volume coefficient
+is no longer fitted for a stage whose feature never varies. Spill amounts are fitted only
+above `ρ = 1`, after one below-threshold spill inflated the spill noise to 254.
 
 **Tested on Chameleon GPU hardware (one `gpu_v100` node, CHI@UC).**
 
@@ -156,7 +182,15 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
 - `M_base` is fitted from peak heap metrics, which at generous memory mostly count uncollected
   garbage. Measuring it needs an executor plugin reporting old-generation usage after
   collection (ARCHITECTURE.md, Instrumentation).
-- Step 2 runs barely raise GC, so the GC form's `ρ` term is weakly identified.
+- Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection, and the
+  heap-only forms that do are unstable.
+- Held-out runs at 8–16% of `s_target` are predicted to 25–54% MAPE, and Sort's training
+  error is 28%. Size scaling and the recompute cost at scale need work before Phase C.
+- Forms discovered from one-machine data drop the coordination and remote-shuffle terms.
+  Discovery must rerun once multi-machine runs exist, or those units should fall back to
+  the reference forms when the training runs span a single machine count.
+- `s` is bytes on disk, and the experiment measures the input file size with `stat` from the
+  next lease on. Lease 2's size (332.05 MiB per file) was inferred from Sort's scans.
 - NUTS takes about 5 minutes for 13 runs on 16 cores, not the design's "seconds to a minute".
   It converges (R̂ 1.03), but about 3% of draws diverge. The stiff direction is `θ_2`, `θ_3`
   and the per-run effects, which a run-level shift can trade off against each other.

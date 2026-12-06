@@ -89,7 +89,7 @@ STORE = Path("results/store")
 class Job:
     script: str
     args: tuple[str, ...]
-    job_id: str  # aggregate_zipf is the aggregate job on skewed data
+    job_id: str
     family: str
     key: str | None = None  # the key column, whose skew is the run's skew feature
     params: dict = field(default_factory=dict)
@@ -102,7 +102,9 @@ JOBS = {
                        "iterative_ml", params={"k": 8, "max_iter": 10}),
     "sort": Job("sort.py", (), "sort", "simple"),
     "aggregate": Job("aggregate.py", ("--key", "key"), "aggregate", "shuffle_heavy", "key"),
-    "aggregate_zipf": Job("aggregate.py", ("--key", "zkey"), "aggregate", "shuffle_heavy",
+    # Its own job: grouping by another column changes the plan, so no stage signature is
+    # shared with the uniform-key aggregation, and skew cannot be a feature across the two.
+    "aggregate_zipf": Job("aggregate.py", ("--key", "zkey"), "aggregate_zipf", "shuffle_heavy",
                           "zkey"),
     "join": Job("join.py", (), "join", "shuffle_heavy", "key"),
 }
@@ -184,11 +186,15 @@ def generous_mib(machine: Machine) -> int:
 
 
 def config(p: Planned, machine: Machine, generous: int, skew: dict,
-           part_bytes: float = PART_BYTES) -> Config:
+           file_bytes: float = PART_BYTES) -> Config:
+    """p's configuration. s is bytes on disk: p.files Parquet parts of ``file_bytes`` each.
+
+    The default, the parts' uncompressed size, stands in until a lease measures the file.
+    """
     job = JOBS[p.job]
     extra = {"f_spark": p.f_spark} if p.f_spark else {}
     d = {"skew": skew[job.key]} if job.key and job.key in skew else {}
-    return Config(s=p.files * part_bytes, m=p.m, machine=machine,
+    return Config(s=p.files * file_bytes, file_bytes=file_bytes, m=p.m, machine=machine,
                   M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
                   shuffle_partitions=SHUFFLE_PARTITIONS, **extra)
 
@@ -232,13 +238,13 @@ def worker_memory_mib(planned: list[Planned], generous: int) -> int:
 
 
 def ingest(out: Path, p: Planned, machine: Machine, generous: int, skew: dict,
-           run_id: str | None = None, part_bytes: float = PART_BYTES):
+           run_id: str | None = None, file_bytes: float = PART_BYTES):
     events = sorted((out / (run_id or p.run_id) / "events").glob("*.jsonl"))
     if not events:
         return None
     job = JOBS[p.job]
     return store.ingest_listener(store.read_events(events[0]),
-                                 config(p, machine, generous, skew, part_bytes),
+                                 config(p, machine, generous, skew, file_bytes),
                                  run_id or p.run_id, job.job_id, job.family)
 
 
@@ -354,6 +360,9 @@ def run(args) -> None:
                         f"--row-group-rows {ROW_GROUP_ROWS}")
         skew = extra["skew"] = json.loads(
             cluster.run(cluster.head, skew_script(f"{DATA}/part-00000.parquet")).stdout)
+        # Spark splits input by bytes on disk, so s and the task-count rule need the file size.
+        extra["file_bytes"] = int(
+            cluster.run(cluster.head, f"stat -c %s {DATA}/part-00000.parquet").stdout)
         print(f"data ready after {(time.time() - started) / 60:.0f} min; skew {skew}",
               flush=True)
         measured: dict = {}
@@ -514,6 +523,27 @@ def store_phase(p: Planned) -> str:
     return "B"
 
 
+def file_bytes_from_reads(out: Path, manifest: dict, machine: Machine) -> float:
+    """Bytes per input file on disk, for leases that did not record it, from Sort's scans.
+
+    Sort reads every column, so its scan's input bytes are the files' size plus the
+    Parquet footers each task reads again; the run with the fewest tasks per file is the
+    least inflated (332.05 MiB per file in lease 2, against 333.64 MiB at 2 files).
+    """
+    sizes = []
+    for entry in manifest["runs"]:
+        if entry["job"] != "sort" or not (entry.get("record") or {}).get("ok"):
+            continue
+        p = planned_from(entry)
+        tables = ingest(out, p, machine, manifest.get("generous_mib", GENEROUS_MIB),
+                        manifest.get("skew", {}), entry["run_id"])
+        if tables is not None and p.files:
+            sizes.append(float(tables[1]["V_read"].max()) / p.files)
+    if not sizes:
+        raise SystemExit(f"{out} has no file size and no Sort run to infer it from")
+    return min(sizes)
+
+
 def ingest_store(args) -> None:
     """Append a lease's successful runs to the store, evaluation runs marked as such.
 
@@ -529,7 +559,8 @@ def ingest_store(args) -> None:
         rate=chameleon.CPU_RATE)
     generous = manifest.get("generous_mib", GENEROUS_MIB)
     skew = manifest.get("skew", {})
-    part_bytes = manifest.get("part_bytes", PART_BYTES)
+    file_bytes = manifest.get("file_bytes") or file_bytes_from_reads(out, manifest, machine)
+    print(f"input files of {file_bytes / MiB:.2f} MiB on disk")
     records, sources = [], {}
     for entry in manifest["runs"]:
         record = entry.get("record")
@@ -541,7 +572,7 @@ def ingest_store(args) -> None:
             **record, "hosts": tuple(record["hosts"]), "co_runners": tuple(record["co_runners"])}))
         job = JOBS[p.job]
         events = sorted((out / entry["run_id"] / "events").glob("*.jsonl"))
-        cfg = config(p, machine, generous, skew, part_bytes)
+        cfg = config(p, machine, generous, skew, file_bytes)
         used = len(task_hosts(out / entry["run_id"]))
         if 0 < used != p.m:
             print(f"  {entry['run_id']}: planned on {p.m} machines, ran on {used}")

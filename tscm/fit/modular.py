@@ -14,7 +14,7 @@ from scipy.optimize import least_squares, nnls
 from tscm.fit.data import FitData
 from tscm.forms import library as lib
 from tscm.forms.catalog import REFERENCE, Choice, Forms
-from tscm.forms.expression import fit_constants
+from tscm.forms.expression import NONFINITE_GAP, fit_constants
 from tscm.forms.optypes import JOB_LEVEL
 from tscm.mechanisms import tier1, tier2, tier3
 from tscm.model import SAT_OFF, array_namespace, default_params, param_specs
@@ -188,7 +188,11 @@ def _fit_tier1(data: FitData, fit: ModularFit) -> None:
                 pinned[f"sat_{volume}"][k] = True
                 continue
             r = data.r[rows]
-            use = active & ~fit.off[f"phi_{volume}"][k]
+            # A feature constant over this stage's runs (a stage some runs never reach) is
+            # confounded with the intercept here, even if it varies across the job.
+            varies = np.ptp(data.x["z"][r], axis=0) > 1e-9 if Z else np.zeros(0, dtype=bool)
+            use = active & varies & ~fit.off[f"phi_{volume}"][k]
+            pinned[f"phi_{volume}"][k, ~use] = True
             z = data.x["z"][r][:, use]
             log_y, log_s = np.log(observed[rows]), data.x["log_s"][r]
             a, b, phi, fixed_b = _robust_loglinear(log_y, log_s, z, data.weight[r])
@@ -339,6 +343,17 @@ def recompute_fraction(data: FitData, th: dict):
     return reads * tier2.h(C / data.x["U_e"][data.r], th["tau"])
 
 
+def spill_amount_rows(data: FitData, rho: np.ndarray) -> np.ndarray:
+    """Spilled stage executions that a spill-amount expression is fitted to: those at rho > 1.
+
+    Amount forms are checked and used above rho = 1 only; spill at rho <= 1 (from a hot
+    partition, or an underestimated W) is the threshold model's to explain. Fitting an
+    amount there would read log 0 for forms that vanish at 1, such as the seed, which drags
+    the constants and the noise scale.
+    """
+    return (data.S > 0) & (rho > 1.0)
+
+
 def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
     th, pinned = fit.params, fit.pinned
     K = len(data.job.stages)
@@ -351,19 +366,24 @@ def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
     spill_forms = fit.forms.expressions(lib.SPILL)
     if spilled.any() and spill_forms:
         _fit_spill_threshold(data, fit, rho, spilled)
-        log_y = np.log(data.S[spilled] / np.maximum(base[spilled], 1.0))
-        _fit_regime(data, fit, lib.SPILL, spill_forms, spilled, log_y, rho)
+        amount = spill_amount_rows(data, rho)
+        fit.diagnostics["spill_rows_below_threshold"] = int((spilled & ~amount).sum())
+        if amount.any():
+            log_y = np.log(data.S[amount] / np.maximum(base[amount], 1.0))
+            _fit_regime(data, fit, lib.SPILL, spill_forms, amount, log_y, rho)
     elif spilled.any():
         # Without both outcomes the threshold is not identifiable, only the amount is.
         tau_free = (~spilled).any()
-        seen = np.isin(np.arange(K), data.k[spilled])
+        amount_rows = spill_amount_rows(data, rho)
+        fit.diagnostics["spill_rows_below_threshold"] = int((spilled & ~amount_rows).sum())
+        seen = np.isin(np.arange(K), data.k[amount_rows])
         tau_prior = float(np.log(th["tau"]))
 
         def residual(theta):
             tau = np.exp(theta[0])
             lam = np.exp(theta[1:])
             amount = np.maximum(tier2.spill_amount(rho, lam[data.k], base), 1.0)
-            gap = (np.log(data.S[spilled]) - np.log(amount[spilled]))
+            gap = (np.log(data.S[amount_rows]) - np.log(amount[amount_rows]))
             p = np.clip(tier2.spill_probability(rho, tau), 1e-9, 1.0 - 1e-9)
             deviance = -(np.where(spilled, np.log(p), np.log(1.0 - p)))
             # Runs either side of rho = 1 separate perfectly, which would send tau to zero.
@@ -376,10 +396,11 @@ def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
         result = least_squares(residual, start, bounds=(lower, upper), method="trf")
         th["tau"] = np.array(float(np.exp(result.x[0])))
         lam = np.exp(result.x[1:])
-        # Stages that never spilled borrow the job's typical spill rate.
-        th["lam"] = np.where(seen, lam, float(np.median(lam[seen])))
+        # Stages that never spilled above rho = 1 borrow the job's typical spill rate.
+        if seen.any():
+            th["lam"] = np.where(seen, lam, float(np.median(lam[seen])))
         pinned["tau"] = np.array(not tau_free)
-        gaps = residual(result.x)[: int(spilled.sum())]
+        gaps = residual(result.x)[: int(amount_rows.sum())]
         if gaps.size > 1:
             th["sigma_S"] = np.array(max(float(np.std(gaps)), SIGMA_FLOOR))
     else:
@@ -469,6 +490,9 @@ def _fit_regime(data: FitData, fit: ModularFit, node: str, expressions, rows, y,
                 th[name][k, j] = median
     if gaps:
         pooled = np.concatenate(gaps)
+        outside = np.abs(pooled) >= NONFINITE_GAP
+        fit.diagnostics[f"{node}_rows_outside_form"] = int(outside.sum())
+        pooled = pooled[~outside]
         sigma = "sigma_S" if node == lib.SPILL else "sigma_g"
         if pooled.size > 1:
             th[sigma] = np.array(max(float(np.std(pooled)), SIGMA_FLOOR))

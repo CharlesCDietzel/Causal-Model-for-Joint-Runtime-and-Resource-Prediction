@@ -159,8 +159,12 @@ def test_fit_constants_recovers_known_values():
 def test_admissibility_catches_each_failure():
     decreasing = RegimeExpression("c0 - c1*rho", "logit")
     assert "monotone" in admissible(decreasing, as_array([0.0, 1.0]), 3.0)
-    early = RegimeExpression("c0 + c1*rho", "log")
-    assert "rho -> 1+" in admissible(early, as_array([0.0, 0.1]), 3.0, requires_threshold=True)
+    # A step at rho = 1 is admissible for spill: the threshold model gates it below 1.
+    step = RegimeExpression("c2", "log")
+    assert admissible(step, as_array([0.0, 0.0, -0.2]), 3.0, requires_threshold=True) is None
+    falling = RegimeExpression("c2 / rho", "log")
+    assert "monotone" in admissible(falling, as_array([0.0, 0.0, 1.0]), 3.0,
+                                    requires_threshold=True)
     assert admissible(SPILL_SEED, as_array([0.0]), 3.0, requires_threshold=True) is None
     assert admissible(GC_SEED, as_array([-3.0, 1.0, 0.0]), 3.0, {"heap": 2.0}) is None
 
@@ -254,7 +258,11 @@ def discovered(family):
 def test_discovery_recovers_the_coordination_term(discovered):
     unit = discovered.unit(lib.COORDINATION)
     assert not unit.fallback
-    assert unit.top.terms == frozenset({"m_log_m"})
+    # The truth wins selection; a superset near the stability cut may also be retained,
+    # and stacking can weight it higher, so the top form is not asserted.
+    most_selected = max(unit.forms, key=lambda f: f.frequency)
+    assert most_selected.terms == frozenset({"m_log_m"}) and most_selected.frequency > 0.5
+    assert all("m_log_m" in f.terms for f in unit.forms)
 
 
 def test_discovery_recovers_the_gc_expression(discovered):
@@ -284,7 +292,7 @@ def test_fit_with_discovered_forms_recovers_gc_constants(family, discovered):
     fit = modular.fit_modular(family[0], discovered)
     assert fit.params["c_gc"][1, 0, :2] == pytest.approx([-4.0, 0.8], abs=0.15)
     assert np.all(fit.pinned["gamma1"])
-    assert not fit.pinned["theta_mlogm"] and fit.pinned["theta3"]
+    assert not fit.pinned["theta_mlogm"] and fit.pinned["theta2"]
 
 
 def test_stacked_posterior_mixes_unit_slices(family, discovered):

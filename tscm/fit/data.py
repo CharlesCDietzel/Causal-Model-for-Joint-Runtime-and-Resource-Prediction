@@ -9,6 +9,7 @@ import pandas as pd
 
 from tscm.collect.store import config_from_row
 from tscm.forms import optypes
+from tscm.mechanisms import tier1
 from tscm.model import Config, Hardware, Job, Stage, config_arrays, stack_configs
 
 HISTORICAL_WEIGHT = 0.5
@@ -31,8 +32,12 @@ def build_job(
     ordered = stages.sort_values(["submission_time", "iteration"], kind="stable")
     signatures = list(dict.fromkeys(ordered["stage_signature"]))
     position = {signature: i for i, signature in enumerate(signatures)}
-    partitions = runs.set_index("run_id")["partition_bytes"]
-    shuffle_partitions = runs.set_index("run_id")["shuffle_partitions"]
+    by_run = runs.set_index("run_id")
+    shuffle_partitions = by_run["shuffle_partitions"]
+    cfgs = {row["run_id"]: config_from_row(row) for row in runs.to_dict("records")}
+    split_tasks = {run_id: float(tier1.input_tasks(cfg.s, cfg.file_bytes, cfg.N,
+                                                   cfg.partition_bytes))
+                   for run_id, cfg in cfgs.items()}
 
     result = []
     for signature in signatures:
@@ -43,8 +48,7 @@ def build_job(
         iterations = rows.groupby("run_id")["iteration"].max() + 1
         repeated = bool((iterations > 1).any())
 
-        size_tasks = np.maximum(
-            np.ceil(rows["V_in"].to_numpy() / rows["run_id"].map(partitions).to_numpy()), 1.0)
+        size_tasks = rows["run_id"].map(split_tasks).to_numpy()
         n = rows["n"].to_numpy()
         if (rows["V_shuffle_read"] > 0).all() and np.array_equal(
                 n, rows["run_id"].map(shuffle_partitions).to_numpy()):

@@ -19,7 +19,7 @@ from tscm.model import Config, GiB, Machine
 
 RUN_COLUMNS = (
     "run_id", "job_id", "family", "s", "m", "machine_type", "c_h", "R_h", "B_disk", "B_net",
-    "rate", "e", "c_e", "M_e", "f_spark", "partition_bytes", "shuffle_partitions",
+    "rate", "e", "c_e", "M_e", "f_spark", "partition_bytes", "file_bytes", "shuffle_partitions",
     "start_time", "end_time", "T", "M_peak", "cluster_load", "lease_id", "node_partition",
     "sharing_mode", "co_runners", "co_runner_shuffle_rate", "co_runner_disk_rate",
     "L_node", "L_net", "L_disk", "node_seconds", "source", "phase",
@@ -99,6 +99,9 @@ def config_from_row(row) -> Config:
         p=prefixed("p_"),
         d=prefixed("d_"),
         partition_bytes=float(row["partition_bytes"]),
+        # Rows written before file_bytes was a column keep the Config default.
+        **({"file_bytes": float(row["file_bytes"])}
+           if pd.notna(row.get("file_bytes", np.nan)) else {}),
         shuffle_partitions=int(row["shuffle_partitions"]),
         f_spark=float(row["f_spark"]),
         L_node=float(row.get("L_node", 0.0)),
@@ -126,6 +129,7 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "M_e": cfg.M_e,
         "f_spark": cfg.f_spark,
         "partition_bytes": cfg.partition_bytes,
+        "file_bytes": cfg.file_bytes,
         "shuffle_partitions": cfg.shuffle_partitions,
         "start_time": np.nan,
         "end_time": np.nan,

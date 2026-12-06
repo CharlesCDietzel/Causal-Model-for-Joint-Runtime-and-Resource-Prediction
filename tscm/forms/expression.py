@@ -137,6 +137,12 @@ def as_array(constants) -> np.ndarray:
 RIDGE = 1e-3  # pull toward zero: spill rows per stage can be fewer than constants
 
 
+# Residual standing in for a non-finite one, such as an observed spill where the expression
+# predicts none (log 0). Large enough to dominate a fit's loss, but excluded from noise
+# estimates, where it would stand for an error that was never measured.
+NONFINITE_GAP = 1e3
+
+
 def fit_constants(expr: RegimeExpression, inputs: dict, y: np.ndarray,
                   start: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Least-squares constants of ``expr`` for one category, and the residuals y - f.
@@ -158,7 +164,7 @@ def fit_constants(expr: RegimeExpression, inputs: dict, y: np.ndarray,
     def residual(c):
         padded = np.broadcast_to(place(c), (y.size, len(CONSTANTS)))
         gap = y - np.asarray(expr(inputs, padded), dtype=float)
-        gap = np.where(np.isfinite(gap), gap, 1e3)
+        gap = np.where(np.isfinite(gap), gap, NONFINITE_GAP)
         return np.concatenate([gap, np.sqrt(RIDGE) * np.asarray(c)])
 
     x0 = np.zeros(len(used)) if start is None else np.asarray(start, dtype=float)[used]
@@ -167,7 +173,6 @@ def fit_constants(expr: RegimeExpression, inputs: dict, y: np.ndarray,
 
 
 MONOTONE_TOLERANCE = 1e-6
-BOUNDARY_SHARE = 0.01  # spill amount at rho -> 1+ must be under 1% of its value at rho = 2
 
 
 def admissible(expr: RegimeExpression, constants: np.ndarray, rho_max: float,
@@ -175,8 +180,10 @@ def admissible(expr: RegimeExpression, constants: np.ndarray, rho_max: float,
     """Why ``expr`` at these constants is inadmissible, or None if it passes.
 
     Checks over rho in [0, 10 x rho_max] (above 1 for threshold nodes such as spill amount):
-    monotone non-decreasing in rho, never NaN or infinite, and, for threshold nodes, a value
-    that falls to zero as rho -> 1+ so that no spill is predicted at rho <= 1.
+    monotone non-decreasing in rho, and never NaN or infinite. A threshold node's value
+    need not fall to zero as rho -> 1+: a step at rho = 1 is allowed, since Spark's spill
+    is close to one. The threshold model, P(S > 0) logistic in rho, keeps spill near zero
+    at rho <= 1 whatever the amount form.
     """
     low = 1.0 + 1e-6 if requires_threshold else 1e-3
     grid = np.linspace(low, max(10.0 * rho_max, 2.0), 400)
@@ -189,8 +196,4 @@ def admissible(expr: RegimeExpression, constants: np.ndarray, rho_max: float,
     scale = max(float(np.max(np.abs(values))), 1e-300)
     if np.any(np.diff(values) < -MONOTONE_TOLERANCE * scale):
         return "not monotone non-decreasing in rho"
-    if requires_threshold:
-        at_two = float(np.interp(2.0, grid, values))
-        if values[0] > BOUNDARY_SHARE * max(at_two, 1e-300):
-            return "does not fall to zero as rho -> 1+"
     return None

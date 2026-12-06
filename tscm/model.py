@@ -75,7 +75,8 @@ class Config:
     c_e: int = 4
     p: Mapping[str, float] = field(default_factory=dict)
     d: Mapping[str, float] = field(default_factory=dict)
-    partition_bytes: float = 128 * MiB
+    partition_bytes: float = 128 * MiB  # spark.sql.files.maxPartitionBytes
+    file_bytes: float = 128 * MiB  # size of each input file on disk; s is bytes on disk
     shuffle_partitions: int = 200
     f_spark: float = DEFAULT_MEMORY_FRACTION
     L_node: float = 0.0
@@ -299,6 +300,8 @@ def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> di
     dr = float(distinct) * float(record) if distinct and record else 0.0
     return {
         "log_s": np.log(cfg.s / MAX_LOG_S_REF),
+        "s": float(cfg.s),
+        "file_bytes": float(cfg.file_bytes),
         "m": float(cfg.m),
         "e": float(cfg.e),
         "c_e": float(cfg.c_e),

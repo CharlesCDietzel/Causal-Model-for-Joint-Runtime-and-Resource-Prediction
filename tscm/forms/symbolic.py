@@ -18,7 +18,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from tscm.fit.data import FitData
-from tscm.fit.modular import ModularFit, regime_inputs
+from tscm.fit.modular import ModularFit, regime_inputs, spill_amount_rows
 from tscm.forms import library as lib
 from tscm.forms.catalog import Form, Unit
 from tscm.forms.expression import (
@@ -46,7 +46,7 @@ def regime_rows(node: str, data: FitData, fit: ModularFit):
         g = np.clip(data.g[rows], 1e-6, 1.0 - 1e-6)
         y = np.log(g / (1.0 - g))
     else:
-        rows = data.S > 0
+        rows = spill_amount_rows(data, inputs["rho"])
         writes = data.job.static["writes_shuffle"][data.k[rows]]
         base = np.where(writes > 0, data.V_sh[rows], data.V_in[rows])
         y = np.log(data.S[rows] / np.maximum(base, 1.0))

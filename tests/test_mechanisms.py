@@ -36,10 +36,26 @@ def test_gc_is_bounded_by_g_max_and_increases_with_pressure():
 
 
 def test_task_counts_follow_the_stage_kind():
-    V = np.array([130 * MiB, 130 * MiB, 130 * MiB])
-    n = tier1.tasks(V, 128 * MiB, 200.0, np.array([True, False, False]),
-                    np.array([False, True, False]), np.array([1.0, 1.0, 7.0]))
-    assert n.tolist() == [2.0, 200.0, 7.0]
+    n = tier1.tasks(np.full(3, 2 * 130 * MiB), 130 * MiB, 2.0, 128 * MiB, 200.0,
+                    np.array([True, False, False]), np.array([False, True, False]),
+                    np.array([1.0, 1.0, 7.0]))
+    # Two files of 130 MiB: two full 128 MiB splits, and both 2 MiB remainders in one more.
+    assert n.tolist() == [3.0, 200.0, 7.0]
+
+
+@pytest.mark.parametrize(("files", "expected"), [(2, 32), (4, 32), (8, 32), (16, 48),
+                                                 (32, 96), (64, 192)])
+def test_input_tasks_follow_spark_split_rule(files, expected):
+    # Task counts Spark 3.5 chose on Chameleon for 332 MiB Parquet files and 32 cores:
+    # one task per core while the input is small, then three splits per file.
+    size = 332 * MiB
+    assert tier1.input_tasks(files * size, size, 32.0, 128 * MiB) == expected
+
+
+def test_small_files_are_packed_into_partitions():
+    # 100 files of 1 MiB on 8 cores: splits of (100 + 100 x 4) / 8 MiB, each file plus
+    # its open cost taking 5 MiB of one, so 13 files per partition.
+    assert tier1.input_tasks(100 * MiB, 1 * MiB, 8.0, 128 * MiB) == 8.0
 
 
 def test_stage_runtime_matches_the_design_equation_by_hand():

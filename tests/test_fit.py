@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -111,6 +113,34 @@ def test_no_spill_keeps_defaults_and_pins_tau(job, truth):
     result = modular.fit_modular(data)
     assert not result.diagnostics["spill_observed"]
     assert bool(result.pinned["tau"])
+
+
+def test_spill_below_rho_one_is_left_to_the_threshold(data, fit):
+    # A hot partition spilling at low average pressure must not enter the amount fit:
+    # the amount there is log 0, which used to blow up sigma_S and drag lambda.
+    rho = modular.observed_pressure(data, fit.params)
+    row = int(np.flatnonzero((data.S == 0) & (rho < 0.5))[0])
+    S = data.S.copy()
+    S[row] = 1e8
+    result = modular.fit_modular(replace(data, S=S))
+    assert result.diagnostics["spill_rows_below_threshold"] >= 1
+    assert float(result.params["sigma_S"]) < 2.0 * max(float(fit.params["sigma_S"]), 0.25)
+    assert not modular.spill_amount_rows(replace(data, S=S), rho)[row]
+
+
+def test_a_feature_constant_within_a_stage_is_pinned_there(job, tables):
+    # Skew varies across the job, but the scan only ran in the low-skew runs: its skew
+    # coefficient is confounded with its intercept and must stay at zero.
+    runs, stages, tasks = tables
+    half = runs["run_id"].iloc[len(runs) // 2:]
+    runs = runs.assign(d_skew=np.where(runs["run_id"].isin(half), 0.5, 0.1))
+    stages = stages[~(stages["run_id"].isin(half) & (stages["stage_signature"] == "scan"))]
+    built = build_job("kmeans", "iterative_ml", runs, stages, features=("skew",),
+                      iteration_param="max_iter")
+    result = modular.fit_modular(build_fit_data(built, runs, stages, tasks))
+    scan = built.index["scan"]
+    assert result.params["phi_in"][scan].tolist() == [0.0]
+    assert result.pinned["phi_in"][scan].all()
 
 
 def test_historical_runs_are_down_weighted(job, truth, tables):

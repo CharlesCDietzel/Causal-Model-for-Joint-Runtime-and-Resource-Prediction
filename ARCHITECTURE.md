@@ -25,7 +25,8 @@ A job j runs as a DAG of stages k = 1…K_j under a configuration x. The goal is
 
 | Symbol | Meaning | Unit |
 | --- | --- | --- |
-| s | Input size | bytes |
+| s | Input size on disk | bytes |
+| s_file | Size of each input file on disk (default 128 MiB) | bytes |
 | m | Number of worker machines | count |
 | h | Machine type, expanded to cores c_h, memory R_h, disk and network bandwidth B_disk, B_net | categorical + numeric |
 | e, c_e, M_e | Executors per machine, cores per executor, memory per executor | count, count, bytes |
@@ -148,7 +149,13 @@ Volumes depend on input size, data characteristics and job parameters, but not o
 
 Here z(d, p) holds log-transformed data characteristics and parameters (e.g., log distinct keys, log k). Most stages have b_k ≈ 1; joins and aggregations often do not. For iterative jobs, a stage repeated per iteration shares one set of parameters.
 
-Task counts are deterministic: n_k = ceil(V_k^in / partition size) for input stages, and the configured shuffle partitions for shuffle stages.
+Task counts are deterministic. Shuffle stages run the configured shuffle partitions. Stages reading the job's input files follow Spark 3.5's file-source split rule (FilePartition.getFilePartitions), which depends on bytes on disk, not on the bytes a stage reads. With F = ⌈s / s_file⌉ files of equal size, splits are
+
+```latex
+b_{\text{split}} = \min\!\left(B_{\text{part}},\ \max\!\left(o,\ \frac{s + F o}{N}\right)\right)
+```
+
+where B_part is spark.sql.files.maxPartitionBytes (128 MiB) and o the open cost per file (4 MiB). Each file is cut into whole splits plus a remainder r. Remainders are packed together, each counted with o, while a partition stays under one split. So n_k = F ⌊s_file / b_split⌋ + ⌈F / q⌉ with q = 1 + ⌊(b_split − r)/(r + o)⌋ (the second term only when r > 0). Small inputs therefore get about one task per core. The first design used n_k = ⌈V_k^in / partition size⌉, which Chameleon refuted: Spark ran 32 scan tasks at 2% of s_target on 32 cores, where that rule gave 5, and only 1 or 2 for an aggregation reading 2 of 34 columns. The split rule reproduces every scan task count measured there (32 tasks up to 8 files of 332 MiB, then 3 per file).
 
 ### Tier 2: memory and resource state
 
@@ -191,7 +198,7 @@ The first measurements show where the reference forms miss (Chameleon, `compute_
 - **Spill is close to a step at ρ = 1.** Spark spills whole sort buffers, so once a stage spills at all, most of its data goes to disk. At ρ = 1.25, Sort spilled 69–82% of its input and a sort-merge join about 49%, where h(ρ) = 1 − 1/ρ predicts 20%. At ρ = 5 both spilled about 91%. No run at ρ = 0.8 spilled.
 - **Spill follows each stage's own pressure.** A hash aggregation spilled 16% of its input while only its partial-aggregation stage was above 1, and 33% once its final stage was too. A single job-level ρ would hide that step.
 - **Spill cost little time.** Sort and join ran at most 5% slower when spilling, because spill files landed in the page cache on 378 MB/s disks. θ_4 is small on this hardware; cached-data recompute (K-Means: 1.5–2.0× slower) is the costly regime.
-- **GC barely rose with ρ** when step 2 shrank f_spark, because most of the heap stayed empty: GC share stayed at 2–5% of task time from ρ = 0.8 to 5. It rose with a smaller heap (K-Means: 8–10% at M_e = 2 GiB against 4% at 32 GiB). So the heap term of the GC equation is identifiable from step 2's two executor memories, while its ρ term γ_1 is weakly identified.
+- **GC barely rose with ρ** when step 2 shrank f_spark, because most of the heap stayed empty: GC share stayed at 2–5% of task time from ρ = 0.8 to 5. It rose with a smaller heap (K-Means: 8–10% at M_e = 2 GiB against 4% at 32 GiB). So the heap term of the GC equation is identifiable from step 2's two executor memories, while its ρ term γ_1 is weakly identified. Form discovery on these runs selected GC forms in the heap ratio alone (see Chameleon environment).
 
 ### Tier 3: stage runtime
 
@@ -339,12 +346,13 @@ The spill amount and GC fraction have no published functional form, so they are 
 - **Inputs** are dimensionless groups only: ρ_k, cache pressure C/U_storage, skew and heap ratio M_e/M_base. Every candidate expression is then unit-consistent. If dimensional inputs are added later, enable PySR's dimensional constraints.
 - **Targets.**
   - logit g_k
-  - log(S_k/V_k^sh) on stages that spilled. P(S_k > 0) stays logistic in ρ, as in the zero-inflated spill model.
+  - log(S_k/V_k^sh) on stages that spilled at ρ > 1. P(S_k > 0) stays logistic in ρ, as in the zero-inflated spill model, and spill at ρ ≤ 1 (a hot partition, or W underestimated) is left to it. An amount fitted there would read log 0 for forms that vanish at ρ = 1, which on Chameleon dragged the constants and inflated σ_S from 0.4 to 254.
 - **Operators:** +, −, ×, ÷, log, exp and max(·, 0), with complexity capped at 15. The reference forms, rewritten for these targets, are always added to the candidate list, so a search can replace them only by beating them.
 - **Admissibility.** Fit each candidate's constants per job and stage, then reject it if, for any of them, over ρ ∈ (0, 10 × the largest observed ρ], it:
   - is not monotone non-decreasing in ρ
   - is not finite
-  - gives a spill amount that does not fall to zero as ρ → 1⁺, which would predict spill at ρ ≤ 1
+
+  A spill amount need not fall to zero as ρ → 1⁺: a step at ρ = 1 is admissible, because Spark's spill is close to one (see Tier 2). The threshold model P(S_k > 0), logistic in (ρ − 1)/τ, already keeps predicted spill near zero at ρ ≤ 1, so the amount is checked over ρ > 1 only. The first design required the amount to vanish at 1⁺, which rejected the step that PySR found on Chameleon data.
 - **Data.** Pool stage executions with GC time, and those that spilled, from all jobs' runs. The Phase A step 2 runs are the only training runs with ρ > 1, so they remain required. Their grid spans both sides of ρ = 1 and two executor memories, so the threshold and the heap ratio are identifiable (see Profiling and experiment design). Spill in Spark 3.5 is close to a step at ρ = 1 (see Tier 2), a shape the reference form cannot take, so this search is where the reference spill form is most likely to be replaced.
 - **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries.
 
@@ -504,7 +512,7 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 **Storage.** Two Parquet tables:
 
-- runs: run_id, job_id, all Tier 0 fields, d features, start and end time, cluster load indicator, lease id, node partition, sharing mode, co-runner run ids and their measured shuffle and disk rates, attributed node-seconds, source (profiling or historical).
+- runs: run_id, job_id, all Tier 0 fields, d features, start and end time, cluster load indicator, lease id, node partition, sharing mode, co-runner run ids and their measured shuffle and disk rates, attributed node-seconds, source (profiling, historical, or evaluation: a held-out run, stored for scoring but never used for fitting or form selection). Tier 0 includes the input file size s_file, which the task-count rule needs; experiments read it from the files with stat.
 - stages: run_id, stage_signature, iteration, parent signatures, and every per-stage metric above.
 
 ## Fitting procedure
@@ -638,6 +646,22 @@ profile:
   | K-Means (cache recomputed) | Slowdown against generous memory | 3 | 1.59 | 1.88 | 2.00 |
 
   Spill amounts agree within 5% across scales. The recompute slowdown agrees at ρ = 1.5 but grows with scale at ρ = 3, by 26% at 16%, so small-input profiling underpredicts the cost of the recompute regime there. Each recomputed partition rereads and decodes its input, and that cost per iteration does not scale with ρ alone. Every run at f_spark succeeded except K-Means at 2 GiB executors (the user-memory floor) and one aggregation run skipped below the page floor.
+- **First fit and form discovery (lease 2, December 2026).** The 111 successful runs were ingested (90 training, 21 held out) and fitted per job, with form discovery on the training runs only. That needed the Tier 1 split rule (Spark's task counts, matched for every stage execution) and separate jobs for the uniform- and Zipf-key aggregations, whose plans differ. Results:
+
+  | Job | Training MAPE | Held-out MAPE | Held-out ratio, predicted/observed |
+  | --- | --- | --- | --- |
+  | Hash aggregation | 7% | 54% (40% with reference forms) | 1.05 at generous memory, 1.1–2.1 at ρ = 1.5 and 3 |
+  | Hash aggregation, Zipf key | 7% | none held out | |
+  | Sort-merge join | 7% | 26% | 0.68–0.79 |
+  | K-Means, cache in memory | 21% | 37% | 0.84 at generous memory, 0.52–0.64 at ρ = 1.5 and 3 |
+  | K-Means, cache on disk | 6% | none held out | |
+  | Sort | 29% | 36% | 0.60–0.67 |
+
+  Held-out runs are at 8% and 16% of s_target, so they test size and regime extrapolation at once. Sort and the join are underpredicted even at generous memory, a Tier 1 or Tier 3 scaling miss. K-Means is underpredicted most in the recompute regime, the scale effect in the table above. Discovery selected:
+  - **Spill:** a step, log(S/V) = c (a constant share of the shuffle volume once a stage spills), in every bootstrap resample. It was admissible only after the boundary requirement was dropped (see Symbolic regression for the regime functions).
+  - **GC:** forms in the heap ratio alone, with no ρ term, retained as two forms with the top one winning 16% of resamples. The seed form was rejected because one aggregation stage's GC fell as ρ rose.
+  - **Coordination:** no terms. Stage runtime dropped the remote-shuffle term. Every run was on one machine (see the driver-host failure above), so neither cost was in the data, and forms selected here would understate them on more machines.
+  - **W and V:** the reference forms, by fallback for most operator types (fewer than 3 jobs each).
 - **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, more than twice this work's 1,250 SU share (see Budget plan).
 - **Lease length.** Leases last a few hours to a day at most (see Budget plan); the 7-day maximum is out of reach of the budget. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
 - **Node types unknown in advance.** The scheduler reads available node types at lease time. On first use of a type, a short calibration run measures memory, disk and network bandwidth and fills that type's physical quantities (c_h, R_h, B_disk, B_net).
@@ -653,6 +677,8 @@ profile:
 - Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan). Sweep f_spark as well as M_e: the deployment question is still the smallest M_e, but the knee in M_e mixes the pool with user memory.
 - M_base: add an executor plugin that reports old-generation usage after collection (see Instrumentation). Until then M_base is fitted from peak heap metrics and overstates the base.
 - Recompute at scale: the K-Means recompute slowdown at ρ = 3 grew 26% from 2% to 16% of s_target. Check on more iterative jobs whether a term in the data volume per executor is needed alongside the recompute fraction, before milestone 3 evaluates regime extrapolation.
+- Size extrapolation: the first fit underpredicted Sort and the join by 20–40% at 8–16% of s_target, even at generous memory. Find which Tier 1 or Tier 3 term misses before Phase B data arrives.
+- Discovery from one machine count: forms selected from runs that all have the same m drop the coordination and remote-shuffle terms they cannot see. Either rerun discovery once runs span several m, or fall back to reference forms for those units when they do not.
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
 ## Implementation plan
