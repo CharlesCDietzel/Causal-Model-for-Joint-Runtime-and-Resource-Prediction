@@ -528,7 +528,11 @@ class RunRecord:
         return self.returncode == 0
 
     def row_fields(self) -> dict:
-        """Fields for `store.run_row`, which adds the configuration's own columns."""
+        """Fields for `store.run_row`, which adds the configuration's own columns.
+
+        ``co_runners`` here are the planned same-node runs; once the batch's rates are
+        measured, `interference_fields` replaces them with what actually overlapped.
+        """
         return {
             "lease_id": self.lease_id,
             "node_partition": json.dumps(list(self.hosts)),
@@ -539,6 +543,49 @@ class RunRecord:
             "node_seconds": len(self.hosts) * (self.end_time - self.start_time),
             "phase": self.phase,
         }
+
+
+def interference_fields(
+    records: Sequence[RunRecord], rates: Mapping[str, tuple[float, float]],
+) -> dict[str, dict]:
+    """Runs-table interference columns for each record, from when the runs actually ran.
+
+    ``rates`` maps run id to its measured (shuffle, disk) bytes/s, as `store.io_rates`
+    gives them; runs without one count as zero load. A co-runner is any run on the same
+    lease that overlapped in time. Each is weighted by the fraction of this run it
+    overlapped, so a co-runner that finished early adds less: L_net sums the shuffle rates
+    of all of them (they share a switch), L_node counts and L_disk sums disk rates of those
+    on the same nodes. With full overlap this is the design's count and sum.
+    """
+    fields = {}
+    for record in records:
+        duration = record.end_time - record.start_time
+        co_runners, shuffle, disk = [], {}, {}
+        L_node = L_net = L_disk = 0.0
+        for other in records:
+            if other is record or other.lease_id != record.lease_id or duration <= 0:
+                continue
+            overlap = (min(record.end_time, other.end_time)
+                       - max(record.start_time, other.start_time))
+            if overlap <= 0:
+                continue
+            weight = overlap / duration
+            other_shuffle, other_disk = rates.get(other.run_id, (0.0, 0.0))
+            co_runners.append(other.run_id)
+            shuffle[other.run_id], disk[other.run_id] = other_shuffle, other_disk
+            L_net += weight * other_shuffle
+            if set(other.hosts) & set(record.hosts):
+                L_node += weight
+                L_disk += weight * other_disk
+        fields[record.run_id] = {
+            "co_runners": json.dumps(co_runners),
+            "co_runner_shuffle_rate": json.dumps(shuffle),
+            "co_runner_disk_rate": json.dumps(disk),
+            "L_node": L_node,
+            "L_net": L_net,
+            "L_disk": L_disk,
+        }
+    return fields
 
 
 def _predecessors(slot: Slot, slots: Sequence[Slot]) -> list[Slot]:

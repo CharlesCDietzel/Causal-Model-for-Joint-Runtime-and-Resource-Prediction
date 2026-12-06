@@ -127,8 +127,8 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "node_partition": "",
         "sharing_mode": "partitioned",
         "co_runners": "[]",
-        "co_runner_shuffle_rate": 0.0,
-        "co_runner_disk_rate": 0.0,
+        "co_runner_shuffle_rate": "{}",
+        "co_runner_disk_rate": "{}",
         "L_node": cfg.L_node,
         "L_net": cfg.L_net,
         "L_disk": cfg.L_disk,
@@ -258,6 +258,26 @@ def ingest_listener(
         pd.DataFrame(stage_rows, columns=list(STAGE_COLUMNS)),
         pd.DataFrame(task_rows, columns=list(TASK_COLUMNS)),
     )
+
+
+def io_rates(runs: pd.DataFrame, stages: pd.DataFrame) -> dict[str, tuple[float, float]]:
+    """Each run's average (shuffle, disk) rate in bytes/s, the load it puts on co-runners.
+
+    Shuffle counts remote shuffle reads, the bytes that cross the switch. Disk counts input
+    read, shuffle written and read, output written, and spill written and read back; the
+    page cache absorbs some of this, so it is an upper bound. Rates average over the run's
+    runtime ``T``.
+    """
+    totals = stages.assign(
+        disk=stages["V_read"] + stages["V_sh"] + stages["V_shuffle_read"] + stages["V_out"]
+        + 2.0 * stages["S"],
+    ).groupby("run_id")[["remote_shuffle_bytes", "disk"]].sum()
+    rates = {}
+    for run_id, T in zip(runs["run_id"], runs["T"], strict=True):
+        if run_id in totals.index and T > 0:
+            row = totals.loc[run_id]
+            rates[run_id] = (float(row["remote_shuffle_bytes"]) / T, float(row["disk"]) / T)
+    return rates
 
 
 def human_bytes(value: float) -> str:

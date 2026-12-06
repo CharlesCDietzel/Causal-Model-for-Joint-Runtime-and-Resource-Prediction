@@ -334,6 +334,27 @@ def test_records_fill_the_runs_table(tmp_path):
     assert record.results == str(tmp_path / "a")
 
 
+def record(run_id, hosts, start, end, lease="lease-1"):
+    return chameleon.RunRecord(run_id, "job", "B", lease, tuple(hosts), "partitioned", (),
+                               start, end, 0, "")
+
+
+def test_interference_follows_actual_overlap_and_nodes():
+    a = record("a", ["n0"], 0.0, 100.0)
+    b = record("b", ["n0"], 50.0, 150.0)   # same node, half of a
+    c = record("c", ["n1"], 0.0, 100.0)    # other node, all of a
+    d = record("d", ["n0"], 100.0, 200.0)  # starts as a ends
+    e = record("e", ["n0"], 0.0, 100.0, lease="lease-2")
+    rates = {"b": (10.0, 20.0), "c": (30.0, 40.0), "d": (1e9, 1e9), "e": (1e9, 1e9)}
+    fields = chameleon.interference_fields([a, b, c, d, e], rates)
+    assert json.loads(fields["a"]["co_runners"]) == ["b", "c"]
+    assert json.loads(fields["a"]["co_runner_disk_rate"]) == {"b": 20.0, "c": 40.0}
+    assert fields["a"]["L_node"] == pytest.approx(0.5)
+    assert fields["a"]["L_net"] == pytest.approx(0.5 * 10.0 + 30.0)
+    assert fields["a"]["L_disk"] == pytest.approx(0.5 * 20.0)
+    assert fields["e"]["L_node"] == 0.0 and json.loads(fields["e"]["co_runners"]) == []
+
+
 def test_a_plan_larger_than_the_cluster_is_refused(tmp_path):
     plan = BatchPlan("gpu_v100", 4, 2.0, [slot("a", (0, 1, 2, 3), 0.0, 1.0)])
     with pytest.raises(ValueError, match="needs 4 nodes"):

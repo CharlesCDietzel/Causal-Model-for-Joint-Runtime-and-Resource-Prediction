@@ -369,3 +369,14 @@ def test_sampler_prefers_dcgm_when_installed(monkeypatch):
 
 def test_human_bytes():
     assert store.human_bytes(512 * MiB) == "0.50 GiB"
+
+
+def test_io_rates_average_bytes_over_the_run():
+    runs = pd.DataFrame({"run_id": ["a", "b"], "T": [10.0, 0.0]})
+    stages = pd.DataFrame({
+        "run_id": ["a", "a", "b"], "remote_shuffle_bytes": [100.0, 50.0, 1.0],
+        "V_read": [1000.0, 0.0, 1.0], "V_sh": [200.0, 0.0, 1.0],
+        "V_shuffle_read": [0.0, 200.0, 1.0], "V_out": [0.0, 100.0, 1.0], "S": [0.0, 50.0, 1.0],
+    })
+    # a: shuffle 150 B / 10 s; disk 1000 + 200 + 200 + 100 + 2 x 50 = 1600 B / 10 s.
+    assert store.io_rates(runs, stages) == {"a": (15.0, 160.0)}

@@ -50,6 +50,7 @@ The design could not be implemented literally in these places.
 | Task counts | Input or shuffle stages | Adds `fixed`, for stages whose count never changes | RDD jobs set partitions outside `spark.sql.shuffle.partitions` |
 | Family priors | Hierarchical model | Empirical Bayes from per-job posteriors | Adding a job costs one fit, not a refit of the family |
 | `M_e → ∞` | Unlimited memory | 16× the larger of the zero-spill estimate and `M_e` | `log M_e` in the GC term has no finite limit |
+| `L_node`, `L_net`, `L_disk` | Count and summed rates of co-runners | Each co-runner weighted by the fraction of the run it overlapped, from actual start and end times | Runs end earlier or later than planned, so a short co-runner would otherwise count in full |
 
 Normalization of stage signatures also strips JVM identity hashes (`Foo@165391b6`), which the
 design does not mention. Plans of cached data contain them, and they differ on every run.
@@ -63,6 +64,20 @@ in-sample (worst 74%). Two runs with memory shrunk to 450 and 600 MB died with a
 `OutOfMemoryError` instead of spilling, so Phase A step 2 is unproven. Local mode shares one heap
 between driver and executor, which may be the cause, but this needs checking on a cluster.
 
+**Tested on Chameleon hardware (one gpu_v100 node, CHI@UC).**
+
+- `execute_batch` ran end to end on 2026-12-05: lease, provisioning, node setup, calibration,
+  three GPU runs (two node-shared 2-GPU runs, then a back-to-back 4-GPU run), result copy-back
+  and release.
+- Calibration measured cores, memory, disk and the all-reduce bus bandwidth `B_ic` at 2 and 4
+  GPUs. It is cached in `calibration/chi-uc.json`. Network bandwidth is missing because one node
+  has no peer.
+- GPU telemetry ran on 4 V100s: the `nvidia-smi` sampler, all-reduce timing and the DDP
+  communication terms. The measurements behind `B_ic(n_g, m)` are in ARCHITECTURE.md.
+- Two failures are unexplained. A first calibration run's `fio` failed, and calibration now
+  records the error and carries on. On another lease the server reached ACTIVE but never
+  answered SSH.
+
 **Tested on simulated data only.** Fitting, queries and profiling design have only been checked
 against `tscm/simulate.py`. That simulator shares the model's equations, so these tests show the
 code recovers known parameters, not that the model describes real Spark jobs.
@@ -71,10 +86,17 @@ code recovers known parameters, not that the model describes real Spark jobs.
 
 - Multi-machine Spark: real runs so far are single-machine local mode, so `θ_2`, `θ_3` and the
   shuffle terms have never seen real data.
-- GPU: telemetry and hooks are unit-tested on parsers and timers. No GPU has run them.
-- Chameleon: lease calls are tested against a stand-in for python-chi. The shell scripts have
-  not been executed.
+- Multi-node Chameleon clusters: SSH through the head node, the trust setup between nodes,
+  network calibration with `iperf3`, and `B_ic` across machines.
+- Spark on Chameleon: the `spark=True` setup (Java, Spark, listener jar) and its partition scripts.
+  The `dcgm=True` setup has not run through `execute_batch` either.
+- GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
+  ResNet, BERT or GPT-2 runs, no FSDP, no multi-machine training.
+- Interference: `interference_fields` and `store.io_rates` fill the `L` columns from measured
+  rates, but no node-shared Spark runs exist to fit the β values.
 - `sbt package`: the listener was compiled directly with `scalac`, not through `build.sbt`.
+- The loop from design to data: nothing yet turns experiment-design runs into `RunRequest`s,
+  or a finished batch into store rows and a refit.
 
 **Known gaps:**
 
