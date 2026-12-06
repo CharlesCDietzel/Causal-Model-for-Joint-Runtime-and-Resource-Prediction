@@ -46,6 +46,21 @@ def memory_for_pressure(rho: float, W: float, C: float, c_e: int, f_spark: float
     return SPARK_RESERVED + (c_e * W + C) / (rho * f_spark)
 
 
+def fraction_for_pressure(rho: float, W: float, C: float, c_e: int, M_e: float) -> float:
+    """spark.memory.fraction reaching a target pressure at fixed executor memory M_e.
+
+    The alternative to `memory_for_pressure` for Phase A step 2. Shrinking M_e also
+    shrinks user memory, (1 - f_spark)(M_e - 300 MB), which holds what the unified pool
+    does not, such as the Parquet row group each task is reading; on Chameleon,
+    M_e-shrunk runs died of OutOfMemoryError there before the pool could spill. Shrinking
+    f_spark reaches the same rho with user memory left large.
+    """
+    fraction = (c_e * W + C) / (rho * (M_e - SPARK_RESERVED))
+    if not 0.0 < fraction <= 1.0:
+        raise ValueError(f"rho={rho} needs spark.memory.fraction={fraction:.3g} at this M_e")
+    return fraction
+
+
 def phase_a_step2(
     fraction: float,
     W: float,

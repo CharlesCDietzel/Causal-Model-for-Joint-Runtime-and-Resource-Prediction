@@ -265,6 +265,15 @@ def test_spark_setup_disables_aqe_and_attaches_the_listener():
     assert script.count("start-worker.sh") == 2
 
 
+def test_spark_setup_restarts_daemons_and_caps_workers():
+    script = chameleon.spark_partition_script(["a", "b"], worker_cores=32,
+                                              worker_memory_mib=1024)
+    assert script.count("stop-worker.sh") == 2 and "drop_caches" in script
+    assert script.index("stop-master.sh") < script.index("start-master.sh")
+    assert "start-worker.sh spark://a:7077 -c 32 -m 1024m" in script
+    assert "spark.master spark://a:7077" in script
+
+
 def test_between_runs_clears_caches_and_restarts_executors():
     script = chameleon.between_runs_script(["a"])
     assert "drop_caches" in script and "start-worker.sh" in script
@@ -277,3 +286,12 @@ def test_calibration_parsing_fills_physical_quantities():
     assert machine.cores == 48 and machine.memory == GiB
     assert machine.disk_bw == 1024 * 1024 and machine.net_bw == 1000.0
     assert machine.rate == packing.GPU_RATE
+
+
+def test_memory_fraction_reaches_the_target_pressure():
+    from tscm.model import SPARK_RESERVED, GiB, MiB
+    W, C, c_e, M_e = 64 * MiB, 2 * GiB, 8, 32 * GiB
+    f = profiling.fraction_for_pressure(3.0, W, C, c_e, M_e)
+    assert (c_e * W + C) / (f * (M_e - SPARK_RESERVED)) == pytest.approx(3.0)
+    with pytest.raises(ValueError, match="spark.memory.fraction"):
+        profiling.fraction_for_pressure(0.01, W, C, c_e, M_e)

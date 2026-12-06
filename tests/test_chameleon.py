@@ -73,10 +73,12 @@ def test_nodes_trust_the_head_key_and_each_other():
     shell = FakeShell(lambda argv: (0, "ssh-ed25519 AAAA cc@head\n"))
     cluster(shell).connect_nodes()
     for host in (HEAD, WORKER):
-        trust = shell.commands(host)[-1]
-        assert "authorized_keys" in trust and "ssh-ed25519 AAAA cc@head" in trust
+        trust = next(c for c in shell.commands(host) if "authorized_keys" in c)
+        assert "ssh-ed25519 AAAA cc@head" in trust
         assert "--zone=trusted" in trust and f"{HEAD} {WORKER}" in trust
-    assert any("IdentityFile ~/.ssh/id_cluster" in c for c in shell.commands(HEAD))
+        assert "IdentityFile ~/.ssh/id_cluster" in trust  # any node can start a partition
+    copy = shell.commands(HEAD)[-1]
+    assert copy.startswith("scp") and f"{WORKER}:.ssh/" in copy
 
 
 def test_release_charges_the_budget_once(fake_cloud):

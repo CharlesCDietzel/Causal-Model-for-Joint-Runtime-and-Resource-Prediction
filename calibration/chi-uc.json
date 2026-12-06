@@ -1,4 +1,17 @@
 {
+  "compute_cascadelake_r": {
+    "bus": {},
+    "gpus": 0,
+    "machine": {
+      "cores": 96,
+      "disk_bytes_s": 378031104.0,
+      "errors": "",
+      "memory_bytes": 201329053696.0,
+      "net_bytes_s": 2573102220.875
+    },
+    "measured_at": "2026-12-06T04:07:49+00:00",
+    "node_type": "compute_cascadelake_r"
+  },
   "gpu_v100": {
     "bus": {
       "2,1": 38998846885.6639,

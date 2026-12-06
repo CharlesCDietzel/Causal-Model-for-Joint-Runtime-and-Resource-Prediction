@@ -226,3 +226,6 @@ clouds.yaml
 clouds.yml
 secure.yaml
 app-cred-*
+
+# Experiment outputs (event logs, driver logs, manifests)
+results/

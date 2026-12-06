@@ -42,7 +42,7 @@ SSH_USER = "cc"
 CPU_IMAGE = "CC-Ubuntu24.04"
 GPU_IMAGE = "CC-Ubuntu24.04-CUDA"  # CC-Ubuntu26.04-CUDA13 failed to boot on gpu_v100
 REMOTE_REPO = "~/tscm"
-REPO_EXCLUDES = (".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
+REPO_EXCLUDES = (".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache", "results")
 SETUP_HOURS = 0.75  # boot, package install and calibration, on top of the plan's makespan
 ALLREDUCE_BYTES = 512 * 2**20  # an int: it goes on a command line
 ALLREDUCE_PORT = 29400
@@ -259,12 +259,14 @@ class Cluster:
                 time.sleep(interval)
 
     def connect_nodes(self) -> None:
-        """Let the nodes reach one another: SSH from the head, and any port between them.
+        """Let the nodes reach one another: SSH between any two, and any port between them.
 
-        The head gets a key of its own, trusted by every node including itself (Spark's
-        start scripts SSH to the master too). Chameleon images run firewalld admitting only
-        SSH, which would block Spark, NCCL and iperf3 between nodes, so each node puts the
-        others' private addresses in firewalld's trusted zone for the life of the lease.
+        The head makes a key for the lease, trusted by every node including itself (Spark's
+        start scripts SSH to the master too), and copies it to the others: a partition whose
+        first host is not the head starts its own Spark cluster from that host. Chameleon
+        images run firewalld admitting only SSH, which would block Spark, NCCL and iperf3
+        between nodes, so each node puts the others' private addresses in firewalld's
+        trusted zone for the life of the lease.
         """
         key = self.run(self.head, "test -f ~/.ssh/id_cluster || ssh-keygen -q -t ed25519 -N '' "
                                   "-f ~/.ssh/id_cluster; cat ~/.ssh/id_cluster.pub").stdout.strip()
@@ -272,13 +274,17 @@ class Cluster:
                 f"echo {shlex.quote(key)} >> ~/.ssh/authorized_keys"
         config = (f"Host {' '.join(self.hosts)}\n  IdentityFile ~/.ssh/id_cluster\n"
                   "  StrictHostKeyChecking accept-new\n")
-        self.run(self.head, f"grep -q id_cluster ~/.ssh/config 2>/dev/null || "
-                            f"printf %s {shlex.quote(config)} >> ~/.ssh/config")
+        ssh_config = (f"grep -q id_cluster ~/.ssh/config 2>/dev/null || "
+                      f"printf %s {shlex.quote(config)} >> ~/.ssh/config")
         peers = " ".join(self.hosts)
         firewall = ("if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state "
                     f">/dev/null 2>&1; then for peer in {peers}; do sudo firewall-cmd "
                     "--zone=trusted --add-source=$peer/32 >/dev/null 2>&1 || true; done; fi")
-        self.run_all(f"{trust}; {firewall}")
+        self.run_all(f"{trust}; {ssh_config}; {firewall}")
+        if len(self.hosts) > 1:
+            self.run(self.head, " && ".join(
+                f"scp -q ~/.ssh/id_cluster ~/.ssh/id_cluster.pub {host}:.ssh/"
+                for host in self.hosts[1:]))
 
     def release(self, budget: Budget | None = None) -> float:
         """Delete the lease and charge the SUs used, from activation to now. Idempotent."""
@@ -690,14 +696,21 @@ def spark_partition_script(
     hosts: Sequence[str],
     spark_home: str = SPARK_HOME,
     extra_conf: dict[str, str] | None = None,
+    worker_cores: int | None = None,
+    worker_memory_mib: int | None = None,
 ) -> str:
-    """Start a standalone Spark 3.5 cluster on one partition, with AQE off (decision 5).
+    """Start a fresh standalone Spark 3.5 cluster on one partition, with AQE off (decision 5).
 
-    The first host is the master; it also runs a worker so the partition has len(hosts)
-    workers, matching the machine count the run is recorded with. The listener writes each
-    application's events to SPARK_EVENTS_DIR on the host that runs the driver.
+    Run on the first host, which is the master; it also runs a worker so the partition has
+    len(hosts) workers, matching the machine count the run is recorded with. Spark daemons
+    left on these hosts by an earlier run are stopped and the page cache dropped first, so
+    each run starts as a back-to-back run should. ``worker_cores`` and ``worker_memory_mib``
+    cap what each worker offers: with cores = e x c_e, every worker hosts exactly e
+    executors. The listener writes each application's events to SPARK_EVENTS_DIR on the
+    host that runs the driver, unless the run sets spark.tscm.output itself.
     """
     master, conf = hosts[0], {
+        "spark.master": f"spark://{hosts[0]}:7077",
         "spark.sql.adaptive.enabled": "false",
         "spark.executor.processTreeMetrics.enabled": "true",
         "spark.executor.metrics.pollingInterval": "1s",
@@ -705,16 +718,26 @@ def spark_partition_script(
         "spark.tscm.output": SPARK_EVENTS_DIR,
         **(extra_conf or {}),
     }
-    lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
+    limits = ""
+    if worker_cores:
+        limits += f" -c {worker_cores}"
+    if worker_memory_mib:
+        limits += f" -m {worker_memory_mib}m"
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    lines += [
+        f"ssh {host} '{spark_home}/sbin/stop-worker.sh; {spark_home}/sbin/stop-master.sh; "
+        "sudo sync; echo 3 | sudo tee /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true"
+        for host in hosts
+    ]
+    lines += [
         f"cat > {spark_home}/conf/spark-defaults.conf <<'CONF'",
         *(f"{key} {value}" for key, value in conf.items()),
         "CONF",
         f"{spark_home}/sbin/start-master.sh -h {master}",
     ]
     lines += [
-        f"ssh {host} {spark_home}/sbin/start-worker.sh spark://{master}:7077" for host in hosts
+        f"ssh {host} {spark_home}/sbin/start-worker.sh spark://{master}:7077{limits}"
+        for host in hosts
     ]
     return "\n".join(lines) + "\n"
 
