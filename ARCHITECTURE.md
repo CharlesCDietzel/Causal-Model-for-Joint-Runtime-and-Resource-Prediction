@@ -9,7 +9,7 @@ The model is a tiered structural causal model (TSCM) that predicts a job's runti
 Four design choices address the weaknesses of a plain causal-discovery approach:
 
 - **Most of the graph is fixed by domain knowledge.** Configuration variables are root nodes; data-volume mediators, resource-state mediators and outcomes sit in fixed tiers. Discovery runs only among resource-state mediators, which keeps it feasible with few runs.
-- **Structural functions encode scaling laws.** Each node has a parametric form derived from how distributed jobs scale (Ernest's terms, data-volume power laws, memory-pressure thresholds). A residual learner is allowed only inside the observed support.
+- **Structural functions are selected from mechanisms, not written by hand.** Each node's form is chosen from a library of candidate terms, and every term has a published or derivable mechanism (Ernest's terms, ring all-reduce, ZeRO memory accounting). Selection follows Extra-P's Performance Model Normal Form. Only the memory-regime functions, for which no published form exists, are found by dimension-constrained symbolic regression. When the data cannot choose between forms, several are kept and their predictions are averaged. A residual learner is allowed only inside the observed support.
 - **Memory regimes are modeled explicitly.** A memory-pressure ratio drives spill, GC and runtime through threshold functions, so the model can predict behavior in regimes that small-input runs would never reach.
 - **Stages, not whole jobs, are the unit.** Spark's stage DAG gives the structural skeleton; job runtime is the critical-path sum of stage runtimes.
 
@@ -124,9 +124,19 @@ Discovery is restricted to edges among Tier 2 mediators and from Tier 2 into Tie
 
 **When data is too small** (fewer than about 30 distinct jobs), skip steps 3–5 and use the default skeleton as is. This is the expected v1 setting.
 
+Graph learning decides which edges exist. Which function sits on each node is a separate question, answered by Functional-form discovery below. Form discovery runs in v1 because it pools stage instances across jobs and needs fewer jobs than edge discovery.
+
 ## Structural functions
 
-Every node has a parametric form with non-negative, interpretable parameters, so the model extrapolates along known scaling laws rather than along whatever a flexible regressor learned. Parameters are per job and per stage unless noted; the Cross-job transfer section shares them across jobs through priors.
+Every node has a parametric form with non-negative, interpretable parameters, so the model extrapolates along scaling laws with a stated mechanism rather than along whatever a flexible regressor learned. Parameters are per job and per stage unless noted; the Cross-job transfer section shares them across jobs through priors.
+
+The equations in this section are the **reference forms**. Each is one candidate in its node's library (see Functional-form discovery). It is used directly when too little data exists to select among candidates, and it serves as the baseline the selected forms must beat. The reference forms have three kinds of provenance:
+
+| Provenance | Terms | Source |
+| --- | --- | --- |
+| Definition or accounting identity (never replaced) | U_e; n_k; ρ_k as demand over capacity; waves ⌈n_k/N⌉; critical-path sum; u_k as compute share; GPU state bytes P(β_w+β_g+β_o)/z | Spark's unified memory manager; BSP task scheduling; ZeRO (Rajbhandari et al., SC 2020) |
+| Published scaling law | θ_0 + θ_1·s/m + θ_2·log m + θ_3·m; 2(N−1)/N · bytes / B_ic; b·Φ/F_gpu; (m−1)/m remote shuffle share; (1 − 1/ρ) share of demand above capacity | Ernest (Venkataraman et al., NSDI 2016); ring all-reduce (Patarasuk & Yuan, 2009) and NCCL's bus bandwidth; roofline; combinatorics under uniform partitioning |
+| Heuristic (a candidate only, replaced if discovery finds better) | Logistic smoothing in h(ρ); GC equation; skew multiplier in W_k; max(compute, load) in T_step; interference slowdown 1 + βL; volume power law | Chosen for shape (monotone, bounded, threshold at ρ = 1) |
 
 ### Tier 1: data volumes and task counts
 
@@ -173,6 +183,8 @@ g_k = g_{\max} \, \sigma\!\left(\gamma_{0,k} + \gamma_{1} \log \rho_k + \gamma_{
 ```
 
 If discovery (see Graph learning) finds extra Tier 2 edges, each gets an additive term in log space on the child, with a sign constraint set by the domain check.
+
+The spill function h, the GC equation and the recompute fraction above are heuristic reference forms. Symbolic regression searches for replacements (see Functional-form discovery).
 
 ### Tier 3: stage runtime
 
@@ -242,6 +254,107 @@ T_{step} = \theta_0 + \max\!\left(\theta_c \frac{b \, \Phi}{F_{gpu}} (1 + \kappa
 
 For each Tier 3 node, fit a monotone gradient-boosted model (e.g., LightGBM with monotone constraints) to the log residual of the parametric form, using Tier 0 features. It is applied only when the query lies inside the training range on every feature; outside that range the residual is set to zero, so extrapolation uses the parametric form alone.
 
+## Functional-form discovery
+
+The skeleton fixes which variables enter each node; this step chooses the function that combines them. The goal is that no form in the model rests on a guess. Each form is either an identity, a combination of terms with stated mechanisms chosen by the data, or an equation found by a constrained search. Nodes fall into three classes:
+
+| Class | Nodes | How the form is set |
+| --- | --- | --- |
+| Fixed | The identities in the provenance table above | Never searched |
+| Library-selected | V_k, W_k, T_k, T_step, A_k, interference slowdown | Sparse selection over a library of mechanism terms |
+| Symbolic regression | Spill amount h, GC fraction g, cache recompute fraction | Dimension-constrained parametric symbolic regression |
+
+Hardware never enters a search as a free variable. With only a few machine types available, no method can identify a functional form in B_net or c_h. Hardware enters only through the physical normalizations already in the terms, such as V/B_net, which has units of time, and through κ_h (see Cross-job transfer).
+
+### Unit of discovery: operator types
+
+A form is shared by every stage of one operator type, across all jobs and families. Constants stay per job and stage, under the hierarchical priors of the Cross-job transfer section.
+
+- **Spark stage types** are assigned by rule from the stage signature, taking the first match in this order: join, aggregation, sort, iteration body (a repeated signature), shuffle-map, input scan, output write.
+- **GPU phase types:** data loading, forward and backward, gradient communication, optimizer step.
+- **Job-level terms** (driver overhead θ_drv and the coordination terms in m) describe the cluster manager, not an operator. They are selected once, across all jobs.
+
+Operator types are used instead of workload types for three reasons. They recur across jobs (each TPC-DS query contributes several stages), so each type has many instances. A new job is a new composition of known operator types, so forms transfer to it without anyone labeling the job. And no hand-made taxonomy has to be defended. Workload families still group the priors on constants.
+
+### Term libraries
+
+A library lists candidate terms, each with a mechanism. A candidate model is a non-negative combination of a subset that contains the anchor terms, and the reference form is one such subset. Terms enter linearly, so the NNLS initialization and the NumPyro fit work unchanged for every candidate. This is the Performance Model Normal Form of Extra-P (Calotoiu et al., SC 2013; multi-parameter version, CLUSTER 2016), restricted to terms with a mechanism.
+
+**Spark stage runtime T_k.** Per-task terms are multiplied by the waves w_k, as in the reference form.
+
+| Term | Mechanism | Anchor |
+| --- | --- | --- |
+| θ_0 | Stage scheduling overhead | Yes |
+| V^in / (n(1 − g)) | Per-byte compute, inflated by GC | Yes |
+| (V^in/n) · log(V^in/n) / (1 − g) | In-task sort or tree aggregation | |
+| S / (n B_disk) | Spill write and reread | Yes (zero without spill) |
+| V^sh / (n B_net) · (m − 1)/m | Remote shuffle read | |
+| V^sh / (n B_disk) | Local shuffle write | |
+| skew · V^in / n, outside the waves | Straggler: the last task holds the hot key | |
+
+**Job-level coordination terms in m:** log m (tree aggregation and broadcast), m (serial per-machine driver work), m log m (driver-side merge of per-machine results) and m² (all-to-all shuffle connection setup). A subset holds at most two of them, because Phase B has only three values of m.
+
+**Tier 1 volumes V_k:** the reference power law with the entries of z(d, p) chosen by sparse selection, plus a saturating candidate log V = log min(a·s^b, c·D·r) for aggregation outputs. The saturating candidate reflects that an aggregation emits at most one record per distinct key (D distinct keys, r bytes per record).
+
+**Working set W_k:** ω_0, ω_1·V/n and ω_2·(V/n)·skew from the reference form, plus ω_3·D_k·r_k/n_k (a hash table holding each task's distinct keys).
+
+**GPU step time T_step:**
+
+- Terms:
+  - compute b·Φ/F_gpu (the anchor)
+  - input loading b/N_load
+  - gradient all-reduce 2(N−1)/N · Pβ_g / B_ic
+  - all-reduce latency log N (tree) and N (ring, 2(N − 1) steps)
+  - optimizer step (P/z)·β_o / B_mem, a memory-bound update with B_mem the GPU memory bandwidth
+- Combinators: max(compute, load) against compute + load (no prefetch overlap).
+- Overlap: one ω per job against ω varying with N. This choice settles the open question about ω (see Deferred to implementation).
+
+**GPU activations A_k:** b·A_k from the reference form, plus b·L·a_1 + b·L²·a_2 for sequence models with sequence length L, since attention scores grow with L² unless attention is fused.
+
+**Interference slowdown:** 1 + βL from the reference form, against 1/(1 − βL), the M/M/1 queueing delay on a shared link. L is normalized by the bandwidth it shares, so it acts as a utilization.
+
+### Selection procedure
+
+For each library-selected node and operator type:
+
+1. **Data.** Use stage- and task-level records from profiling runs only (Phases A–C), never runs from any test split. For the cold-start and machine-type transfer splits, rerun discovery with the test job left out.
+2. **Enumerate.** List every subset that contains the anchors. No library has more than about 8 optional terms, so enumerating them all is cheap. Fit each subset per job and stage by NNLS.
+3. **Score by forward-chaining validation.** For each job, fit on all runs except those at the largest profiled input fraction and machine count, then predict those runs. This rewards forms that extrapolate, which leave-one-out does not. When scores are within one standard error, prefer fewer terms; BIC breaks any remaining tie.
+4. **Stability.** Repeat steps 2–3 on 200 bootstrap resamples of whole jobs. Retain every subset that wins in at least 10% of resamples, up to K = 5.
+5. **Fallback.** An operator type with fewer than 3 distinct jobs or fewer than 20 stage instances keeps its reference form. Some types will fall back in v1, which has 5 Spark jobs; milestone 6's 25 TPC-DS queries are what fill them.
+6. **Review.** Record each retained form with its score and selection frequency. Show a human any retained form that drops a term of the reference form, as with discovered edges, and log the decision.
+
+### Symbolic regression for the regime functions
+
+The spill amount, GC fraction and cache recompute fraction have no published functional form, so they are searched rather than selected:
+
+- **Tool.** PySR with a parametric expression spec: one expression shared by all jobs, with at most 3 constants per job. Φ-SO's class symbolic regression (Tenachi et al.) is the alternative.
+- **Inputs** are dimensionless groups only: ρ_k, cache pressure C/U_storage, skew and heap ratio M_e/M_base. Every candidate expression is then unit-consistent. If dimensional inputs are added later, enable PySR's dimensional constraints.
+- **Targets.**
+  - logit g_k
+  - log(S_k/V_k^sh) on stages that spilled. P(S_k > 0) stays logistic in ρ, as in the zero-inflated spill model.
+  - logit of the recompute fraction
+- **Operators:** +, −, ×, ÷, log, exp and max(·, 0), with complexity capped at 15. The reference forms are seeded into the initial population.
+- **Admissibility.** Reject any candidate on the Pareto front that, over ρ ∈ [0, 10 × the largest observed ρ]:
+  - is not monotone non-decreasing in ρ
+  - is not finite
+  - predicts spill or recompute at ρ ≤ 1
+- **Data.** Pool task-level data from the Phase A step 2 memory-shrink runs of all jobs. These are the only training runs with ρ > 1, so they remain required.
+- **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries.
+
+### Form uncertainty
+
+Every retained form of a node is fitted in NumPyro. Their predictions are combined by Bayesian stacking (Yao et al., 2018), with weights fitted to the forward-chaining held-out log predictive density. Each Monte Carlo draw of the forward pass picks one form per node with the stacking weights. Intervals therefore widen where plausible forms disagree, typically at machine counts far beyond the profiling grid, where log m and m log m can fit equally well yet diverge.
+
+### Rediscovery check
+
+This check tests the method itself and is not a fitting step. Run it at the end of milestones 2, 3 and 6:
+
+- **Library selection.** Report, per node, how often the reference form is retained.
+- **Blind symbolic regression on Tier 3.** Run free symbolic regression on T_k and T_step with normalized inputs (V/(n·B), m, N) and no reference terms seeded. Report whether it recovers Ernest's terms and the 2(N−1)/N all-reduce term.
+
+Either outcome is a result for the paper. Rediscovery supports the procedure. A form that differs from the published one and extrapolates better is a finding.
+
 ## Noise model and uncertainty
 
 Each stochastic node gets multiplicative log-normal noise, and uncertainty is propagated through the graph by Monte Carlo so that every prediction comes with an interval.
@@ -252,6 +365,7 @@ Each stochastic node gets multiplicative log-normal noise, and uncertainty is pr
 
 - **Node noise σ_i** is estimated from repeated runs at the same configuration (run each profiling configuration twice where budget allows) and from fit residuals.
 - **Parameter uncertainty** comes from the NumPyro posterior (see Fitting procedure); bootstrap refits of the NNLS initialization serve only as a quick check.
+- **Form uncertainty** comes from stacking the retained forms of each node (see Functional-form discovery).
 - **Independence assumption:** noise terms are independent across nodes given parents. Correlated noise between stages of the same run (e.g., a slow node affects every stage) is captured by a shared per-run random effect η_run added to every log T_k.
 - **Deterministic nodes** (task counts, derived CPU utilization, M_req closed form) carry no noise of their own; uncertainty reaches them only through parents.
 
@@ -379,6 +493,7 @@ ProcessTreeJVMRSSMemory needs spark.executor.processTreeMetrics.enabled=true; ex
 
 Fitting is modular first, then joint: each node is fitted on its observed parents in topological order, and an optional end-to-end pass corrects compounding error.
 
+0. **Forms.** Run Functional-form discovery on the pooled profiling data. Steps 1–6 then fit each retained form of each node; the equations they name are the reference forms.
 1. **Tier 1.** For each stage, robust linear regression (Huber loss) of log V_k on log s and z(d, p), with b_k ≥ 0.
 2. **Tier 2.** Fit W_k from task-level peakExecutionMemory against V_k / n_k and skew. Tasks in stages without spill are exact observations; tasks in spilling stages are capped at usable memory and enter as lower bounds (censored likelihood). Then fit (τ, λ) and the GC parameters by bounded nonlinear least squares (scipy least_squares, method trf) using observed ρ, S and g. Runs from Phase A step 2 are what make τ identifiable.
 3. **Tier 3.** Fit the per-task compute, spill and shuffle terms from task-level durations, then fit stage-level T_k with θ_2 and θ_3 shared across all stages of the job. The six-column NNLS fit per stage is kept only as the initialization and the Ernest baseline. Fit θ_drv on job-level residuals.
@@ -396,7 +511,7 @@ Every query is an intervention do(x) on Tier 0 followed by a forward pass throug
 
 **Forward pass for one configuration x:**
 
-1. Draw parameters (posterior sample or bootstrap refit) and a run effect η_run.
+1. Draw one retained form per node with the stacking weights, then that form's parameters (posterior sample or bootstrap refit) and a run effect η_run.
 2. Compute Tier 1: V_k and n_k for every stage.
 3. Compute Tier 2: W_k, C, ρ_k, S_k, g_k.
 4. Compute Tier 3: T_k with exact ceil for waves; T by longest path; u_k, M_peak.
@@ -418,6 +533,8 @@ Every query is an intervention do(x) on Tier 0 followed by a forward pass throug
 - **Unseen regime:** any stage with predicted ρ > 1 when no profiling run had ρ > 1 for that stage. Suggest one Phase A step 2 run.
 - **Unseen configuration:** machine type or job parameter values outside training data.
 - **Residual off:** the residual learner was disabled because the query is outside its training range.
+- **Form disagreement:** the P50s of a node's retained forms differ by more than the 90% interval of its highest-weighted form. The answer depends on which scaling law holds; suggest a Phase C run at the query point.
+- **Reference form:** a node used its reference form because its operator type had too little data for selection.
 
 ## Cross-job transfer and historical data
 
@@ -430,6 +547,8 @@ Jobs share the graph and draw their parameters from family-level priors, so a ne
 ```
 
 μ and Σ are learned from all past jobs. With no profiling runs, the model predicts from the prior; each run then narrows the posterior. Evaluate how many runs are needed to reach a target accuracy, versus no-transfer.
+
+Transfer works at two levels. Forms are shared by operator type across all families (see Functional-form discovery), and constants are shared through these family-level priors. A new job therefore inherits both the shape of each law and a starting value for its constants.
 
 **Machine-type transfer.** Make hardware enter only through physical quantities (c_h, R_h, B_disk, B_net) and a per-type compute speed factor κ_h on θ_1. κ_h is learned from all jobs run on that type, so a job profiled on one type can be predicted on another.
 
@@ -456,6 +575,7 @@ These decisions are fixed for v1, and the sections above already reflect them. I
 | 7 | Input size for GPU training | Split into dataset size, which sets steps per epoch and total runtime, and per-step inputs (batch size, sequence length or image size), which set step time and memory. |
 | 8 | Job specification | One YAML file per job declares the entry point, job parameters p with types, data characteristics d to extract, profiling sweep values and the workload family. |
 | 9 | Chameleon environment | See below. |
+| 10 | Functional forms | Forms are shared per operator type, not per job or workload type. Library-selected nodes use sparse selection over terms with stated mechanisms, scored by forward-chaining validation. Only spill amount, GC fraction and cache recompute fraction use symbolic regression (PySR, dimensionless inputs). Up to 5 forms per node are kept and stacked. Reference forms are the fallback and the baseline. Discovery never sees test-split runs. |
 
 **Example job specification:**
 
@@ -496,7 +616,9 @@ profile:
 - Unified memory: Spark lets execution memory evict cached storage, so c_e · W_k + C overstates pressure. Start with the sum; refine if residuals show bias.
 - Experiment design: linearize the model at the prior for D-optimal selection; estimate Phase C information gain from posterior samples.
 - GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2.
-- Overlap ω: the equation fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Check whether this holds across models before choosing between one ω and an ω that depends on N.
+- Overlap ω: the reference form fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Both versions are in the T_step library, so selection across the 4 GPU models decides between them.
+- Term libraries: finalize the candidate lists above once the first profiling data shows which terms are identifiable at all. Adding a term needs a stated mechanism.
+- Thresholds for form discovery (10% stability, K = 5, the fallback at 3 jobs or 20 stage instances): tune on milestone 1 data, then freeze before any test split is evaluated.
 - Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan).
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
@@ -504,7 +626,7 @@ profile:
 
 The system is a Python package with a Scala Spark listener; each module maps to one section above.
 
-**Stack:** Python 3.11; Spark 3.5 (standalone cluster manager, AQE off); NumPy, SciPy (nnls, least_squares); JAX + NumPyro for joint and Bayesian fits; LightGBM for residuals; causal-learn for constrained PC; pandas + PyArrow for storage. Listener in Scala, emitting JSON lines per stage.
+**Stack:** Python 3.11; Spark 3.5 (standalone cluster manager, AQE off); NumPy, SciPy (nnls, least_squares); JAX + NumPyro for joint and Bayesian fits; ArviZ for stacking weights; PySR for symbolic regression (it needs a Julia runtime, which the setup script must install); LightGBM for residuals; causal-learn for constrained PC; pandas + PyArrow for storage. Listener in Scala, emitting JSON lines per stage.
 
 ```
 tscm/
@@ -518,6 +640,13 @@ tscm/
   graph/
     skeleton.py          # tiers, required and forbidden edges
     discovery.py         # residualize, PC with background knowledge, stability selection
+  forms/
+    optypes.py           # operator-type rules from stage signatures and GPU phases
+    library.py           # candidate terms per node, with mechanism and anchor flags
+    select.py            # subset enumeration, forward-chaining scores, stability, fallback
+    symbolic.py          # PySR runs for regime functions, admissibility checks
+    stacking.py          # stacking weights over retained forms
+    rediscover.py        # rediscovery check
   mechanisms/
     tier1.py             # volume power laws, task counts
     tier2.py             # working set, pressure, spill, GC
@@ -544,6 +673,8 @@ tscm/
 
 ```python
 def forward(job, x, params, eta_run):
+    # params[k] carries the form drawn for each node of stage k;
+    # the mechanism functions dispatch on it.
     out = {}
     for k in job.stages_topological():
         V_in, V_sh = tier1.volumes(k, x.s, x.d, x.p, params[k])
@@ -563,13 +694,15 @@ def forward(job, x, params, eta_run):
 **Build order (suggested milestones):**
 
 1. Listener, signatures and storage; collect profiling data for 5 benchmark jobs.
-2. NumPyro fit of Tiers 1–3 with task-level likelihoods and hierarchical priors, without discovery or residuals; compare with Ernest on runtime.
-3. Memory regime: Phase A step 2 runs, h and GC fits, M_req query.
-4. Uncertainty: check interval calibration on held-out runs.
+2. NumPyro fit of Tiers 1–3 with task-level likelihoods and hierarchical priors, first with reference forms, then with library selection for V_k, W_k and T_k; no graph discovery or residuals. Compare reference forms, selected forms and Ernest on runtime.
+3. Memory regime: Phase A step 2 runs, symbolic regression for spill, GC and recompute, M_req query.
+4. Uncertainty: stacking over retained forms; check interval calibration on held-out runs.
 5. Machine-type factor and refinement of the cross-job priors.
-6. Constrained discovery and residual learners, once 30+ jobs are collected.
+6. Constrained graph discovery and residual learners, once 30+ jobs are collected; rerun form discovery on the larger pool.
 
-GPU milestones follow: PyTorch DDP and FSDP training first (milestone 7), then the Spark RAPIDS extension on NDS (milestone 8).
+GPU milestones follow: PyTorch DDP and FSDP training first (milestone 7), including library selection for T_step and A_k across the 4 models, then the Spark RAPIDS extension on NDS (milestone 8).
+
+Form discovery runs on data that profiling already collects, so it adds compute time but no SU.
 
 ## Evaluation plan
 
@@ -602,6 +735,8 @@ Implications for the evaluation design:
 | Machine-type transfer | All jobs on types A, B; profiled job on A | Same job on type C |
 | Cold start | Other jobs only | New job with 0, 2, 4, 8 runs |
 
+Form discovery is part of training in every split: it is rerun per split on that split's training runs. In the cold-start and machine-type transfer splits it also excludes the test job, so the forms are tested on a job they were not selected on.
+
 **Baselines:** Ernest (NNLS), Bell, C3O's GBM and optimistic models, Bellamy for runtime; Ruya-style memory model and a peak-memory regression (KS+ style) for memory; DNNPerf, TraPPM and GPUMemNet for per-GPU memory and step time, using their public datasets (TraPPM, GPUMemNet) plus our runs; Ernest-style NNLS on GPU count as the multi-GPU scaling baseline, since the GPU baselines predict single-GPU behavior only; for the RAPIDS extension, NVIDIA's QualX model as an industry reference (it is trained on NDS, so NDS results favor it); a black-box multi-output GBM on Tier 0 features as the correlational control.
 
 **Metrics:** MAPE and median APE for T and M_peak; error of M_req against the measured minimum memory without slowdown (found by sweep); 90% interval coverage; profiling cost to reach 15% MAPE; regret of the deadline query (cost of chosen vs best configuration).
@@ -610,6 +745,10 @@ Implications for the evaluation design:
 
 - No regime model (set h = 0, constant g).
 - Generic structural functions (GBM per node) instead of scaling laws.
+- Reference forms only (no form discovery).
+- Free symbolic regression on every node instead of term libraries.
+- Single best form per node instead of stacking.
+- Forms selected per workload family instead of per operator type.
 - Whole-job instead of per-stage model.
 - No tiers (unconstrained discovery).
 - No cross-job priors.
@@ -626,7 +765,7 @@ The project's Chameleon allocation is 20,000 SU shared by 16 people, and this wo
 - Four GPU models: ResNet-50, BERT-base, GPT-2 small (124M) and MLPerf RetinaNet on synthetic images.
 - The M_req memory sweep runs at one target configuration per job (full input on 8 machines): about 5 runs, bisecting toward the knee. The same runs are the regime-extrapolation test set and the check that memory shrinking reproduces full-scale behavior (see Open questions and risks).
 - Machine-type transfer uses 3 of the 5 jobs.
-- Constrained discovery (milestone 6) is funded only if the gate below passes. Spark RAPIDS (milestone 8) is not funded.
+- Constrained discovery (milestone 6) is funded only if the gate below passes. Its 25 TPC-DS queries also supply most of the stage instances that form discovery needs for join and aggregation stages; without them, more operator types fall back to reference forms. Spark RAPIDS (milestone 8) is not funded.
 
 **Sizing rule for s_target.** Choose each job's s_target so that a full-size run on 8 machines takes about 30 minutes, about 4 node-hours of work, measured in the smoke batch rather than fixed in bytes. Then cap executor memory M_e so that the job's cached or shuffled data stops fitting somewhere between 8% and 100% of s_target on 8 machines. Test runs then cross the regime boundary through M_e instead of through input sizes the budget cannot pay for. Since ρ is a ratio, the claim under test is the same.
 
@@ -683,6 +822,10 @@ Profiling is under a tenth of the cost; ground truth for the test splits is the 
 | Multi-tenant interference | Adds noise and hidden confounding | Co-location is controlled and recorded (shared-cluster section); solo anchor runs check the interference terms |
 | Stage straggling and data skew | Wave model assumes similar task durations | Add a max-task term using skew; compare to wave-only model |
 | Discovery finds spurious edges | Wrong structure hurts transfer | Stability selection and domain check; ablate discovery |
+| Candidate forms indistinguishable on the profiling range (e.g., log m and m log m with m ≤ 8) | Forms that fit equally well can diverge several-fold at m = 64 | Keep them all and stack, so intervals widen; the form-disagreement flag points Phase C at the query region |
+| Too few jobs per operator type for selection | Selected forms overfit the few jobs seen | Fallback to reference forms below 3 jobs or 20 stage instances; milestone 6 adds TPC-DS stages |
+| Discovery sees test data | Extrapolation results become optimistic | Rerun discovery per split on training runs only; freeze discovery thresholds before evaluation |
+| Symbolic regression returns implausible equations | Uninterpretable or unstable extrapolation | Dimensionless inputs, complexity cap, admissibility checks, human review of selected forms |
 | Heterogeneous clusters | Single h per run assumed | Out of scope for v1 |
 
 **Questions to settle early:**
