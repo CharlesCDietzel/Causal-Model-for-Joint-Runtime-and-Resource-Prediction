@@ -1,27 +1,34 @@
-"""Does shrinking memory reproduce the memory regime? Phase A step 2 on a cluster.
+"""Phase A step 2 on a cluster: data for the regime functions, and a test of the ratio idea.
 
-Profiling (ARCHITECTURE.md) rests on memory pressure being a ratio: shrinking executor
-memory at a small input should reach the spill, GC and recompute behavior a larger run
-shows at the same rho = (c_e W + C) / U_e. Local-mode runs died of OutOfMemoryError
-instead (README, Status). This runs two jobs on a two-node Chameleon lease:
+Profiling (ARCHITECTURE.md) rests on memory pressure being a ratio: reaching a pressure
+rho = (c_e W + C) / U_e at a small input should reproduce the spill, GC and recompute a
+larger run shows at the same rho. Functional-form discovery then searches the spill and
+GC functions over these runs, which are the only training runs with rho > 1.
 
-- K-Means caches its input (storage memory, recompute when evicted); Sort spills its
-  shuffle (execution memory).
-- Generous memory at input fractions 0.5, 1, 2 and 8% on one machine (Phase A step 1,
-  plus a larger scale), then 4 and 16% on two machines.
-- The 2%, 8% and 16% configurations again at rho = 1.5 and 3 (and 6 for K-Means at 2%),
-  reached two ways: shrinking executor memory M_e, as ARCHITECTURE.md designs it, or
-  shrinking spark.memory.fraction f_spark at generous M_e. W and C come from the generous
-  run of the same configuration.
-- Two datasets: Parquet row groups of 8 MiB, and of 256 MiB (one per part). The first
-  lease used only the second, and every M_e-shrunk run but one died of OutOfMemoryError
-  in Spark's Parquet reader: it holds each task's row group in user memory, outside the
-  unified pool that rho measures, and shrinking M_e shrinks user memory with it.
+The first lease (cdfbe2fe) shrank executor memory M_e, as designed, and 12 of 13 shrunk
+runs died of OutOfMemoryError in Spark's Parquet reader. It holds each task's row group
+in user memory, outside the unified pool that rho measures, and shrinking M_e shrinks
+user memory with it. This run therefore reaches rho mainly by shrinking
+spark.memory.fraction f_spark (`profiling.fraction_for_pressure`), and lays the runs out
+for discovery:
 
-If the ratio holds, every shrunk run completes, and slowdown, spill per input byte and
-GC fraction at a given rho agree across the three scales: 2% on one machine is Phase A
-step 2 as designed; 8% has 4 times the data per executor, and 16% on two machines adds
-the network.
+- Five jobs, three of which spill: K-Means cached MEMORY_ONLY (recomputes) and
+  MEMORY_AND_DISK (rereads), Sort, a hash aggregation (on a uniform key, and on a Zipf
+  key for skew) and a sort-merge self-join. Selection needs 3 jobs per unit.
+- At 2% on one machine, rho in {0.8, 1.25, 1.5, 2, 3, 5} at two executor memories,
+  32 GiB and 2 GiB, so rho and the heap ratio M_e/M_base vary independently: shrinking
+  M_e alone moves them together, shrinking f_spark alone holds the heap ratio fixed.
+- Generous runs at 0.5-8% on one machine and 4% on two (Tier 1, W, C and M_base).
+- Evaluation runs, never for training: rho = 1.5 and 3 at 8% on one machine and 16% on
+  two, the scale test of the ratio idea; and M_e-shrunk runs at 8%, to see whether
+  small row groups alone avoid the first lease's failures.
+
+Every run fixes Spark's page size, so peakExecutionMemory (and the W fitted from it)
+does not track the memory settings, and logs executor GC, whose live heap after
+collection gives M_base. A sorter cannot spill without one page and its pointer array:
+with less, Spark fails the task ("Unable to acquire memory") instead. Runs therefore use
+64 shuffle partitions, which keeps reduce tasks well above a page at 2%, and a shrunk
+run whose pool share per task would fall below MIN_TASK_PAGES pages is skipped.
 
     source <openrc> && uv run python experiments/memory_regime.py run \\
         --key-name NAME --key-file PATH [--floating-ip IP]
@@ -35,8 +42,9 @@ import json
 import math
 import re
 import shlex
+import tarfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -50,22 +58,52 @@ from tscm.model import Config, GiB, Machine, MiB
 NODE_TYPE = "compute_cascadelake_r"
 NODES = 2
 LEASE_HOURS = 4.0  # released as soon as the runs finish
-TOTAL_FILES = 400  # s_target: 400 parts of 256 MiB, 100 GiB
+TOTAL_FILES = 400  # s_target: 400 parts of 272 MiB
 PART_ROWS, FEATURES = 2**20, 32
-PART_BYTES = PART_ROWS * FEATURES * 8
-DATA = "/home/cc/tscm-data"
-DATASETS = {"rg8": 2**15, "rg256": 2**20}  # rows per Parquet row group: 8 MiB and 256 MiB
-EXECUTOR, FRACTION = "executor", "fraction"  # what Phase A step 2 shrinks
+PART_BYTES = PART_ROWS * (FEATURES + 2) * 8  # the features and two int64 keys
+ROW_GROUP_ROWS = 2**15  # 8.5 MiB row groups; the first lease used one 256 MiB group per part
+DATASET = "rg8"
+DATA = f"/home/cc/tscm-data/{DATASET}"
 REMOTE_RESULTS = "/home/cc/tscm-results"
 PYTHON = "/home/cc/tscm/.venv/bin/python"
 E, C_E = 4, 8  # executors per machine and cores per executor: 32 of the node's cores
 GENEROUS_MIB = 32 * 1024  # at most; less if 4 executors, the driver and the OS would not fit
+SMALL_HEAP_MIB = 2 * 1024
 DRIVER_MIB = 8 * 1024
+PAGE_SIZE, PAGE_BYTES = "1m", MiB  # fixed, or Spark sizes pages from the pool
+MIN_TASK_PAGES = 4  # pool share per task below which sorters fail instead of spilling
+SHUFFLE_PARTITIONS = 64
+GC_LOG = "-Xlog:gc:file=gc.log"  # in each executor's work directory, fetched with its logs
 MIN_EXECUTOR_MIB = 450  # Spark refuses executors below 1.5 x its 300 MiB reserve
 TIMEOUT_FACTOR = 3.0
-JOBS = ("kmeans", "sort")
-FAMILIES = {"kmeans": "iterative_ml", "sort": "simple"}
+EXECUTOR, FRACTION = "executor", "fraction"  # what a shrunk run shrinks
+RHOS = (0.8, 1.25, 1.5, 2.0, 3.0, 5.0)
+TRAIN_FRACTIONS = (0.005, 0.01, 0.02, 0.08)
 RESULTS = Path("results/memory-regime")
+
+
+@dataclass(frozen=True)
+class Job:
+    script: str
+    args: tuple[str, ...]
+    job_id: str  # aggregate_zipf is the aggregate job on skewed data
+    family: str
+    key: str | None = None  # the key column, whose skew is the run's skew feature
+    params: dict = field(default_factory=dict)
+
+
+JOBS = {
+    "kmeans": Job("kmeans.py", (), "kmeans", "iterative_ml",
+                  params={"k": 8, "max_iter": 10}),
+    "kmeans_disk": Job("kmeans.py", ("--storage", "MEMORY_AND_DISK"), "kmeans_disk",
+                       "iterative_ml", params={"k": 8, "max_iter": 10}),
+    "sort": Job("sort.py", (), "sort", "simple"),
+    "aggregate": Job("aggregate.py", ("--key", "key"), "aggregate", "shuffle_heavy", "key"),
+    "aggregate_zipf": Job("aggregate.py", ("--key", "zkey"), "aggregate", "shuffle_heavy",
+                          "zkey"),
+    "join": Job("join.py", (), "join", "shuffle_heavy", "key"),
+}
+SCALE_JOBS = ("kmeans", "sort", "aggregate", "join")
 
 
 @dataclass
@@ -74,10 +112,12 @@ class Planned:
     fraction: float
     m: int
     rho: float | None = None  # None: generous memory
-    shrink: str = EXECUTOR
-    dataset: str = "rg8"
-    M_e_mib: int | None = None
-    f_spark: float | None = None
+    shrink: str = FRACTION
+    heap_mib: int | None = None  # executor memory of a fraction-shrunk run; None: generous
+    evaluation: bool = False  # a test run: never used for fitting or form selection
+    dataset: str = DATASET
+    M_e_mib: int | None = None  # None: generous
+    f_spark: float | None = None  # None: Spark's default, 0.6
     W: float | None = None
     C: float | None = None
     clamped: bool = False
@@ -89,34 +129,48 @@ class Planned:
     @property
     def run_id(self) -> str:
         memory = "gen" if self.rho is None else f"rho{self.rho:g}"
-        how = "-frac" if self.rho is not None and self.shrink == FRACTION else ""
-        return f"{self.job}-{self.dataset}-{self.fraction * 100:g}pct-m{self.m}-{memory}{how}"
+        how = "-exec" if self.rho is not None and self.shrink == EXECUTOR else ""
+        heap = f"-h{self.heap_mib / 1024:g}g" if self.heap_mib else ""
+        return f"{self.job}-{self.fraction * 100:g}pct-m{self.m}-{memory}{how}{heap}"
 
     @property
     def basis(self) -> str:
         """The generous run of the same configuration, which measures W and C."""
-        return Planned(self.job, self.fraction, self.m, dataset=self.dataset).run_id
+        return Planned(self.job, self.fraction, self.m).run_id
+
+    @property
+    def phase(self) -> str:
+        return "A" if self.m == 1 and self.fraction <= 0.02 else "B"
 
     @property
     def hours_p75(self) -> float:
-        # From the first lease: generous runs took 25 s plus about 12 min per input
-        # fraction per machine (kmeans 8% on one machine: 2 min). Shrunk runs may
-        # recompute or spill, so allow three times as long.
-        hours = 0.02 + 0.3 * self.fraction / self.m
+        # From the first lease's generous runs: about 35 s plus 15 min per unit of input
+        # fraction per machine (kmeans 2% on one machine: 49 s; 8%: 67 s; sort less).
+        # Shrunk runs may recompute or spill, so allow three times as long.
+        hours = 0.01 + 0.25 * self.fraction / self.m
         return hours * (3.0 if self.rho else 1.0)
 
 
 def waves() -> list[list[Planned]]:
-    shrinks = (EXECUTOR, FRACTION)
+    """Generous runs measure W and C before the shrunk runs that depend on them.
+
+    In each wave the packer places two-machine and evaluation runs first and fills gaps
+    with the one-machine Phase A runs, so if the lease runs short, grid runs are lost
+    before the scale test.
+    """
+    grid = [Planned(j, 0.02, 1, rho, FRACTION, heap) for j in JOBS
+            for heap in (None, SMALL_HEAP_MIB) for rho in RHOS
+            if not (heap and j == "aggregate_zipf")]
+    scale = [Planned(j, 0.08, 1, rho, FRACTION, evaluation=True)
+             for j in SCALE_JOBS for rho in (1.5, 3.0)]
+    executor = [Planned(j, 0.08, 1, rho, EXECUTOR, evaluation=True)
+                for j in ("kmeans", "sort") for rho in (1.5, 3.0)]
+    two_machines = [Planned(j, 0.16, 2, rho, FRACTION, evaluation=True)
+                    for j in SCALE_JOBS for rho in (1.5, 3.0)]
     return [
-        [Planned(j, f, 1) for j in JOBS for f in (0.005, 0.01, 0.02, 0.08)]
-        + [Planned(j, 0.08, 1, dataset="rg256") for j in JOBS],
-        [Planned(j, f, 1, rho, how) for j in JOBS for f in (0.02, 0.08) for rho in (1.5, 3.0)
-         for how in shrinks]
-        + [Planned("kmeans", 0.02, 1, 6.0)]
-        + [Planned(j, 0.08, 1, 3.0, FRACTION, "rg256") for j in JOBS],
-        [Planned(j, f, 2) for j in JOBS for f in (0.04, 0.16)],
-        [Planned(j, 0.16, 2, rho, how) for j in JOBS for rho in (1.5, 3.0) for how in shrinks],
+        [Planned(j, f, 1) for j in JOBS for f in TRAIN_FRACTIONS]
+        + [Planned(j, f, 2, evaluation=f > 0.08) for j in SCALE_JOBS for f in (0.04, 0.16)],
+        two_machines + scale + executor + grid,
     ]
 
 
@@ -126,27 +180,35 @@ def generous_mib(machine: Machine) -> int:
     return int(min(GENEROUS_MIB, spare / E))
 
 
-def config(p: Planned, machine: Machine, generous: int) -> Config:
+def config(p: Planned, machine: Machine, generous: int, skew: dict,
+           part_bytes: float = PART_BYTES) -> Config:
+    job = JOBS[p.job]
     extra = {"f_spark": p.f_spark} if p.f_spark else {}
-    return Config(s=p.files * PART_BYTES, m=p.m, machine=machine,
-                  M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, **extra)
+    d = {"skew": skew[job.key]} if job.key and job.key in skew else {}
+    return Config(s=p.files * part_bytes, m=p.m, machine=machine,
+                  M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
+                  shuffle_partitions=SHUFFLE_PARTITIONS, **extra)
 
 
 def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
     """The run, on the partition's first host; executor logs are fetched afterwards."""
+    job = JOBS[p.job]
     results = f"{REMOTE_RESULTS}/{p.run_id}"
     limit = int(max(p.hours_p75 * 3600.0 * TIMEOUT_FACTOR, 60.0)) - 30
-    fraction = ["--conf", f"spark.memory.fraction={p.f_spark:.4f}"] if p.f_spark else []
+    fraction = ["--conf", f"spark.memory.fraction={p.f_spark:.5f}"] if p.f_spark else []
     submit = shlex.join([
         "timeout", str(limit), f"{chameleon.SPARK_HOME}/bin/spark-submit",
         "--conf", f"spark.executor.memory={p.M_e_mib or generous}m",
         "--conf", f"spark.executor.cores={C_E}",
         "--conf", f"spark.cores.max={p.m * E * C_E}",
         "--conf", f"spark.driver.memory={DRIVER_MIB}m",
+        "--conf", f"spark.buffer.pageSize={PAGE_SIZE}",
+        "--conf", f"spark.sql.shuffle.partitions={SHUFFLE_PARTITIONS}",
+        "--conf", f"spark.executor.extraJavaOptions={GC_LOG}",
         "--conf", f"spark.tscm.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
         "--conf", f"spark.pyspark.driver.python={PYTHON}", *fraction,
-        f"jobs/{p.job}.py", "--input", f"{DATA}/{p.dataset}", "--files", str(p.files),
+        f"jobs/{job.script}", *job.args, "--input", DATA, "--files", str(p.files),
     ])
     fetch = "; ".join(
         f'ssh {h} "tar czf - -C {chameleon.SPARK_HOME}/work $app" > {results}/work-{h}.tgz '
@@ -166,50 +228,55 @@ def worker_memory_mib(planned: list[Planned], generous: int) -> int:
     return E * largest + 1024
 
 
-def ingest(out: Path, p: Planned, machine: Machine, generous: int, run_id: str | None = None):
+def ingest(out: Path, p: Planned, machine: Machine, generous: int, skew: dict,
+           run_id: str | None = None, part_bytes: float = PART_BYTES):
     events = sorted((out / (run_id or p.run_id) / "events").glob("*.jsonl"))
     if not events:
         return None
-    return store.ingest_listener(store.read_events(events[0]), config(p, machine, generous),
-                                 p.run_id, p.job, FAMILIES[p.job])
+    job = JOBS[p.job]
+    return store.ingest_listener(store.read_events(events[0]),
+                                 config(p, machine, generous, skew, part_bytes),
+                                 run_id or p.run_id, job.job_id, job.family)
 
 
-def working_set(stages: pd.DataFrame, tasks: pd.DataFrame) -> float:
-    """The largest per-task working set, each stage's capped at twice its task input.
+def working_set(stages: pd.DataFrame) -> float:
+    """The largest per-task working set over the job's stages.
 
-    peakExecutionMemory counts whole Tungsten pages, and Spark sizes pages from the memory
-    available: with 32 GiB executors a page is 64 MiB, so a sort task holding 10 MiB
-    reports 64 MiB. Memory set from that never makes small tasks spill.
+    peakExecutionMemory counts whole Tungsten pages. The first lease left Spark to size
+    them from the pool (64 MiB at 32 GiB executors), so a sort task holding 10 MiB
+    reported 66 MiB. With the page size fixed, the page is a real minimum: a sorter
+    needs one to run at all, so W is taken as measured.
     """
-    keys = ["stage_signature", "iteration"]
-    task_input = tasks.groupby(keys)["v_in"].quantile(0.95).rename("v_in_p95")
-    joined = stages.join(task_input, on=keys)
-    capped = np.minimum(joined["W_p95"], 2.0 * joined["v_in_p95"].fillna(np.inf))
-    return float(capped.max())
+    return float(stages["W_p95"].max())
 
 
-def set_memory(p: Planned, out: Path, machine: Machine, generous: int,
+def set_memory(p: Planned, out: Path, machine: Machine, generous: int, skew: dict,
                measured: dict) -> None:
     """M_e or f_spark for p's target rho, from the generous run of the same configuration."""
     if p.basis not in measured:
-        tables = ingest(out, Planned(p.job, p.fraction, p.m, dataset=p.dataset), machine,
-                        generous)
+        tables = ingest(out, Planned(p.job, p.fraction, p.m), machine, generous, skew)
         if tables is None:
             raise RuntimeError(f"no events from {p.basis}, so no W and C for {p.run_id}")
-        measured[p.basis] = working_set(tables[1], tables[2]), float(tables[1]["C"].max())
+        measured[p.basis] = working_set(tables[1]), float(tables[1]["C"].max())
     p.W, p.C = measured[p.basis]
     if p.shrink == FRACTION:
-        p.f_spark = profiling.fraction_for_pressure(p.rho, p.W, p.C, C_E, generous * MiB)
-        return
-    wanted = profiling.memory_for_pressure(p.rho, p.W, p.C, C_E) / MiB
-    p.M_e_mib = max(math.ceil(wanted), MIN_EXECUTOR_MIB)
-    p.clamped = wanted < MIN_EXECUTOR_MIB
+        p.M_e_mib = p.heap_mib
+        p.f_spark = profiling.fraction_for_pressure(p.rho, p.W, p.C, C_E,
+                                                    (p.heap_mib or generous) * MiB)
+    else:
+        wanted = profiling.memory_for_pressure(p.rho, p.W, p.C, C_E) / MiB
+        p.M_e_mib = max(math.ceil(wanted), MIN_EXECUTOR_MIB)
+        p.clamped = wanted < MIN_EXECUTOR_MIB
+    share = (p.f_spark or 0.6) * ((p.M_e_mib or generous) - 300) * MiB / C_E
+    if share < MIN_TASK_PAGES * PAGE_BYTES:
+        raise ValueError(f"pool share per task {share / MiB:.1f} MiB is under "
+                         f"{MIN_TASK_PAGES} pages, where sorters fail instead of spilling")
 
 
 def run_wave(cluster, wave: list[Planned], out: Path,
              generous: int) -> list[chameleon.RunRecord]:
-    requests = [RunRequest(p.run_id, p.job, p.m, p.hours_p75, NODE_TYPE,
-                           phase="A" if p.m == 1 else "B") for p in wave]
+    requests = [RunRequest(p.run_id, JOBS[p.job].job_id, p.m, p.hours_p75, NODE_TYPE,
+                           phase=p.phase, evaluation=p.evaluation) for p in wave]
     plan = BatchPlan(NODE_TYPE, NODES, chameleon.CPU_RATE, pack(requests, NODES))
     by_id = {p.run_id: p for p in wave}
     worker_mib = worker_memory_mib(wave, generous)
@@ -230,9 +297,17 @@ def save(out: Path, planned: list[Planned], records: list, extra: dict) -> None:
     manifest = {
         **extra,
         "runs": [{**asdict(p), "run_id": p.run_id, "basis": p.basis, "files": p.files,
-                  "record": rows.get(p.run_id)} for p in planned],
+                  "phase": p.phase, "record": rows.get(p.run_id)} for p in planned],
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))
+
+
+def skew_script(path: str) -> str:
+    """Prints the skew feature of each key column, from one part."""
+    code = ("import json; from tscm.collect.data_profile import profile_parquet as p; "
+            f"print(json.dumps({{k: p({path!r}, key=k, sample_rate=1.0)['skew'] "
+            "for k in ('key', 'zkey')}))")
+    return f"cd ~/tscm && .venv/bin/python -c {shlex.quote(code)}"
 
 
 def run(args) -> None:
@@ -247,8 +322,9 @@ def run(args) -> None:
     planned: list[Planned] = []
     records: list[chameleon.RunRecord] = []
     extra = {"lease_id": cluster.lease_id, "node_type": NODE_TYPE, "hosts": cluster.hosts,
-             "e": E, "c_e": C_E, "total_files": TOTAL_FILES,
-             "part_bytes": PART_BYTES}
+             "e": E, "c_e": C_E, "total_files": TOTAL_FILES, "part_bytes": PART_BYTES,
+             "row_group_rows": ROW_GROUP_ROWS, "page_size": PAGE_SIZE,
+             "shuffle_partitions": SHUFFLE_PARTITIONS, "skipped": []}
     try:
         chameleon.prepare_nodes(cluster, ".", gpu=False, spark=True)
         print(f"prepared after {(time.time() - started) / 60:.0f} min", flush=True)
@@ -264,25 +340,27 @@ def run(args) -> None:
         generous = extra["generous_mib"] = generous_mib(machine)
         if generous < 4 * 1024:
             raise RuntimeError(f"{machine.memory / GiB:.0f} GiB per node is too little")
-        largest = {name: max(p.files for wave in waves() for p in wave if p.dataset == name)
-                   for name in DATASETS}
-        need = sum(largest.values()) * PART_BYTES * 1.2
+        largest = max(p.files for wave in waves() for p in wave)
+        need = largest * PART_BYTES * 1.2
         for result in cluster.run_all("df --output=avail -B1 $HOME | tail -1"):
             if int(result.stdout) < need:
                 raise RuntimeError(f"only {int(result.stdout) / GiB:.0f} GiB free, "
                                    f"need {need / GiB:.0f}")
-        cluster.run_all(" && ".join(
-            f"cd ~/tscm && .venv/bin/python jobs/points.py {DATA}/{name} --files {files} "
-            f"--rows {PART_ROWS} --features {FEATURES} --row-group-rows {DATASETS[name]}"
-            for name, files in largest.items()))
-        print(f"data ready after {(time.time() - started) / 60:.0f} min", flush=True)
+        cluster.run_all(f"cd ~/tscm && .venv/bin/python jobs/points.py {DATA} "
+                        f"--files {largest} --rows {PART_ROWS} --features {FEATURES} "
+                        f"--row-group-rows {ROW_GROUP_ROWS}")
+        skew = extra["skew"] = json.loads(
+            cluster.run(cluster.head, skew_script(f"{DATA}/part-00000.parquet")).stdout)
+        print(f"data ready after {(time.time() - started) / 60:.0f} min; skew {skew}",
+              flush=True)
         measured: dict = {}
         for number, wave in enumerate(waves(), 1):
             for p in [p for p in wave if p.rho is not None]:
                 try:
-                    set_memory(p, out, machine, generous, measured)
+                    set_memory(p, out, machine, generous, skew, measured)
                 except (RuntimeError, ValueError, KeyError) as error:
                     print(f"skipping {p.run_id}: {error}", flush=True)
+                    extra["skipped"].append({"run_id": p.run_id, "reason": str(error)})
                     wave.remove(p)
             planned += wave
             save(out, planned, records, extra)
@@ -318,41 +396,62 @@ def _task_events(run_dir: Path) -> list[dict]:
     return [e for e in store.read_events(paths[0]) if e["event"] == "task"] if paths else []
 
 
-def _executors(run_dir: Path) -> int:
-    """Executors that ran tasks: m x E unless one was lost and replaced."""
-    return len({e["executor_id"] for e in _task_events(run_dir)})
+_GC_PAUSE = re.compile(r"(\d+)([KMG])->(\d+)([KMG])\(\d+[KMG]\)")
+_UNIT = {"K": 1 / 1024, "M": 1.0, "G": 1024.0}
 
 
-def _failed_tasks(run_dir: Path) -> int:
-    return sum(not e.get("successful", True) for e in _task_events(run_dir))
+def live_heap_mib(run_dir: Path) -> list[float]:
+    """Heap in use after each GC pause, in MiB, from every executor's GC log."""
+    after = []
+    for archive in run_dir.glob("work-*.tgz"):
+        try:
+            with tarfile.open(archive) as tar:
+                for member in tar.getmembers():
+                    if not member.name.endswith("gc.log"):
+                        continue
+                    text = tar.extractfile(member).read().decode(errors="replace")
+                    after += [float(m.group(3)) * _UNIT[m.group(4)]
+                              for m in _GC_PAUSE.finditer(text)]
+        except (tarfile.TarError, OSError, EOFError):
+            continue
+    return after
 
 
 def summarize(out: Path) -> pd.DataFrame:
     manifest = json.loads((out / "manifest.json").read_text())
     machine = Machine(manifest["node_type"], 0, 0.0, 0.0, 0.0)
     generous = manifest.get("generous_mib", GENEROUS_MIB)
+    skew = manifest.get("skew", {})
+    part_bytes = manifest.get("part_bytes", PART_BYTES)
+    # The first lease's manifest predates these fields.
+    defaults = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None, "heap_mib": None,
+                "evaluation": False}
     rows = []
     for entry in manifest["runs"]:
-        # The first lease's manifest predates the shrink and dataset fields.
-        defaults = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None}
         fields = {k: entry.get(k, defaults.get(k)) for k in (
-            "job", "fraction", "m", "rho", "shrink", "dataset", "M_e_mib", "f_spark", "W", "C",
-            "clamped")}
+            "job", "fraction", "m", "rho", "shrink", "heap_mib", "evaluation", "dataset",
+            "M_e_mib", "f_spark", "W", "C", "clamped")}
         p, run_id = Planned(**fields), entry["run_id"]
         record = entry.get("record") or {}
-        row = {"run_id": run_id, **fields, "ok": record.get("ok"),
+        row = {"run_id": run_id, **fields, "phase": p.phase, "ok": record.get("ok"),
                "note": record.get("note", ""), **_log_counts(out / run_id / "driver.log")}
-        tables = ingest(out, p, machine, generous, run_id) if record else None
+        tables = (ingest(out, p, machine, generous, skew, run_id, part_bytes)
+                  if record else None)
         if tables is not None:
             runs, stages, tasks = tables
+            events = _task_events(out / run_id)
+            live = live_heap_mib(out / run_id)
             row.update(
                 T=float(runs["T"].iloc[0]),
                 spill_disk=float(stages["S"].sum()),
                 spill_memory=float(stages["S_memory"].sum()),
+                spilled_stages=int((stages["S"] > 0).sum()),
                 gc=float(tasks["gc_time"].sum() / max(tasks["duration"].sum(), 1e-9)),
-                input_bytes=p.files * PART_BYTES,
-                executors=_executors(out / run_id),
-                failed_tasks=_failed_tasks(out / run_id),
+                input_bytes=p.files * part_bytes,
+                executors=len({e["executor_id"] for e in events}),
+                failed_tasks=sum(not e.get("successful", True) for e in events),
+                live_heap_max_mib=max(live) if live else np.nan,
+                gc_pauses=len(live),
             )
         rows.append(row)
     frame = pd.DataFrame(rows)
@@ -370,12 +469,13 @@ def summarize(out: Path) -> pd.DataFrame:
 
 def analyze(args) -> None:
     frame = summarize(Path(args.out))
-    columns = [c for c in ("run_id", "ok", "M_e_mib", "f_spark", "rho", "rho_achieved",
-                           "clamped", "T",
-                           "slowdown", "spill_per_byte", "gc", "executors", "failed_tasks",
-                           "oom", "executor_lost", "iterations", "note") if c in frame]
-    with pd.option_context("display.width", 200, "display.max_columns", None,
-                           "display.float_format", "{:.3g}".format):
+    columns = [c for c in ("run_id", "ok", "evaluation", "M_e_mib", "f_spark", "rho",
+                           "rho_achieved", "clamped", "T", "slowdown", "spill_per_byte",
+                           "spilled_stages", "gc", "live_heap_max_mib", "executors",
+                           "failed_tasks", "oom", "executor_lost", "iterations", "note")
+               if c in frame]
+    with pd.option_context("display.width", 250, "display.max_columns", None,
+                           "display.max_rows", None, "display.float_format", "{:.3g}".format):
         print(frame[columns].to_string(index=False))
     frame.to_csv(Path(args.out) / "summary.csv", index=False)
 
