@@ -81,6 +81,33 @@ def test_nodes_trust_the_head_key_and_each_other():
     assert copy.startswith("scp") and f"{WORKER}:.ssh/" in copy
 
 
+def test_a_timed_out_delete_counts_once_the_lease_is_gone(fake_cloud, monkeypatch):
+    attempts = []
+
+    class Flaky:
+        id = "lease-9"
+
+        def delete(self):
+            attempts.append(1)
+            raise RuntimeError("504 Gateway Time-out")
+
+    gone = {"value": False}
+
+    def get_lease(lease_id):
+        if gone["value"]:
+            raise ValueError(f"Lease not found maching {lease_id}")
+        return object()
+
+    fake_cloud["module"].lease.get_lease = get_lease
+    monkeypatch.setattr(chameleon.time, "sleep", lambda s: gone.update(value=True))
+    chameleon.release_lease(Flaky())  # retried once, then found gone
+    assert len(attempts) == 2
+    with pytest.raises(RuntimeError, match="504"):
+        gone["value"] = False
+        monkeypatch.setattr(chameleon.time, "sleep", lambda s: None)
+        chameleon.release_lease(Flaky(), attempts=2)
+
+
 def test_release_charges_the_budget_once(fake_cloud):
     budget = Budget(total=1250.0)
     lease = fake_cloud["module"].lease.Lease("x")

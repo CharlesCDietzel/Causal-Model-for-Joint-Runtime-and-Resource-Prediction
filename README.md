@@ -36,6 +36,8 @@ The Scala listener builds separately; see
 | `tscm/eval/` | Splits, baselines, metrics and ablations |
 | `tscm/simulate.py` | Synthetic cluster with known parameters, for tests and the example |
 | `calibration/` | Measured Chameleon node types, one file per site; pass as `execute_batch(calibration_cache=...)` |
+| `jobs/` | Spark workloads (K-Means, Sort, hash aggregation, sort-merge join) and their synthetic-data generator |
+| `experiments/` | Driver scripts for Chameleon experiments; results go to `results/`, which git ignores |
 
 ## Where the code differs from ARCHITECTURE.md
 
@@ -65,26 +67,51 @@ design does not mention. Plans of cached data contain them, and they differ on e
 
 ## Status
 
-**Tested with real Spark.** The listener compiles against Spark 3.5.1, and real local-mode runs
-were ingested and fitted. Two of those event logs are the fixtures in `tests/fixtures/`. The
-sample is small: four input sizes of one job, where 3 of 12 stages exceeded the 25% MAPE check
-in-sample (worst 74%). Two runs with memory shrunk to 450 and 600 MB died with a JVM
-`OutOfMemoryError` instead of spilling, so Phase A step 2 is unproven. Local mode shares one heap
-between driver and executor, which may be the cause, but this needs checking on a cluster.
+**Tested with real Spark, locally.** The listener compiles against Spark 3.5.1, and real
+local-mode runs were ingested and fitted. Two of those event logs are the fixtures in
+`tests/fixtures/`. The sample is small: four input sizes of one job, where 3 of 12 stages
+exceeded the 25% MAPE check in-sample (worst 74%).
 
-**Tested on Chameleon hardware (one gpu_v100 node, CHI@UC).**
+**Tested with real Spark on Chameleon (2 × `compute_cascadelake_r`, CHI@UC, two leases, about
+3.3 SU).** `experiments/memory_regime.py` ran 142 Spark runs of five jobs through
+`provision`, `prepare_nodes(spark=True)`, `calibrate` and `run_batch`. That exercised:
+
+- the listener built with `sbt package`
+- the Spark install with its hash check
+- standalone clusters of one and two machines, side by side and back to back
+- SSH between nodes and the firewall trust
+- network calibration with `iperf3` (2.57 GB/s; the node type is now in `calibration/chi-uc.json`)
+
+**Phase A step 2 now has an answer.** The results are in ARCHITECTURE.md (Profiling and
+experiment design, Tier 2, Chameleon environment):
+
+- **Shrinking executor memory, as first designed, fails.** 12 of 13 such runs died of
+  `OutOfMemoryError` in Spark's Parquet reader, because shrinking `M_e` also shrinks the user
+  memory that `ρ` does not count. The local-mode failures had the same cause, not the shared
+  heap.
+- **Shrinking `spark.memory.fraction` works,** above a page floor and a user-memory floor:
+  - spill per input byte at the same `ρ` agreed within 5% across 2%, 8% and 16% of `s_target`
+  - K-Means recompute slowdown agreed at `ρ = 1.5` but grew 26% with scale at `ρ = 3`
+- **Spill is close to a step at `ρ = 1`,** unlike the reference `h(ρ)`.
+- **GC barely rises with `ρ`** under this method.
+
+**Not yet done with that data.** The runs sit in `results/` (git-ignored). No code turns them
+into store rows, so neither the model fit nor form discovery has seen them.
+
+**Tested on Chameleon GPU hardware (one `gpu_v100` node, CHI@UC).**
 
 - `execute_batch` ran end to end on 2026-12-05: lease, provisioning, node setup, calibration,
   three GPU runs (two node-shared 2-GPU runs, then a back-to-back 4-GPU run), result copy-back
   and release.
 - Calibration measured cores, memory, disk and the all-reduce bus bandwidth `B_ic` at 2 and 4
-  GPUs. It is cached in `calibration/chi-uc.json`. Network bandwidth is missing because one node
-  has no peer.
+  GPUs. It is cached in `calibration/chi-uc.json`.
 - GPU telemetry ran on 4 V100s: the `nvidia-smi` sampler, all-reduce timing and the DDP
   communication terms. The measurements behind `B_ic(n_g, m)` are in ARCHITECTURE.md.
 - Two failures are unexplained. A first calibration run's `fio` failed, and calibration now
   records the error and carries on. On another lease the server reached ACTIVE but never
   answered SSH.
+- Blazar once answered a lease delete with a 504 timeout although the delete went through;
+  `release_lease` now checks whether the lease is gone and retries otherwise.
 
 **Tested on simulated data only.** Fitting, queries and profiling design have only been checked
 against `tscm/simulate.py`. That simulator shares the model's equations, so these tests show the
@@ -99,22 +126,27 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
 
 **Never run against real systems:**
 
-- Multi-machine Spark: real runs so far are single-machine local mode, so `θ_2`, `θ_3` and the
-  shuffle terms have never seen real data.
-- Multi-node Chameleon clusters: SSH through the head node, the trust setup between nodes,
-  network calibration with `iperf3`, and `B_ic` across machines.
-- Spark on Chameleon: the `spark=True` setup (Java, Spark, listener jar) and its partition scripts.
-  The `dcgm=True` setup has not run through `execute_batch` either.
+- Spark beyond two machines: the Chameleon runs used one or two, so `θ_2`, `θ_3` and the
+  coordination terms have no real data from Phase B's `m ∈ {2, 4, 8}` grid.
+- Multi-machine GPU training and `B_ic` across machines.
+- The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
-  ResNet, BERT or GPT-2 runs, no FSDP, no multi-machine training.
+  ResNet, BERT or GPT-2 runs, no FSDP.
 - Interference: `interference_fields` and `store.io_rates` fill the `L` columns from measured
   rates, but no node-shared Spark runs exist to fit the β values.
-- `sbt package`: the listener was compiled directly with `scalac`, not through `build.sbt`.
 - The loop from design to data: nothing yet turns experiment-design runs into `RunRequest`s,
   or a finished batch into store rows and a refit.
 
 **Known gaps:**
 
+- `profiling.phase_a_step2` still shrinks `M_e`, the method the Chameleon runs refuted. The
+  experiment script uses `profiling.fraction_for_pressure`. The planner does not yet follow the
+  redesigned step 2: f_spark at two executor memories over `ρ ≈ 0.8, 1.25, 2, 4`, skipping runs
+  below the page floor.
+- `M_base` is fitted from peak heap metrics, which at generous memory mostly count uncollected
+  garbage. Measuring it needs an executor plugin reporting old-generation usage after
+  collection (ARCHITECTURE.md, Instrumentation).
+- Step 2 runs barely raise GC, so the GC form's `ρ` term is weakly identified.
 - NUTS takes about 5 minutes for 13 runs on 16 cores, not the design's "seconds to a minute".
   It converges (R̂ 1.03), but about 3% of draws diverge. The stiff direction is `θ_2`, `θ_3`
   and the per-run effects, which a run-level shift can trade off against each other.

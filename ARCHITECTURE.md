@@ -4,7 +4,7 @@ Oct 31, 2026 · Charles Dietzel
 
 ## Overview
 
-The model is a tiered structural causal model (TSCM) that predicts a job's runtime and resource use, per stage, for any input size, machine count, machine type and memory allocation. It is fitted from 8–12 cheap profiling runs, or from historical runs when they exist.
+The model is a tiered structural causal model (TSCM) that predicts a job's runtime and resource use, per stage, for any input size, machine count, machine type and memory allocation. It is fitted from about 20 cheap profiling runs, most of them under a minute on one machine, or from historical runs when they exist.
 
 Four design choices address the weaknesses of a plain causal-discovery approach:
 
@@ -110,7 +110,7 @@ Arrows between tiers stand for the fixed edges listed below; arrows inside a tie
 
 ## Graph learning
 
-Discovery is restricted to edges among Tier 2 mediators and from Tier 2 into Tier 3; everything else is fixed by the skeleton. It runs on data pooled across many jobs, not per job, because a single job's 8–12 runs cannot support it.
+Discovery is restricted to edges among Tier 2 mediators and from Tier 2 into Tier 3; everything else is fixed by the skeleton. It runs on data pooled across many jobs, not per job, because a single job's profiling runs cannot support it.
 
 **Procedure:**
 
@@ -186,6 +186,13 @@ If discovery (see Graph learning) finds extra Tier 2 edges, each gets an additiv
 
 The spill function h and the GC equation above are heuristic reference forms, and symbolic regression searches for replacements (see Functional-form discovery). The recompute fraction is heuristic too, but no metric observes it, so it keeps its reference form.
 
+The first measurements show where the reference forms miss (Chameleon, `compute_cascadelake_r`, December 2026):
+
+- **Spill is close to a step at ρ = 1.** Spark spills whole sort buffers, so once a stage spills at all, most of its data goes to disk. At ρ = 1.25, Sort spilled 69–82% of its input and a sort-merge join about 49%, where h(ρ) = 1 − 1/ρ predicts 20%. At ρ = 5 both spilled about 91%. No run at ρ = 0.8 spilled.
+- **Spill follows each stage's own pressure.** A hash aggregation spilled 16% of its input while only its partial-aggregation stage was above 1, and 33% once its final stage was too. A single job-level ρ would hide that step.
+- **Spill cost little time.** Sort and join ran at most 5% slower when spilling, because spill files landed in the page cache on 378 MB/s disks. θ_4 is small on this hardware; cached-data recompute (K-Means: 1.5–2.0× slower) is the costly regime.
+- **GC barely rose with ρ** when step 2 shrank f_spark, because most of the heap stayed empty: GC share stayed at 2–5% of task time from ρ = 0.8 to 5. It rose with a smaller heap (K-Means: 8–10% at M_e = 2 GiB against 4% at 32 GiB). So the heap term of the GC equation is identifiable from step 2's two executor memories, while its ρ term γ_1 is weakly identified.
+
 ### Tier 3: stage runtime
 
 Stage runtime extends Ernest from "input size over machines" to the stage's own volumes, waves and memory regime. With waves w_k = ceil(n_k / N):
@@ -206,7 +213,7 @@ Job runtime is the longest path through the stage DAG plus driver overhead: T = 
 ### Tier 3: resource outcomes
 
 - **CPU utilization** follows from the runtime decomposition: u_k = compute time / T_k, using the compute term above. It is derived, not separately fitted.
-- **Peak executor memory:** M_peak = M_base + min(U_e, max over k of c_e · W_k + C), with M_base fitted per job (JVM and user memory).
+- **Peak executor memory:** M_peak = M_base + min(U_e, max over k of c_e · W_k + C), with M_base fitted per job (JVM and user memory). M_base cannot be read from peak heap metrics at generous memory, because the JVM leaves garbage uncollected until the heap fills: at 32 GiB executors, even the heap in use after G1's young collections ranged from 3.6 to 26 GiB for one K-Means job. It needs the old generation's usage after collection (see Instrumentation).
 - **Memory requirement** is a counterfactual query on the fitted model: the smallest M_e whose predicted runtime is within a tolerance ε (default 5%) of the runtime with unlimited memory. This tolerance version is the primary answer once Phase A step 2 has fitted the spill and GC terms. The zero-spill version (the closed form below) needs only Tiers 1–2 and is reported alongside it, as an early estimate available after Phase A step 1. Zero spill can err both ways: too high when cheap spills are avoided at a large memory cost, too low when GC overhead rises with ρ just under 1.
 
 ```latex
@@ -338,7 +345,7 @@ The spill amount and GC fraction have no published functional form, so they are 
   - is not monotone non-decreasing in ρ
   - is not finite
   - gives a spill amount that does not fall to zero as ρ → 1⁺, which would predict spill at ρ ≤ 1
-- **Data.** Pool stage executions with GC time, and those that spilled, from all jobs' runs. The Phase A step 2 memory-shrink runs are the only training runs with ρ > 1, so they remain required.
+- **Data.** Pool stage executions with GC time, and those that spilled, from all jobs' runs. The Phase A step 2 runs are the only training runs with ρ > 1, so they remain required. Their grid spans both sides of ρ = 1 and two executor memories, so the threshold and the heap ratio are identifiable (see Profiling and experiment design). Spill in Spark 3.5 is close to a step at ρ = 1 (see Tier 2), a shape the reference form cannot take, so this search is where the reference spill form is most likely to be replaced.
 - **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries.
 
 ### Form uncertainty
@@ -372,12 +379,19 @@ Reported quantities: P50, P95 and a 90% interval for each outcome, plus an out-o
 
 ## Profiling and experiment design
 
-A new job with no history gets three profiling phases, about 8–12 runs in total. The key idea is that memory pressure is a ratio, so shrinking executor memory at small input size reaches the spill and GC regimes that a full-size run would hit, without paying for full-size runs.
+A new job with no history gets three profiling phases, about 20 runs in total, most of them single-machine runs of under a minute. The key idea is that memory pressure is a ratio, so shrinking memory at small input size reaches the spill and recompute regimes that a full-size run would hit, without paying for full-size runs. Chameleon runs confirmed this for spill and, more loosely, for recompute (see Chameleon environment).
 
-**Phase A: single-machine profile (4–5 runs).**
+**Phase A: single-machine profile (about 11 runs).**
 
-1. Run on one machine at 3 input fractions (default 0.5%, 1%, 2% of s_target) with generous executor memory. This fits Tier 1 (a_k, b_k), the expansion factor ω_1 and M_base.
-2. Repeat the largest fraction with M_e reduced so that predicted ρ is about 1.5 and about 3. This fits τ, λ and the GC parameters, so the threshold behavior is observed rather than assumed.
+1. Run on one machine at 3 input fractions (default 0.5%, 1%, 2% of s_target) with generous executor memory. This fits Tier 1 (a_k, b_k), the expansion factor ω_1 and the working set W_k.
+2. Repeat the largest fraction at predicted ρ of about 0.8, 1.25, 2 and 4, at two executor memories: the generous one and a smaller one (4 GiB). This fits the spill threshold and amount and the GC parameters, so the threshold behavior is observed rather than assumed. The point below 1 pins the threshold from the no-spill side. The two executor memories let ρ and the heap ratio M_e/M_base vary independently, since the GC form depends on both.
+
+**How step 2 reaches ρ.** Shrink spark.memory.fraction f_spark at fixed M_e, so that U_e = f_spark (M_e − 300 MB) = (c_e W + C)/ρ. Do not shrink M_e. Shrinking M_e also shrinks user memory, (1 − f_spark)(M_e − 300 MB), which ρ does not count. User memory holds what the unified pool does not, such as the Parquet row group each task is reading. On Chameleon, 12 of 13 runs that shrank M_e died of OutOfMemoryError in Spark's Parquet reader (256 MiB row groups) before the pool could spill. With 8 MiB row groups, 3 of 4 still failed. f_spark is a Tier 0 variable, so these runs need no new model terms. Two floors bound how far ρ can be pushed:
+
+- **Page floor.** A sorter cannot run without one memory page and its pointer array. When a task's share of the pool, U_e / c_e, falls below about 4 pages, Spark fails the task ("Unable to acquire memory") instead of spilling. Keep per-task data well above a page: fix spark.buffer.pageSize (1 MiB) and choose shuffle partitions so that reduce tasks hold tens of MiB at the step 2 fraction. A run below the floor is skipped, not run.
+- **User-memory floor.** User memory must hold every concurrent task's objects outside the pool. K-Means at c_e = 8 needed more than about 1 GiB of it: 3 of 12 runs at M_e = 2 GiB died of heap exhaustion, even at ρ = 0.8. This floor sets the smaller executor memory.
+
+The cost is small: step 2's 8 runs at 2% on one machine take about a minute each including Spark start-up.
 
 **Phase B: multi-machine design (4–6 runs).**
 
@@ -468,14 +482,19 @@ All model variables come from a Spark listener plus node-level monitoring; nothi
 | S_k | memoryBytesSpilled, diskBytesSpilled | Sum |
 | g_k | jvmGCTime / executorRunTime | Ratio of sums |
 | Compute time | executorCpuTime | Sum |
-| W_k (observed proxy) | peakExecutionMemory per task | P95 over tasks |
+| W_k (observed proxy) | peakExecutionMemory per task, with spark.buffer.pageSize fixed | P95 over tasks |
 | T_k | Stage submission to completion time | Wall clock |
 | M_peak | Executor metrics JVMHeapMemory, OnHeapExecutionMemory, OnHeapStorageMemory, ProcessTreeJVMRSSMemory | Max per executor, then max |
 | C | Storage memory used by cached RDDs | Max per executor |
+| M_base | Old-generation heap in use after collection (MemoryPoolMXBean collection usage); not yet collected | Max per executor, then max |
 | CPU utilization (check) | Node exporter or cgroup CPU counters | Mean over stage window |
 | G_peak (GPU jobs) | DCGM or nvidia-smi memory.used | Max |
 
 ProcessTreeJVMRSSMemory needs spark.executor.processTreeMetrics.enabled=true; executor metric polling should be set to about 1 second (spark.executor.metrics.pollingInterval).
+
+peakExecutionMemory counts whole memory pages, and Spark sizes pages from the pool unless spark.buffer.pageSize is set. With 32 GiB executors a page was 64 MiB, so a sort task holding 10 MiB reported 66 MiB, and the W fitted from it would track M_e and f_spark rather than the data. Every run therefore fixes the page size (1 MiB). The one page each sorter holds is then a real minimum of W, not an artifact.
+
+M_base needs a measurement the listener does not make yet. Heap metrics at generous memory mostly count uncollected garbage (see Tier 3: resource outcomes), and so does the heap after G1's young collections, read from executor GC logs (-Xlog:gc). The old generation's usage after collection, from the JVM's MemoryPoolMXBean, excludes it; reporting it needs a Spark executor plugin alongside the listener.
 
 **GPU jobs add:** torch.cuda.max_memory_allocated and max_memory_reserved per step window; memory used and GPU utilization from nvidia-smi, sampled each second (DCGM adds SM activity and PCIe and NVLink bytes, but no model term reads them, so it is installed only for diagnostic runs); per-step time split into data loading, forward and backward, and optimizer (step hooks); NCCL all-reduce time. DDP and FSDP reduce gradients during backward, so no phase of the step isolates communication. It is separated by recording a second set of steps under `no_sync()`, which skips the all-reduce, and timing one all-reduce of the gradient size on its own. The difference between the two backward times is the exposed communication, once DDP's own per-step work is removed. That work is the same difference measured on one GPU, where nothing is communicated (2.8 ms of a 17 ms backward on V100). Exposed and full communication then give ω for the run. Spark RAPIDS jobs add the plugin's per-stage GPU metrics, such as GPU semaphore wait time and spill to host memory.
 
@@ -569,7 +588,7 @@ These decisions are fixed for v1, and the sections above already reflect them. I
 | 2 | Working set is capped when a stage spills | W_k is fitted on stage executions without spill; spilling ones enter as lower bounds in a censored likelihood. peakExecutionMemory excludes user objects, which fall into M_base. |
 | 3 | Few observations per stage | Tier 2 terms and the per-task compute term are fitted from task-level metrics, so each task is an observation. θ_2 and θ_3 are shared across a job's stages. Hierarchical priors are used from the first fitting milestone. |
 | 4 | One fitting path | NumPyro is the single fitting path. Modular NNLS fits serve only as initialization and as the Ernest baseline. |
-| 5 | Spark environment | Spark 3.5 with the standalone cluster manager inside each lease; Adaptive Query Execution disabled; input copied to a per-partition HDFS or local disk, whichever sets up faster for that job. |
+| 5 | Spark environment | Spark 3.5 with the standalone cluster manager inside each lease; Adaptive Query Execution disabled; input copied to a per-partition HDFS or local disk, whichever sets up faster for that job. spark.buffer.pageSize is fixed at 1 MiB, so measured W does not depend on memory settings. Shuffle partitions are fixed per job (a Tier 0 setting), large enough per task to clear the page floor in Phase A step 2. Executors log GC. |
 | 6 | Stage signatures | SQL jobs: hash of the physical-plan operator chain (operator names and key expressions, not literal values). RDD jobs: hash of call site plus lineage operator types. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. |
 | 7 | Input size for GPU training | Split into dataset size, which sets steps per epoch and total runtime, and per-step inputs (batch size, sequence length or image size), which set step time and memory. |
 | 8 | Job specification | One YAML file per job declares the entry point, job parameters p with types, data characteristics d to extract, profiling sweep values and the workload family. |
@@ -606,6 +625,19 @@ profile:
 
   A copy between any two GPUs runs at 48.4 GB/s each way, and host-to-GPU at 7.4 GB/s. With 2 GPUs, NCCL has one NVLink pair to work with. With 4, each GPU uses its links to all three others at once, so bus bandwidth triples and 4 GPUs reduce twice as fast as 2. Step time follows: 39.6 ms on 2 GPUs against 34.8 ms on 4, repeatable to 0.03 ms. ω also differed between the two GPU counts (see Deferred to implementation).
 - **Calibration measures B_ic.** On first use of a GPU node type, time one all-reduce at each GPU count in Phase B's grid (1 to n_g within a machine, then across 2 machines), which costs seconds per count. The result fills B_ic(n_g, m) for that type.
+- **Measured on `compute_cascadelake_r` (CHI@UC, December 2026).** 96 hardware threads, 187.5 GiB of memory, disk writes at 378 MB/s and 2.57 GB/s between nodes (25 GbE). Runs used 4 executors of 8 cores per node.
+- **Memory pressure behaves as a ratio for spill, and approximately for recompute.** The test reached the same ρ at three scales by shrinking f_spark at 32 GiB executors: 2% of s_target on one machine (Phase A step 2), 8% on one machine (4 times the data per executor) and 16% on two (adding the network). Results from two leases, about 3.3 SU:
+
+  | Job | Measure | ρ | 2%, 1 machine | 8%, 1 machine | 16%, 2 machines |
+  | --- | --- | --- | --- | --- | --- |
+  | Sort | Spill per input byte | 1.5 | 0.79 | 0.79 | 0.78 |
+  | Sort | Spill per input byte | 3 | 0.79 | 0.79 | 0.78 |
+  | Sort-merge join | Spill per input byte | 1.5 | 0.49 | 0.51 | 0.51 |
+  | Sort-merge join | Spill per input byte | 3 | 0.86 | 0.89 | 0.88 |
+  | K-Means (cache recomputed) | Slowdown against generous memory | 1.5 | 1.46 | 1.52 | 1.66 |
+  | K-Means (cache recomputed) | Slowdown against generous memory | 3 | 1.59 | 1.88 | 2.00 |
+
+  Spill amounts agree within 5% across scales. The recompute slowdown agrees at ρ = 1.5 but grows with scale at ρ = 3, by 26% at 16%, so small-input profiling underpredicts the cost of the recompute regime there. Each recomputed partition rereads and decodes its input, and that cost per iteration does not scale with ρ alone. Every run at f_spark succeeded except K-Means at 2 GiB executors (the user-memory floor) and one aggregation run skipped below the page floor.
 - **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, more than twice this work's 1,250 SU share (see Budget plan).
 - **Lease length.** Leases last a few hours to a day at most (see Budget plan); the 7-day maximum is out of reach of the budget. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
 - **Node types unknown in advance.** The scheduler reads available node types at lease time. On first use of a type, a short calibration run measures memory, disk and network bandwidth and fills that type's physical quantities (c_h, R_h, B_disk, B_net).
@@ -618,7 +650,9 @@ profile:
 - Overlap ω: the reference form fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Both versions are in the T_step library, so selection across the 4 GPU models decides between them.
 - Term libraries: finalize the candidate lists above once the first profiling data shows which terms are identifiable at all. Adding a term needs a stated mechanism.
 - Thresholds for form discovery (10% stability, K = 5, the fallback at 3 jobs or 20 stage instances): tune on milestone 1 data, then freeze before any test split is evaluated.
-- Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan).
+- Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan). Sweep f_spark as well as M_e: the deployment question is still the smallest M_e, but the knee in M_e mixes the pool with user memory.
+- M_base: add an executor plugin that reports old-generation usage after collection (see Instrumentation). Until then M_base is fitted from peak heap metrics and overstates the base.
+- Recompute at scale: the K-Means recompute slowdown at ρ = 3 grew 26% from 2% to 16% of s_target. Check on more iterative jobs whether a term in the data volume per executor is needed alongside the recompute fraction, before milestone 3 evaluates regime extrapolation.
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
 ## Implementation plan
@@ -775,7 +809,7 @@ The project's Chameleon allocation is 20,000 SU shared by 16 people, and this wo
 
 | Runs | Count | SU |
 | --- | --- | --- |
-| Phase A: 3 input fractions, then 2 with memory shrunk | 5 | 0.6 |
+| Phase A: 3 input fractions, then 8 at reduced memory pressure settings | 11 | 0.8 |
 | Phase B, each configuration twice | 12 | 3.9 |
 | Phase C | 4 | 2.3 |
 | Interpolation test: held-out grid points | 4 | 1.1 |
@@ -783,7 +817,7 @@ The project's Chameleon allocation is 20,000 SU shared by 16 people, and this wo
 | Memory sweep at full size on 8 machines | 5 | 38.3 |
 | Regime test: 40% with low M_e | 2 | 8.3 |
 | Replicates of three test configurations | 3 | 16.0 |
-| Total | 39 | 86 |
+| Total | 45 | 86 |
 
 Profiling is under a tenth of the cost; ground truth for the test splits is the rest. Profiling stays cheap because its inputs are at most 8% of s_target.
 
@@ -819,7 +853,9 @@ Profiling is under a tenth of the cost; ground truth for the test splits is the 
 | Risk | Why it matters | Mitigation or test |
 | --- | --- | --- |
 | Volume laws break at scale (e.g., joins, skewed keys) | Tier 1 errors propagate to every downstream node | Fit b_k from 3+ input fractions; flag stages whose log-log fit has curvature |
-| Memory shrinking does not reproduce full-scale behavior | Phase A step 2 is the regime-learning mechanism | Validate on 2–3 jobs by running full-size at low memory once |
+| Memory shrinking does not reproduce full-scale behavior | Phase A step 2 is the regime-learning mechanism | Tested at 2%, 8% and 16% of s_target: spill per byte agreed within 5% across scales, recompute slowdown within 26% (see Chameleon environment). Repeat at full size on 2–3 jobs during evaluation |
+| Shrinking memory fails instead of reaching the regime | Without ρ > 1 runs, the spill and GC forms rest on the reference forms | Shrink f_spark, not M_e; respect the page and user-memory floors (see Profiling and experiment design) |
+| Step 2 runs do not reach GC pressure | Shrinking f_spark leaves most of the heap empty, so γ_1 is weakly identified | Two executor memories identify the heap term; add a smaller-M_e level for jobs whose user memory allows it |
 | Adaptive Query Execution changes the plan with size | Stage DAG and signatures differ across runs | AQE is disabled in v1 (see Pre-implementation decisions) |
 | Multi-tenant interference | Adds noise and hidden confounding | Co-location is controlled and recorded (shared-cluster section); solo anchor runs check the interference terms |
 | Stage straggling and data skew | Wave model assumes similar task durations | Add a max-task term using skew; compare to wave-only model |

@@ -109,13 +109,35 @@ def create_lease_for(plan: BatchPlan, name: str, wait: bool = True):
     return create_lease(name, plan.node_type, plan.lease_nodes, plan.makespan, wait)
 
 
-def release_lease(reservation) -> None:
+def release_lease(reservation, attempts: int = 5, retry_wait: float = 30.0) -> None:
     """End the lease as soon as its batch finishes: idle nodes cost as much as busy ones.
 
     Deleting an active lease stops its charges for the remaining time and terminates its
-    servers.
+    servers. Blazar can time out (504) on a delete that still goes through, so a failed
+    delete counts as done once the lease is gone, and is retried otherwise.
     """
-    reservation.delete()
+    lease_id = getattr(reservation, "id", None)
+    for attempt in range(1, attempts + 1):
+        try:
+            reservation.delete()
+            return
+        except Exception:
+            if lease_id and _lease_gone(lease_id):
+                return
+            if attempt == attempts:
+                raise
+            time.sleep(retry_wait)
+
+
+def _lease_gone(lease_id: str) -> bool:
+    """Whether Blazar no longer has the lease; False when that cannot be told."""
+    from chi import lease
+
+    try:
+        lease.get_lease(lease_id)
+    except Exception as error:  # noqa: BLE001 - python-chi reports a missing lease this way
+        return "not found" in str(error).lower()
+    return False
 
 
 def su_rate(gpu_count: int) -> float:
