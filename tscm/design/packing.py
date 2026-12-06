@@ -275,7 +275,7 @@ def interference(slot: Slot, slots: list[Slot], rates: dict[str, tuple[float, fl
 class Budget:
     """Running SU total. Issuing stops once only the reserve would remain."""
 
-    total: float = 20_000.0
+    total: float = 1_250.0  # this work's share of the project allocation
     reserve_fraction: float = DEFAULT_RESERVE
     spent: float = 0.0
     log: list[tuple[str, float]] = field(default_factory=list)

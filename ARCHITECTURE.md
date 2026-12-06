@@ -268,7 +268,7 @@ A new job with no history gets three profiling phases, about 8–12 runs in tota
 
 **Phase B: multi-machine design (4–6 runs).**
 
-- Candidates: input fractions {1%, 2%, 4%, 8%} × machines {2, 4, 8, 16}, on the target machine type.
+- Candidates: input fractions {1%, 2%, 4%, 8%} × machines {2, 4, 8}, on the target machine type (machine counts stop at 8 to fit the budget; see Budget plan).
 - Choose runs by D-optimal design on the Tier 3 NNLS features (as Ernest does), weighting each candidate by its estimated cost (predicted runtime × m × hourly price, or SU rate on Chameleon).
 - Constraint: at least two distinct m values per input fraction, so θ_2 and θ_3 are identifiable.
 
@@ -472,7 +472,7 @@ data:
   features: [record_count, mean_record_size, sparsity]
 profile:
   input_fractions: [0.005, 0.01, 0.02, 0.04, 0.08]
-  machines: [2, 4, 8, 16]
+  machines: [2, 4, 8]
 ```
 
 **Chameleon environment.**
@@ -487,8 +487,8 @@ profile:
 
   A copy between any two GPUs runs at 48.4 GB/s each way, and host-to-GPU at 7.4 GB/s. With 2 GPUs, NCCL has one NVLink pair to work with. With 4, each GPU uses its links to all three others at once, so bus bandwidth triples and 4 GPUs reduce twice as fast as 2. Step time follows: 39.6 ms on 2 GPUs against 34.8 ms on 4, repeatable to 0.03 ms. ω also differed between the two GPU counts (see Deferred to implementation).
 - **Calibration measures B_ic.** On first use of a GPU node type, time one all-reduce at each GPU count in Phase B's grid (1 to n_g within a machine, then across 2 machines), which costs seconds per count. The result fills B_ic(n_g, m) for that type.
-- **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, about 13% of the 20,000 SU budget.
-- **Lease length.** Development uses short leases of a few hours to a day; only the final evaluation may approach the 7-day maximum. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
+- **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, more than twice this work's 1,250 SU share (see Budget plan).
+- **Lease length.** Leases last a few hours to a day at most (see Budget plan); the 7-day maximum is out of reach of the budget. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
 - **Node types unknown in advance.** The scheduler reads available node types at lease time. On first use of a type, a short calibration run measures memory, disk and network bandwidth and fills that type's physical quantities (c_h, R_h, B_disk, B_net).
 
 **Deferred to implementation:**
@@ -497,7 +497,7 @@ profile:
 - Experiment design: linearize the model at the prior for D-optimal selection; estimate Phase C information gain from posterior samples.
 - GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2.
 - Overlap ω: the equation fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Check whether this holds across models before choosing between one ω and an ω that depends on N.
-- Memory-sweep ground truth: sweep only at target configurations, with coarse steps refined near the knee.
+- Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan).
 - Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
 
 ## Implementation plan
@@ -615,6 +615,64 @@ Implications for the evaluation design:
 - No cross-job priors.
 - No Phase A step 2 (memory-shrink runs).
 
+## Budget plan
+
+The project's Chameleon allocation is 20,000 SU shared by 16 people, and this work may spend at most 1,250 SU. An 8-node CPU lease costs 8 SU per hour, so the whole share buys about 156 hours of one 8-node cluster. The plan fits the evaluation into that share by sizing inputs to the budget, not the budget to the inputs. Its durations are estimates until the first Spark smoke batch measures real ones; re-cost the plan then.
+
+**Scope cuts relative to the sections above:**
+
+- Machine counts stop at 8. Phase B candidates are input fractions {1, 2, 4, 8}% × machines {2, 4, 8}.
+- Five Spark jobs: K-Means and logistic regression (family 1), one join-heavy TPC-DS query and PageRank (family 2), and Sort (family 4, the control). GBT and Grep are dropped.
+- Four GPU models: ResNet-50, BERT-base, GPT-2 small (124M) and MLPerf RetinaNet on synthetic images.
+- The M_req memory sweep runs at one target configuration per job (full input on 8 machines): about 5 runs, bisecting toward the knee. The same runs are the regime-extrapolation test set and the check that memory shrinking reproduces full-scale behavior (see Open questions and risks).
+- Machine-type transfer uses 3 of the 5 jobs.
+- Constrained discovery (milestone 6) is funded only if the gate below passes. Spark RAPIDS (milestone 8) is not funded.
+
+**Sizing rule for s_target.** Choose each job's s_target so that a full-size run on 8 machines takes about 30 minutes, about 4 node-hours of work, measured in the smoke batch rather than fixed in bytes. Then cap executor memory M_e so that the job's cached or shuffled data stops fitting somewhere between 8% and 100% of s_target on 8 machines. Test runs then cross the regime boundary through M_e instead of through input sizes the budget cannot pay for. Since ρ is a ratio, the claim under test is the same.
+
+**Cost of one Spark job.** CPU nodes cost 1 SU per node-hour. Assumptions: work grows in proportion to input; Spark start-up costs 1 minute per node per run; runs that spill take 1.5–2× longer; packing leaves 20% of reserved node time idle.
+
+| Runs | Count | SU |
+| --- | --- | --- |
+| Phase A: 3 input fractions, then 2 with memory shrunk | 5 | 0.6 |
+| Phase B, each configuration twice | 12 | 3.9 |
+| Phase C | 4 | 2.3 |
+| Interpolation test: held-out grid points | 4 | 1.1 |
+| Size-extrapolation test: 16%, 40% and 100% on 8 machines, 100% on 4 | 4 | 15.4 |
+| Memory sweep at full size on 8 machines | 5 | 38.3 |
+| Regime test: 40% with low M_e | 2 | 8.3 |
+| Replicates of three test configurations | 3 | 16.0 |
+| Total | 39 | 86 |
+
+Profiling is under a tenth of the cost; ground truth for the test splits is the rest. Profiling stays cheap because its inputs are at most 8% of s_target.
+
+**Allocation:**
+
+| Milestone | What it pays for | SU |
+| --- | --- | --- |
+| Done | V100 telemetry and end-to-end tests, to 2026-12-05 | 10 |
+| 1 | Smoke batches, Phase A step 2 on a cluster and driver debugging (40); generating and staging data (10); profiling 5 jobs (35); interference calibration (10); lease start-up (15) | 110 |
+| 2–4 | Evaluation runs for 5 jobs (400); lease start-up (25) | 425 |
+| 5 | Machine-type transfer: 3 jobs profiled on a second CPU type and tested on a third (45); lease start-up (5) | 50 |
+| 7 | GPU: 4 models on one `gpu_v100` node with DDP and FSDP (25); 2-machine runs on `gpu_v100`, or on `gpu_rtx_6000` if two V100 nodes are not free together (20); debugging (20); lease start-up (5) | 70 |
+| | Reserve (10%) | 125 |
+| | **Committed** | **790** |
+| 6 (gated) | 25 more TPC-DS queries on data already staged: profiling for all, one full-size run for 10 | 225 |
+| | Contingency for underestimated durations | 235 |
+| | **Total** | **1,250** |
+
+**Leases.**
+
+- Start-up took about 20 minutes on `gpu_v100` (0.71 SU for a whole one-node test lease). On an 8-node CPU lease that is about 3 SU, so the loop keeps a lease across batches whenever the refit is shorter than a new lease's start-up, instead of releasing and leasing again.
+- No lease runs longer than a day. One 8-node CPU lease for 7 days (1,344 SU) would exceed the whole share.
+- Use 1 SU CPU types and 2 SU GPU types. A100 and H100 nodes (4 SU per hour) and GH200 (8) need a specific reason.
+
+**Gates.** Compare spending with the allocation at the end of each milestone.
+
+- After the first smoke batch, replace the duration assumptions with measured ones. If a job would cost more than 100 SU, shrink its s_target.
+- Start milestone 6 only if at least 350 SU remain after milestone 7: its 225 plus the reserve.
+- If spending runs ahead of plan, cut in this order: test replicates (saves 80), transfer down to 2 jobs (15), memory sweeps at 50% of s_target on 4 machines (95), then logistic regression (85).
+
 ## Open questions and risks
 
 | Risk | Why it matters | Mitigation or test |
@@ -631,4 +689,4 @@ Implications for the evaluation design:
 
 - Decided: report both memory requirements. The runtime-tolerance version (smallest memory within 5% of unlimited-memory runtime) is primary once the spill and GC terms are fitted; the zero-spill version is an early estimate from Tiers 1–2. Evaluation ground truth uses the tolerance definition. GPU training uses a hard limit with a safety margin instead, since exceeding GPU memory fails the job.
 - Decided: workload families are prioritized as iterative ML with caching, shuffle-heavy SQL and graph, multi-node GPU training, then simple jobs as controls (see Workload priorities in the Evaluation plan). These families also define the stage types for the hierarchical priors.
-- Decided: PyTorch DDP and FSDP training comes first for GPU evaluation, because it has runnable benchmarks and published GPU baselines with public data; Spark RAPIDS on NDS follows as an extension. Still open: which subset of MLPerf, TorchBench and Hugging Face models fits the SU budget.
+- Decided: PyTorch DDP and FSDP training comes first for GPU evaluation, because it has runnable benchmarks and published GPU baselines with public data; Spark RAPIDS on NDS follows as an extension. Decided: ResNet-50, BERT-base, GPT-2 small and MLPerf RetinaNet are the subset that fits the SU budget (see Budget plan).

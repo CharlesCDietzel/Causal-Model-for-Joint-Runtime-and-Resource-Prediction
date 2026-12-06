@@ -89,7 +89,7 @@ def test_design_su_examples():
     assert plan(8, 24.0, packing.CPU_RATE).su == 192
     assert plan(4, 24.0, packing.GPU_RATE).su == 192
     assert plan(8, 168.0, packing.GPU_RATE).su == 2688
-    assert plan(8, 168.0, packing.GPU_RATE).su / 20_000 == pytest.approx(0.1344)
+    assert plan(8, 168.0, packing.GPU_RATE).su / 1_250 == pytest.approx(2.1504)
 
 
 @pytest.mark.parametrize("largest, expected", [(1, 1), (2, 2), (3, 4), (8, 8), (9, 16)])

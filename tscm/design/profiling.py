@@ -77,7 +77,7 @@ def ernest_features(fractions: np.ndarray, machines: np.ndarray) -> np.ndarray:
 
 def phase_b(
     fractions: Sequence[float] = (0.01, 0.02, 0.04, 0.08),
-    machines: Sequence[int] = (2, 4, 8, 16),
+    machines: Sequence[int] = (2, 4, 8),
     cost=None,
     min_runs: int = 4,
     max_runs: int = 6,
