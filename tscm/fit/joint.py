@@ -34,7 +34,9 @@ def _sigmoid_inverse(y):
 
 def refine(data: FitData, fit: ModularFit, max_iter: int = 200) -> ModularFit:
     """Minimize the sum of squared log errors over all nodes. Returns a new ModularFit."""
-    specs = {k: v for k, v in param_specs(data.job).items() if not k.startswith("sigma_")}
+    # Form indices are labels, not quantities, so they are never optimized.
+    specs = {k: v for k, v in param_specs(data.job).items()
+             if not k.startswith(("sigma_", "form_"))}
     init = {name: np.asarray(fit.params[name], dtype=float) for name in specs}
 
     def to_free(name, value):
@@ -58,7 +60,8 @@ def refine(data: FitData, fit: ModularFit, max_iter: int = 200) -> ModularFit:
             name: jnp.where(fit.pinned[name], init[name], from_free(name, free[name]))
             for name in specs
         }
-        return th | {k: jnp.asarray(v) for k, v in fit.params.items() if k.startswith("sigma_")}
+        return th | {k: jnp.asarray(v) for k, v in fit.params.items()
+                     if k.startswith(("sigma_", "form_"))}
 
     start = {name: to_free(name, init[name]) for name in specs}
     flat_start, unravel = ravel_pytree(start)
@@ -67,7 +70,8 @@ def refine(data: FitData, fit: ModularFit, max_iter: int = 200) -> ModularFit:
     weight = jnp.asarray(data.weight)
     n = jnp.asarray(np.nan_to_num(data.stage_run_mean(data.n), nan=1.0))
     forward = jax.vmap(
-        lambda run_x, run_n, th: structural_pass(data.job, run_x, th, tasks=run_n),
+        lambda run_x, run_n, th: structural_pass(data.job, run_x, th, tasks=run_n,
+                                                 forms=fit.forms),
         (0, 0, None))
 
     def loss(flat):
@@ -106,7 +110,7 @@ def refine(data: FitData, fit: ModularFit, max_iter: int = 200) -> ModularFit:
     params = {**fit.params, **refined}
     diagnostics = {**fit.diagnostics, "joint_loss": best["loss"],
                    "joint_start_loss": float(loss(flat_start))}
-    return ModularFit(params, fit.pinned, diagnostics)
+    return ModularFit(params, fit.pinned, diagnostics, fit.forms, fit.choice, fit.off)
 
 
 def _aggregates(data: FitData) -> dict[str, jnp.ndarray]:

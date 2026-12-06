@@ -18,8 +18,16 @@ from numpyro.distributions import constraints
 from numpyro.infer import MCMC, NUTS, init_to_value
 
 from tscm.fit.data import FitData
-from tscm.fit.modular import ModularFit, cached_per_executor, fit_modular, recompute_fraction
+from tscm.fit.modular import (
+    ModularFit,
+    cached_per_executor,
+    fit_modular,
+    recompute_fraction,
+    regime_inputs,
+    working_set_rows,
+)
 from tscm.fit.transfer import SHARED, FamilyPrior
+from tscm.forms import library as lib
 from tscm.mechanisms import tier1, tier2, tier3
 from tscm.model import param_specs
 from tscm.query.forward import Posterior
@@ -117,7 +125,8 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
         if run_rows.size:
             mean = tier1.log_volume(
                 th[f"a_{volume}"][stage_rows], th[f"b_{volume}"][stage_rows],
-                th[f"phi_{volume}"][stage_rows], x["log_s"][run_rows], x["z"][run_rows])
+                th[f"phi_{volume}"][stage_rows], x["log_s"][run_rows], x["z"][run_rows],
+                th[f"sat_{volume}"][stage_rows], x["log_dr"][run_rows])
             _gaussian_log(f"V_{volume}", np.log(per_run[run_rows, stage_rows]), mean,
                           th["sigma_V"], data.weight[run_rows])
 
@@ -135,9 +144,10 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     has_memory = data.t_memory > 0
     if has_memory.any():
         t_k, t_r = data.t_k[has_memory], data.t_r[has_memory]
+        keys = x["dr"][t_r] / data.n[data.t_row[has_memory]]
         predicted = tier2.working_set(
             data.t_v_in[has_memory], 1.0, x["skew"][t_r],
-            th["omega0"][t_k], th["omega1"][t_k], th["omega2"][t_k])
+            th["omega0"][t_k], th["omega1"][t_k], th["omega2"][t_k], th["omega3"][t_k], keys)
         mean = jnp.log(jnp.maximum(predicted, 1.0))
         log_y = np.log(data.t_memory[has_memory])
         censored = spilled[data.t_row[has_memory]]
@@ -146,8 +156,7 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
         lower = norm.logsf((log_y - mean) / th["sigma_W"])
         numpyro.factor("W", jnp.sum(weight * jnp.where(censored, lower, exact)))
 
-    W = tier2.working_set(data.V_in, data.n, x["skew"][r],
-                          th["omega0"][k], th["omega1"][k], th["omega2"][k])
+    W = working_set_rows(data, th)
     C = cached_per_executor(data, th)
     rho = tier2.memory_pressure(x["c_e"][r], W, C[r], x["U_e"][r])
 
@@ -155,36 +164,46 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     logits = (rho - 1.0) / th["tau"]
     numpyro.factor("S_positive", jnp.sum(
         row_weight * dist.Bernoulli(logits=logits).log_prob(spilled.astype(float))))
+    inputs = regime_inputs(data, th, rho)
     if spilled.any():
         writes = job.static["writes_shuffle"][k]
         base = np.where(writes > 0, data.V_sh, data.V_in)
-        amount = tier2.spill_amount(rho, th["lam"][k], base)
+        spill_forms = fit.forms.expressions(lib.SPILL)
+        if spill_forms:
+            chosen = int(fit.params["form_spill"])
+            amount = base * spill_forms[chosen].node(inputs, th["c_spill"][k, chosen])
+        else:
+            amount = tier2.spill_amount(rho, th["lam"][k], base)
         _gaussian_log("S_amount", np.log(data.S[spilled]),
                       jnp.log(jnp.maximum(amount[spilled], 1.0)), th["sigma_S"],
                       row_weight[spilled])
 
     has_gc = data.g > 0
     if has_gc.any():
-        predicted = tier2.gc_fraction(rho, x["M_e"][r], th["gamma0"][k], th["gamma1"],
-                                      th["gamma2"], th["g_max"])
+        gc_forms = fit.forms.expressions(lib.GC)
+        if gc_forms:
+            chosen = int(fit.params["form_gc"])
+            predicted = gc_forms[chosen].node(inputs, th["c_gc"][k, chosen])
+        else:
+            predicted = tier2.gc_fraction(rho, x["M_e"][r], th["gamma0"][k], th["gamma1"],
+                                          th["gamma2"], th["g_max"])
         _gaussian_log("g", np.log(data.g[has_gc]),
                       jnp.log(jnp.maximum(predicted[has_gc], LOG_FLOOR)), th["sigma_g"],
                       row_weight[has_gc])
 
     # Tier 3: per-task costs, then stage wall clock, then job runtime.
     B_disk, B_net = tier3.effective_bandwidths(
-        x["B_disk"], x["B_net"], x["beta_d"], x["beta_n"], x["L_disk"], x["L_net"])
-    speed = tier3.compute_speed(x["kappa"], x["beta_c"], x["L_node"])
+        x["B_disk"], x["B_net"], x["beta_d"], x["beta_n"], x["L_disk"], x["L_net"],
+        x["queueing"])
+    speed = tier3.compute_speed(x["kappa"], x["beta_c"], x["L_node"], x["queueing"])
     r_row = recompute_fraction(data, th)
     if data.t_duration.size:
         t_k, t_r, t_row = data.t_k, data.t_r, data.t_row
         features = tier3.task_features(
             data.t_v_in, data.t_v_sh, data.t_spill, data.g[t_row], r_row[t_row], x["m"][t_r],
             B_disk[t_r], B_net[t_r])
-        predicted = (th["theta1"][t_k] * speed[t_r] * features["compute"]
-                     + th["theta_r"][t_k] * speed[t_r] * features["recompute"]
-                     + th["theta4"][t_k] * features["spill"]
-                     + th["theta5"][t_k] * features["shuffle"])
+        predicted = tier3.task_cost(
+            features, {p: th[p][t_k] for p in tier3.TASK_PARAMS.values()}, speed[t_r])
         _gaussian_log("task", np.log(data.t_duration), jnp.log(jnp.maximum(predicted, LOG_FLOOR)),
                       th["sigma_task"], data.weight[t_r])
 
@@ -192,10 +211,11 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     # form would bend it into a funnel against sigma_eta and collapse the NUTS step size.
     eta = numpyro.sample("eta", dist.Normal(0.0, th["sigma_eta"]).expand([data.n_runs]))
     stage_params = {name: th[name][k]
-                    for name in ("theta0", "theta1", "theta_r", "theta4", "theta5")}
+                    for name in ("theta0", "theta_skew", *tier3.TASK_PARAMS.values())}
+    job_params = {name: th[name] for name in tier3.COORDINATION_PARAMS.values()}
     terms = tier3.runtime_terms(
         data.V_in, data.V_sh, data.S, data.g, r_row, data.n, x["N"][r], x["m"][r], B_disk[r],
-        B_net[r], stage_params | {"theta2": th["theta2"], "theta3": th["theta3"]}, speed[r])
+        B_net[r], stage_params | job_params, speed[r], x["skew"][r])
     predicted = sum(terms.values())
     _gaussian_log("T_k", np.log(data.T_k), jnp.log(jnp.maximum(predicted, LOG_FLOOR)) + eta[r],
                   th["sigma_T"], row_weight)
@@ -285,4 +305,4 @@ def fit_bayes(
         "min_n_eff": min(n_eff),
         "divergences": int(np.sum(mcmc.get_extra_fields()["diverging"])),
     }
-    return Posterior(data.job, samples, data.hardware, diagnostics)
+    return Posterior(data.job, samples, data.hardware, diagnostics, fit.forms)

@@ -7,9 +7,13 @@ from tscm.model import GiB, array_namespace, sigmoid
 MIN_PRESSURE = 1e-9
 
 
-def working_set(V, n, skew, omega0, omega1, omega2):
-    """W_k = omega0 + omega1 (V / n) (1 + omega2 skew)."""
-    return omega0 + omega1 * (V / n) * (1.0 + omega2 * skew)
+def working_set(V, n, skew, omega0, omega1, omega2, omega3=0.0, dr=0.0):
+    """W_k = omega0 + omega1 (V / n) (1 + omega2 skew) + omega3 D r / n.
+
+    The last term is a library candidate: a hash table holding the task's share of the D
+    distinct keys, r bytes each. It is zero unless form discovery selects it.
+    """
+    return omega0 + omega1 * (V / n) * (1.0 + omega2 * skew) + omega3 * dr / n
 
 
 def cache_per_executor(C_total, m, e):

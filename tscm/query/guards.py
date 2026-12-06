@@ -66,6 +66,32 @@ def check(
     return flags
 
 
+def check_forms(post, cfg: Config, n_samples: int = 200, seed: int = 0) -> list[Flag]:
+    """Form flags for one configuration.
+
+    ``form_disagreement``: the P50s of a unit's retained forms differ by more than the 90%
+    interval of its top form, so the answer depends on which scaling law holds.
+    ``reference_form``: a unit this job uses kept its reference form, for lack of data.
+    """
+    from tscm.forms import stacking
+
+    flags = []
+    for item in stacking.form_disagreement(post, cfg, n_samples, seed):
+        node, op_type = item["unit"]
+        p50 = ", ".join(f"{v:.0f}" for v in item["p50"])
+        flags.append(Flag("form_disagreement",
+                          f"forms of {node} ({op_type}) disagree: P50 {p50} s; "
+                          "suggest a Phase C run at this configuration"))
+    job = post.job
+    used = {post.forms.unit_type(s.stage_type, job.family) for s in job.stages}
+    fallbacks = sorted(f"{u.node} ({u.op_type})" for u in post.forms.units
+                       if u.fallback and (u.op_type in used or u.op_type == "*"))
+    if fallbacks:
+        flags.append(Flag("reference_form",
+                          f"reference forms used for lack of data: {', '.join(fallbacks)}"))
+    return flags
+
+
 @dataclass(frozen=True)
 class GpuSupport:
     """The (GPUs per machine, machines) layouts the GPU training runs covered."""

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from tscm.collect.store import config_from_row
+from tscm.forms import optypes
 from tscm.model import Config, Hardware, Job, Stage, config_arrays, stack_configs
 
 HISTORICAL_WEIGHT = 0.5
@@ -59,7 +60,7 @@ def build_job(
             signature=signature,
             kind=kind,
             parents=parents,
-            stage_type="iteration_body" if repeated else str(rows["stage_type"].mode().iloc[0]),
+            stage_type=optypes.with_repetition(str(rows["stage_type"].mode().iloc[0]), repeated),
             writes_shuffle=bool((rows["V_sh"] > 0).any()),
             writes_output=bool((rows["V_out"] > 0).any()),
             reads_cache=bool(rows["reads_cache"].any()),

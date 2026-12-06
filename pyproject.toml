@@ -20,11 +20,15 @@ dependencies = [
     "python-openstackclient>=10.7.0",
     "pyyaml>=6",
     "scipy>=1.12",
+    "sympy>=1.12",
 ]
 
 [project.optional-dependencies]
 gpu = ["torch>=2.2"]
 spark = ["pyspark>=3.5,<3.6"]
+symbolic = [
+    "pysr>=2.0",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

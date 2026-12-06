@@ -11,8 +11,10 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.11 is pinned in `.python-ver
 ```bash
 uv sync                      # core package, including python-chi and the OpenStack CLI
 uv sync --extra gpu          # adds torch for step and memory hooks
+uv sync --extra symbolic     # adds PySR; its first import downloads Julia (about 1.4 GB)
 uv run pytest -m "not slow"  # fast tests
 uv run pytest                # includes NUTS fits
+TSCM_PYSR=1 uv run pytest -m slow  # also runs a real PySR search
 uv run python examples/quickstart.py
 ```
 
@@ -27,6 +29,7 @@ The Scala listener builds separately; see
 | `tscm/collect/` | Listener, stage signatures, data characteristics, GPU telemetry, Parquet store, job specs |
 | `tscm/graph/` | Tiers, required and forbidden edges, constrained discovery |
 | `tscm/mechanisms/` | Structural equations for each tier, GPU jobs and the residual learner |
+| `tscm/forms/` | Functional-form discovery: term libraries, selection, symbolic regression, stacking, rediscovery |
 | `tscm/fit/` | Modular fit, joint refinement, NumPyro model, cross-job transfer, GPU fitting |
 | `tscm/design/` | Profiling phases, lease packing and SU budget, Chameleon integration |
 | `tscm/query/` | Monte Carlo forward pass, the supported queries, extrapolation guards |
@@ -51,6 +54,11 @@ The design could not be implemented literally in these places.
 | Family priors | Hierarchical model | Empirical Bayes from per-job posteriors | Adding a job costs one fit, not a refit of the family |
 | `M_e → ∞` | Unlimited memory | 16× the larger of the zero-spill estimate and `M_e` | `log M_e` in the GC term has no finite limit |
 | `L_node`, `L_net`, `L_disk` | Count and summed rates of co-runners | Each co-runner weighted by the fraction of the run it overlapped, from actual start and end times | Runs end earlier or later than planned, so a short co-runner would otherwise count in full |
+| Sort term | `(V/n) log(V/n)` | `(V/n) log(1 + V/(n · 1 MiB))` | Bytes have no natural unit for the log; this keeps the term non-negative for tiny tasks |
+| Skew in `W_k` | Selected as its own term | Kept as the reference's multiplier `ω_1 (V/n)(1 + ω_2 skew)` | One parameter table serves every form; selection scores it as the separate term `ω_2' (V/n) skew` |
+| Regime constants | Per job | Per job and stage | The reference GC form already has a per-stage `γ_0` |
+| Interference | `1/(1 − βL)` per resource | One `1/(1 − Σ βL)` in calibration, per resource in the forward pass | Calibration pairs vary several loads at once; first order, the two agree |
+| Form review | Show forms that drop a reference term to a human | Forms, frequencies and rejected candidates are recorded in `Forms`; no review step | Nothing in the pipeline waits for a person yet |
 
 Normalization of stage signatures also strips JVM identity hashes (`Foo@165391b6`), which the
 design does not mention. Plans of cached data contain them, and they differ on every run.
@@ -82,6 +90,13 @@ between driver and executor, which may be the cause, but this needs checking on 
 against `tscm/simulate.py`. That simulator shares the model's equations, so these tests show the
 code recovers known parameters, not that the model describes real Spark jobs.
 
+Form discovery is in the same position. On four simulated K-Means-like jobs it recovers a true
+`m log m` coordination term and a GC expression that differs from the seed, and falls back to
+reference forms below 3 jobs. Where truth terms are nearly collinear on the profiling grid
+(sort against straggler, hash keys against `V/n` when distinct keys grow with input), it keeps
+several forms and stacks them rather than recovering the truth. PySR's template search ran for
+real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output parses.
+
 **Never run against real systems:**
 
 - Multi-machine Spark: real runs so far are single-machine local mode, so `θ_2`, `θ_3` and the
@@ -110,3 +125,12 @@ code recovers known parameters, not that the model describes real Spark jobs.
   GPUMemNet and QualX. `eval/harness.py` accepts them through its `Baseline` protocol. Bell, C3O,
   KS+ and Ruya are simplified reimplementations.
 - The Spark RAPIDS extension has its transfer term only, as planned for after v1.
+- Form discovery needs several jobs per operator type; with the five v1 Spark jobs most units
+  will fall back to reference forms. On the design's `m ∈ {2, 4, 8}` grid, the coordination terms
+  cannot be told apart, as the simulated runs showed (holding out `m = 8` leaves only two machine
+  counts).
+- The "free symbolic regression on every node" ablation is not implemented: Tier 1 and 3 nodes
+  accept only library forms in the forward pass. The blind Tier 3 search in
+  `tscm/forms/rediscover.py` runs PySR but its equations are only reported, not used.
+- GPU stacking mixes point estimates; NUTS runs one form at a time (`fit_gpu_bayes(step_terms=...)`).
+- Selecting forms over all GPU step-time subsets takes about 3 s per model.

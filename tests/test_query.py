@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from tscm.mechanisms.tier3 import TERMS
 from tscm.model import Config, GiB, Hardware, Machine, MiB
 from tscm.query import forward as fwd
 from tscm.query import guards, queries
@@ -117,8 +118,7 @@ def test_impossible_deadline_returns_none(post):
 def test_decomposition_reports_the_dominant_term(post):
     tight = queries.decompose(post, config(M_e=1 * GiB), 50)
     assert tight["assign"]["dominant"] in ("recompute", "compute", "spill")
-    assert set(tight["scan"]["terms"]) == {
-        "compute", "recompute", "spill", "shuffle", "fixed", "coordination"}
+    assert set(tight["scan"]["terms"]) == set(TERMS)
 
 
 def support(**changes):

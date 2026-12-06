@@ -12,8 +12,12 @@ import numpy as np
 from scipy.optimize import least_squares, nnls
 
 from tscm.fit.data import FitData
+from tscm.forms import library as lib
+from tscm.forms.catalog import REFERENCE, Choice, Forms
+from tscm.forms.expression import fit_constants
+from tscm.forms.optypes import JOB_LEVEL
 from tscm.mechanisms import tier1, tier2, tier3
-from tscm.model import array_namespace, default_params, param_specs
+from tscm.model import SAT_OFF, array_namespace, default_params, param_specs
 
 SIGMA_FLOOR = 0.01
 LOG_EPS = 1e-12
@@ -28,22 +32,95 @@ class ModularFit:
     # True where a parameter is not identifiable and must stay at its current value.
     pinned: dict[str, np.ndarray] = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
+    forms: Forms = REFERENCE
+    # Which retained form each unit uses in this fit (default: the top form).
+    choice: dict = field(default_factory=dict)
+    # True where a parameter belongs to a term outside the selected form (held at zero).
+    off: dict[str, np.ndarray] = field(default_factory=dict)
 
 
-def fit_modular(data: FitData) -> ModularFit:
+def fit_modular(data: FitData, forms: Forms | None = None,
+                choice: Choice | None = None) -> ModularFit:
+    """Point estimates for every node, using the selected forms (reference forms by default).
+
+    ``choice`` picks a retained form other than the top one for some units, which is how
+    the stacking fits each alternative.
+    """
     params = default_params(data.job)
     pinned = {
         name: np.zeros(spec.shape, dtype=bool) for name, spec in param_specs(data.job).items()
     }
-    fit = ModularFit(params, pinned)
+    fit = ModularFit(params, pinned, forms=forms or REFERENCE, choice=dict(choice or {}))
+    _apply_forms(data, fit)
     _fit_tier1(data, fit)
     _fit_working_set(data, fit)
+    _fit_memory_base(data, fit)
     _fit_spill_and_gc(data, fit)
     _fit_runtime(data, fit)
-    _fit_memory_base(data, fit)
     _fit_noise(data, fit)
-    fit.diagnostics.update(model_checks(data, fit.params))
+    fit.diagnostics.update(model_checks(data, fit.params, fit.forms))
     return fit
+
+
+def stage_terms(data: FitData, fit: ModularFit, node: str, k: int) -> frozenset[str]:
+    """Active library terms of stage k for a stage-scoped node."""
+    stage = data.job.stages[k]
+    op_type = fit.forms.unit_type(stage.stage_type, data.job.family)
+    if node == lib.VOLUME:
+        default = lib.volume_library(data.job.features).reference
+    else:
+        default = {lib.STAGE_RUNTIME: lib.STAGE_RUNTIME_LIBRARY,
+                   lib.WORKING_SET: lib.WORKING_SET_LIBRARY}[node].reference
+    return fit.forms.terms(node, op_type, fit.choice.get((node, op_type), 0), default)
+
+
+def job_terms(fit: ModularFit, node: str) -> frozenset[str]:
+    default = lib.COORDINATION_LIBRARY.reference if node == lib.COORDINATION else None
+    return fit.forms.terms(node, JOB_LEVEL, fit.choice.get((node, JOB_LEVEL), 0), default)
+
+
+def _apply_forms(data: FitData, fit: ModularFit) -> None:
+    """Pin the parameters of every term outside the selected forms at zero (or no cap)."""
+    th, pinned = fit.params, fit.pinned
+    fit.off = {name: np.zeros(np.shape(value), dtype=bool) for name, value in th.items()}
+
+    def turn_off(name, index=()):
+        th[name][index] = SAT_OFF if name.startswith("sat_") else 0.0
+        pinned[name][index] = True
+        fit.off[name][index] = True
+
+    for k in range(len(data.job.stages)):
+        for node, library in ((lib.STAGE_RUNTIME, lib.STAGE_RUNTIME_LIBRARY),
+                              (lib.WORKING_SET, lib.WORKING_SET_LIBRARY)):
+            for name in library.inactive_params(stage_terms(data, fit, node, k)):
+                turn_off(name, k)
+        volume_terms = stage_terms(data, fit, lib.VOLUME, k)
+        if "saturation" not in volume_terms:
+            for name in lib.SATURATION.params:
+                turn_off(name, k)
+        for j, feature in enumerate(data.job.features):
+            if f"z:{feature}" not in volume_terms:
+                for volume in ("in", "sh", "out"):
+                    turn_off(f"phi_{volume}", (k, j))
+
+    coordination = job_terms(fit, lib.COORDINATION)
+    for name in lib.COORDINATION_LIBRARY.inactive_params(coordination):
+        th[name] = np.array(0.0)
+        pinned[name] = np.array(True)
+        fit.off[name] = np.array(True)
+
+    # Symbolic-regression forms: only the chosen form's constants are free; the index is
+    # never sampled. Unused reference parameters are pinned where they stop mattering.
+    for name in ("c_gc", "c_spill", "form_gc", "form_spill"):
+        pinned[name][...] = True
+    for node in (lib.GC, lib.SPILL):
+        if fit.forms.expressions(node):
+            th[f"form_{node}"] = np.array(float(fit.choice.get((node, JOB_LEVEL), 0)))
+    if fit.forms.expressions(lib.GC):
+        for name in ("gamma0", "gamma1", "gamma2", "g_max"):
+            pinned[name][...] = True
+    if fit.forms.expressions(lib.SPILL):
+        pinned["lam"][...] = True
 
 
 def _active_features(data: FitData) -> np.ndarray:
@@ -76,6 +153,23 @@ def _robust_loglinear(log_y, log_s, z, weight):
     return float(result.x[0]), float(result.x[1]), result.x[2:], False
 
 
+def _fit_saturating(log_y, log_s, z, log_dr, weight, linear):
+    """min(a + b log s + phi z, sat + log(D r)), started from the linear fit."""
+    a, b, phi = linear
+    Z = z.shape[1]
+
+    def residual(theta):
+        fitted = np.minimum(theta[0] + theta[1] * log_s + z @ theta[2:2 + Z],
+                            theta[-1] + log_dr)
+        return np.sqrt(weight) * (log_y - fitted)
+
+    start = np.concatenate([[a, b], phi, [np.max(log_y - log_dr)]])
+    lower = np.concatenate([[-np.inf, 0.0], np.full(Z, -np.inf), [-np.inf]])
+    result = least_squares(residual, start, bounds=(lower, np.inf), loss="huber", f_scale=0.1)
+    x = result.x
+    return float(x[0]), float(x[1]), x[2:2 + Z], float(x[-1])
+
+
 def _fit_tier1(data: FitData, fit: ModularFit) -> None:
     active = _active_features(data)
     Z = data.x["z"].shape[1]
@@ -90,16 +184,26 @@ def _fit_tier1(data: FitData, fit: ModularFit) -> None:
                 th[f"a_{volume}"][k] = th[f"b_{volume}"][k] = 0.0
                 pinned[f"a_{volume}"][k] = pinned[f"b_{volume}"][k] = True
                 pinned[f"phi_{volume}"][k] = True
+                th[f"sat_{volume}"][k] = SAT_OFF
+                pinned[f"sat_{volume}"][k] = True
                 continue
             r = data.r[rows]
-            z = data.x["z"][r][:, active]
-            a, b, phi, fixed_b = _robust_loglinear(
-                np.log(observed[rows]), data.x["log_s"][r], z, data.weight[r])
+            use = active & ~fit.off[f"phi_{volume}"][k]
+            z = data.x["z"][r][:, use]
+            log_y, log_s = np.log(observed[rows]), data.x["log_s"][r]
+            a, b, phi, fixed_b = _robust_loglinear(log_y, log_s, z, data.weight[r])
+            if not fit.off[f"sat_{volume}"][k] and not fixed_b:
+                a, b, phi, sat = _fit_saturating(
+                    log_y, log_s, z, data.x["log_dr"][r], data.weight[r], (a, b, phi))
+                th[f"sat_{volume}"][k] = sat
             th[f"a_{volume}"][k], th[f"b_{volume}"][k] = a, b
             full = np.zeros(Z)
-            full[active] = phi
+            full[use] = phi
             th[f"phi_{volume}"][k] = full
             pinned[f"b_{volume}"][k] = fixed_b
+            if fixed_b:
+                th[f"sat_{volume}"][k] = SAT_OFF
+                pinned[f"sat_{volume}"][k] = True
 
     # Total cached bytes, from runs whose cache was not evicted (saturated readings are capped).
     pinned["phi_c"][~active] = True
@@ -124,22 +228,28 @@ def _fit_tier1(data: FitData, fit: ModularFit) -> None:
     fit.diagnostics["cache_from_saturated_runs"] = not unsaturated.any()
 
 
-def _fit_stage_working_set(v, y, skew, censored, omega2, scale0, skew_varies):
-    """omega_0..2 for one stage from task log peaks y, and the residuals of exact tasks."""
-    scales = np.array([scale0, 1.0, 1.0])
+def _fit_stage_working_set(v, y, skew, censored, omega2, scale0, skew_varies,
+                           keys=None, keys_free=False):
+    """omega_0..3 for one stage from task log peaks y, and the residuals of exact tasks.
+
+    ``keys`` is D r / n per task, the hash-table candidate's feature.
+    """
+    scales = np.array([scale0, 1.0, 1.0, 1.0])
+    keys = np.zeros_like(v) if keys is None else keys
 
     def residual(theta):
-        w0, w1, w2 = theta * scales
-        predicted = np.log(tier2.working_set(v, 1.0, skew, w0, w1, w2) + 1.0)
+        w0, w1, w2, w3 = theta * scales
+        predicted = np.log(tier2.working_set(v, 1.0, skew, w0, w1, w2, w3, keys) + 1.0)
         gap = y - predicted
         # Spilling tasks are capped, so they only say that W is at least this large.
         return np.where(censored, np.maximum(gap, 0.0), gap)
 
     ratio = float(np.median(np.exp(y) / np.maximum(v, 1.0)))
-    start = np.array([0.1, np.clip(ratio, 1e-3, 0.9 * MAX_EXPANSION), omega2])
+    start = np.array([0.1, np.clip(ratio, 1e-3, 0.9 * MAX_EXPANSION), omega2, 0.0])
     # Fixed buffers on tiny tasks look like a huge expansion factor. The cap sends that
     # memory to omega_0; left free, it would scale with V and fake a memory cliff.
-    upper = np.array([np.inf, MAX_EXPANSION, np.inf if skew_varies else 1e-12])
+    upper = np.array([np.inf, MAX_EXPANSION, np.inf if skew_varies else 1e-12,
+                      MAX_EXPANSION if keys_free else 1e-12])
     result = least_squares(residual, start, bounds=(0.0, upper), loss="huber", f_scale=0.3)
     return result.x * scales, residual(result.x)[~censored]
 
@@ -156,18 +266,25 @@ def _fit_working_set(data: FitData, fit: ModularFit) -> None:
         rows = (data.t_k == k) & (data.t_memory > 0)
         if not rows.any():
             # Map-only stages report no execution memory: their working set is really zero.
-            th["omega0"][k] = th["omega1"][k] = th["omega2"][k] = 0.0
-            pinned["omega0"][k] = pinned["omega1"][k] = pinned["omega2"][k] = True
+            for name in ("omega0", "omega1", "omega2", "omega3"):
+                th[name][k] = 0.0
+                pinned[name][k] = True
             continue
         v, y = data.t_v_in[rows], np.log(data.t_memory[rows])
         task_skew = skew[data.t_r[rows]]
         censored = spilled_row[data.t_row[rows]]
-        if not skew_varies:
+        keys = data.x["dr"][data.t_r[rows]] / data.n[data.t_row[rows]]
+        skew_free = skew_varies and not fit.off["omega2"][k]
+        keys_free = bool(np.any(keys > 0)) and not fit.off["omega3"][k]
+        if not skew_free:
             pinned["omega2"][k] = True
             th["omega2"][k] = 0.0
+        if not keys_free:
+            pinned["omega3"][k] = True
+            th["omega3"][k] = 0.0
         omega, gaps = _fit_stage_working_set(
-            v, y, task_skew, censored, th["omega2"][k], scale0, skew_varies)
-        th["omega0"][k], th["omega1"][k], th["omega2"][k] = omega
+            v, y, task_skew, censored, th["omega2"][k], scale0, skew_free, keys, keys_free)
+        th["omega0"][k], th["omega1"][k], th["omega2"][k], th["omega3"][k] = omega
         sigma_residuals.append(gaps)
 
     if sigma_residuals:
@@ -183,11 +300,28 @@ def observed_pressure(data: FitData, th: dict) -> np.ndarray:
     fitted working set stands in for it (with the same reasoning for evicted cache).
     """
     xp = array_namespace(*th.values())
-    r, k = data.r, data.k
-    W = tier2.working_set(data.V_in, data.n, data.x["skew"][r],
-                          th["omega0"][k], th["omega1"][k], th["omega2"][k])
+    r = data.r
+    W = working_set_rows(data, th)
     C = cached_per_executor(data, th)[r]
     return xp.asarray(tier2.memory_pressure(data.x["c_e"][r], W, C, data.x["U_e"][r]))
+
+
+def working_set_rows(data: FitData, th: dict):
+    """Fitted W per stage execution, from observed V and n."""
+    r, k = data.r, data.k
+    return tier2.working_set(data.V_in, data.n, data.x["skew"][r], th["omega0"][k],
+                             th["omega1"][k], th["omega2"][k], th["omega3"][k],
+                             data.x["dr"][r])
+
+
+def regime_inputs(data: FitData, th: dict, rho=None) -> dict:
+    """The dimensionless inputs of the regime expressions, per stage execution."""
+    r = data.r
+    xp = array_namespace(*th.values())
+    rho = observed_pressure(data, th) if rho is None else rho
+    C = cached_per_executor(data, th)[r]
+    return {"rho": rho, "rho_c": C / data.x["U_e"][r], "skew": data.x["skew"][r],
+            "heap": data.x["M_e"][r] / xp.maximum(th["M_base"], 1.0)}
 
 
 def cached_per_executor(data: FitData, th: dict):
@@ -214,7 +348,12 @@ def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
     spilled = data.S > 0
     fit.diagnostics["spill_observed"] = bool(spilled.any())
 
-    if spilled.any():
+    spill_forms = fit.forms.expressions(lib.SPILL)
+    if spilled.any() and spill_forms:
+        _fit_spill_threshold(data, fit, rho, spilled)
+        log_y = np.log(data.S[spilled] / np.maximum(base[spilled], 1.0))
+        _fit_regime(data, fit, lib.SPILL, spill_forms, spilled, log_y, rho)
+    elif spilled.any():
         # Without both outcomes the threshold is not identifiable, only the amount is.
         tau_free = (~spilled).any()
         seen = np.isin(np.arange(K), data.k[spilled])
@@ -247,6 +386,11 @@ def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
         pinned["tau"] = np.array(True)
 
     observed = data.g > 0
+    gc_forms = fit.forms.expressions(lib.GC)
+    if gc_forms and observed.any():
+        g = np.clip(data.g[observed], 1e-6, 1.0 - 1e-6)
+        _fit_regime(data, fit, lib.GC, gc_forms, observed, np.log(g / (1.0 - g)), rho)
+        return
     if not observed.any():
         th["gamma0"][:] = -8.0
         pinned["gamma0"][:] = True
@@ -277,52 +421,116 @@ def _fit_spill_and_gc(data: FitData, fit: ModularFit) -> None:
         th["sigma_g"] = np.array(max(float(np.std(gaps)), SIGMA_FLOOR))
 
 
+def _fit_spill_threshold(data: FitData, fit: ModularFit, rho, spilled) -> None:
+    """tau from the zero-inflation part alone, when an expression models the amount."""
+    th = fit.params
+    if spilled.all():
+        fit.pinned["tau"] = np.array(True)
+        return
+    tau_prior = float(np.log(th["tau"]))
+
+    def residual(theta):
+        p = np.clip(tier2.spill_probability(rho, np.exp(theta[0])), 1e-9, 1.0 - 1e-9)
+        deviance = -np.where(spilled, np.log(p), np.log(1.0 - p))
+        return np.concatenate([np.sqrt(deviance), [0.1 * (theta[0] - tau_prior)]])
+
+    result = least_squares(residual, [tau_prior], bounds=(np.log(0.01), np.log(2.0)))
+    th["tau"] = np.array(float(np.exp(result.x[0])))
+
+
+def _fit_regime(data: FitData, fit: ModularFit, node: str, expressions, rows, y, rho) -> None:
+    """Constants of every retained expression, per stage, from rows in the target space.
+
+    Every form gets constants so that a single fit can serve any draw's form; only the chosen
+    form's constants are left free for NUTS. Stages without rows borrow the median constants.
+    """
+    th, pinned = fit.params, fit.pinned
+    name = f"c_{node}"
+    inputs = regime_inputs(data, th, rho)
+    chosen = int(th[f"form_{node}"])
+    stages = data.k[rows]
+    gaps = []
+    for j, expr in enumerate(expressions):
+        seen = []
+        for k in range(len(data.job.stages)):
+            mask = stages == k
+            if not mask.any():
+                continue
+            subset = {key: np.asarray(value)[rows][mask] for key, value in inputs.items()}
+            constants, residual = fit_constants(expr, subset, y[mask])
+            th[name][k, j] = constants
+            seen.append(k)
+            if j == chosen:
+                gaps.append(residual)
+                pinned[name][k, j, list(expr.constant_indices)] = False
+        if seen:
+            median = np.median(th[name][seen, j], axis=0)
+            for k in set(range(len(data.job.stages))) - set(seen):
+                th[name][k, j] = median
+    if gaps:
+        pooled = np.concatenate(gaps)
+        sigma = "sigma_S" if node == lib.SPILL else "sigma_g"
+        if pooled.size > 1:
+            th[sigma] = np.array(max(float(np.std(pooled)), SIGMA_FLOOR))
+
+
 def _bandwidths(data: FitData):
     x = data.x
     return tier3.effective_bandwidths(
-        x["B_disk"], x["B_net"], x["beta_d"], x["beta_n"], x["L_disk"], x["L_net"])
+        x["B_disk"], x["B_net"], x["beta_d"], x["beta_n"], x["L_disk"], x["L_net"],
+        x["queueing"])
 
 
 def _speed(data: FitData):
-    return tier3.compute_speed(data.x["kappa"], data.x["beta_c"], data.x["L_node"])
+    x = data.x
+    return tier3.compute_speed(x["kappa"], x["beta_c"], x["L_node"], x["queueing"])
+
+
+def task_features_rows(data: FitData, th: dict, rows=None):
+    """Per-task features of the sampled tasks (all, or a boolean subset)."""
+    rows = np.ones(data.t_k.size, dtype=bool) if rows is None else rows
+    B_disk, B_net = _bandwidths(data)
+    r_row = recompute_fraction(data, th)
+    t_r, t_row = data.t_r[rows], data.t_row[rows]
+    return tier3.task_features(
+        data.t_v_in[rows], data.t_v_sh[rows], data.t_spill[rows], data.g[t_row], r_row[t_row],
+        data.x["m"][t_r], B_disk[t_r], B_net[t_r])
 
 
 def _fit_runtime(data: FitData, fit: ModularFit) -> None:
-    """Per-task terms from task durations, then theta_0 with theta_2, theta_3 shared."""
+    """Per-task terms from task durations, then theta_0 with the coordination terms shared."""
     th = fit.params
     K = len(data.job.stages)
     B_disk, B_net = _bandwidths(data)
     speed = _speed(data)
     r_row = recompute_fraction(data, th)
-    defaults = {name: param_specs(data.job)[name].default for name in ("theta4", "theta5")}
+    specs = param_specs(data.job)
 
     for k in range(K):
         rows = data.t_k == k
         if not rows.any():
             _fit_stage_nnls(data, fit, k)
             continue
-        t_r, t_row = data.t_r[rows], data.t_row[rows]
-        features = tier3.task_features(
-            data.t_v_in[rows], data.t_v_sh[rows], data.t_spill[rows], data.g[t_row], r_row[t_row],
-            data.x["m"][t_r], B_disk[t_r], B_net[t_r])
+        t_r = data.t_r[rows]
+        features = task_features_rows(data, th, rows)
+        names = [n for n, p in tier3.TASK_PARAMS.items() if not fit.off[p][k]]
         y = data.t_duration[rows]
         design = np.column_stack([
-            features["compute"] * speed[t_r],
-            features["recompute"] * speed[t_r],
-            features["spill"],
-            features["shuffle"],
-        ])
+            features[n] * (speed[t_r] if n in tier3.SPEED_SCALED else 1.0) for n in names])
         # Weighting by 1/y turns NNLS's absolute error into relative error.
         scaled = design / y[:, None]
         norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
-        solution, _ = nnls(scaled / norm, np.ones_like(y))
-        theta1, theta_r, theta4, theta5 = solution / norm
-        # A column that was all zeros says nothing, so its default stands instead of zero.
-        th["theta1"][k] = theta1
-        th["theta_r"][k] = theta_r if np.any(design[:, 1]) else theta1
-        fit.pinned["theta_r"][k] = not data.job.stages[k].reads_cache
-        th["theta4"][k] = theta4 if np.any(design[:, 2]) else defaults["theta4"]
-        th["theta5"][k] = theta5 if np.any(design[:, 3]) else defaults["theta5"]
+        solution = nnls(scaled / norm, np.ones_like(y))[0] / norm
+        for column, name in enumerate(names):
+            param = tier3.TASK_PARAMS[name]
+            if np.any(design[:, column]):
+                th[param][k] = solution[column]
+            elif name == "recompute":
+                th[param][k] = th["theta1"][k]
+            else:
+                # A column that was all zeros says nothing, so its default stands, not zero.
+                th[param][k] = specs[param].default
+        fit.pinned["theta_r"][k] = not data.job.stages[k].reads_cache or fit.off["theta_r"][k]
 
     _fit_stage_overheads(data, fit, r_row, B_disk, B_net, speed)
 
@@ -345,28 +553,41 @@ def _fit_stage_nnls(data: FitData, fit: ModularFit, k: int) -> None:
 
 
 def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, speed) -> None:
+    """theta_0 and the straggler term per stage, with the coordination terms shared."""
     th = fit.params
     K = len(data.job.stages)
     r, k = data.r, data.k
+    stage_params = {name: th[name][k] for name in tier3.TASK_PARAMS.values()}
     terms = tier3.runtime_terms(
         data.V_in, data.V_sh, data.S, data.g, r_row, data.n, data.x["N"][r], data.x["m"][r],
-        B_disk[r], B_net[r],
-        {name: th[name][k] for name in ("theta1", "theta_r", "theta4", "theta5", "theta0")}
-        | {"theta2": 0.0, "theta3": 0.0},
-        speed[r])
-    wave_time = terms["compute"] + terms["recompute"] + terms["spill"] + terms["shuffle"]
+        B_disk[r], B_net[r], stage_params | {"theta0": 0.0}, speed[r], data.x["skew"][r])
+    wave_time = sum(terms[name] for name in tier3.TASK_PARAMS)
     y = data.T_k - wave_time
-    log_m, m = np.log(data.x["m"][r]), data.x["m"][r]
-    design = np.column_stack([np.eye(K)[k], log_m, m])
-    if np.ptp(m) < 1e-9:
-        # With one machine count, theta_2 and theta_3 cannot be told from theta_0.
-        design[:, K:] = 0.0
-    weight = 1.0 / data.T_k
-    solution = nnls(design * weight[:, None], y * weight)[0]
-    th["theta0"] = solution[:K]
-    th["theta2"], th["theta3"] = np.array(solution[K]), np.array(solution[K + 1])
+    m = data.x["m"][r]
 
-    predicted = wave_time + th["theta0"][k] + th["theta2"] * log_m + th["theta3"] * m
+    straggler = speed[r] * data.x["skew"][r] * data.V_in / data.n / (1.0 - data.g)
+    straggler_free = np.array([not fit.off["theta_skew"][i] for i in range(K)])
+    straggler_columns = np.eye(K)[k][:, straggler_free] * straggler[:, None]
+    coordination = [name for name, param in tier3.COORDINATION_PARAMS.items()
+                    if not fit.off[param]]
+    features = {"log_m": np.log(m), "m": m, "m_log_m": m * np.log(m), "m2": m * m}
+    coordination_columns = np.column_stack([features[n] for n in coordination]) \
+        if coordination else np.zeros((len(y), 0))
+    if np.ptp(m) < 1e-9:
+        # With one machine count, coordination terms cannot be told from theta_0.
+        coordination_columns = np.zeros_like(coordination_columns)
+    design = np.column_stack([np.eye(K)[k], straggler_columns, coordination_columns])
+    weight = 1.0 / data.T_k
+    scaled = design * weight[:, None]
+    norm = np.maximum(np.linalg.norm(scaled, axis=0), 1e-30)
+    solution = nnls(scaled / norm, y * weight)[0] / norm
+    th["theta0"] = solution[:K]
+    th["theta_skew"][straggler_free] = solution[K:K + straggler_free.sum()]
+    for name, value in zip(coordination, solution[K + straggler_free.sum():], strict=True):
+        th[tier3.COORDINATION_PARAMS[name]] = np.array(value)
+
+    predicted = (wave_time + th["theta0"][k] + th["theta_skew"][k] * straggler
+                 + tier3.coordination(m, th))
     fit.diagnostics["stage_log_residuals"] = np.log(data.T_k) - np.log(predicted)
     T_k = np.nan_to_num(data.stage_run_mean(data.T_k))
     T_paths = np.array([
@@ -379,8 +600,7 @@ def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
     observed = data.M_peak > 0
     if not observed.any():
         return
-    W = tier2.working_set(data.V_in, data.n, data.x["skew"][data.r],
-                          th["omega0"][data.k], th["omega1"][data.k], th["omega2"][data.k])
+    W = working_set_rows(data, th)
     largest = np.zeros(data.n_runs)
     np.maximum.at(largest, data.r, W * data.x["c_e"][data.r])
     C = cached_per_executor(data, th)
@@ -416,17 +636,11 @@ def _fit_noise(data: FitData, fit: ModularFit) -> None:
         th["sigma_V"] = np.array(max(float(np.std(gaps)), SIGMA_FLOOR))
 
     if data.t_duration.size > 2:
-        B_disk, B_net = _bandwidths(data)
         speed = _speed(data)
-        r_row = recompute_fraction(data, th)
-        t_k, t_r, t_row = data.t_k, data.t_r, data.t_row
-        features = tier3.task_features(
-            data.t_v_in, data.t_v_sh, data.t_spill, data.g[t_row], r_row[t_row],
-            data.x["m"][t_r], B_disk[t_r], B_net[t_r])
-        predicted = (th["theta1"][t_k] * speed[t_r] * features["compute"]
-                     + th["theta_r"][t_k] * speed[t_r] * features["recompute"]
-                     + th["theta4"][t_k] * features["spill"]
-                     + th["theta5"][t_k] * features["shuffle"])
+        t_k, t_r = data.t_k, data.t_r
+        features = task_features_rows(data, th)
+        stage_params = {p: th[p][t_k] for p in tier3.TASK_PARAMS.values()}
+        predicted = tier3.task_cost(features, stage_params, speed[t_r])
         gap = np.log(data.t_duration) - np.log(np.maximum(predicted, 1e-9))
         th["sigma_task"] = np.array(max(float(np.std(gap)), SIGMA_FLOOR))
 
@@ -438,11 +652,11 @@ def _fit_noise(data: FitData, fit: ModularFit) -> None:
         th["sigma_job"] = np.array(max(float(np.std(gap)), SIGMA_FLOOR))
 
 
-def model_checks(data: FitData, th: dict) -> dict:
+def model_checks(data: FitData, th: dict, forms: Forms | None = None) -> dict:
     """Stages over the MAPE limit, and theta_1 values that are physically implausible."""
     from tscm.query.forward import Posterior, run
 
-    post = Posterior.from_point(data.job, th, data.hardware)
+    post = Posterior.from_point(data.job, th, data.hardware, forms=forms)
     out = run(post, data.cfgs, n_samples=1, noise=False)
     predicted = out["T_k"][:, 0]
     observed = data.stage_run_mean(data.T_k)
@@ -469,14 +683,54 @@ def fit_interference(
     L_node: np.ndarray,
     L_net: np.ndarray,
     L_disk: np.ndarray,
+    form: str = "linear",
 ) -> dict[str, float]:
     """beta_c, beta_n, beta_d from solo/co-located calibration pairs of one configuration.
 
     Treats the slowdown of a pair as additive in the loads, which holds to first order and
-    is enough to anchor the betas. NNLS keeps them non-negative.
+    is enough to anchor the betas. NNLS keeps them non-negative. For the linear form the
+    slowdown is 1 + sum beta L; for the queueing form it is 1 / (1 - sum beta L), so
+    1 - solo / shared is linear in the loads.
     """
-    slowdown = np.asarray(shared_T) / np.asarray(solo_T) - 1.0
+    ratio = np.asarray(shared_T) / np.asarray(solo_T)
+    target = ratio - 1.0 if form == "linear" else 1.0 - 1.0 / ratio
     design = np.column_stack([L_node, L_net, L_disk])
     norm = np.maximum(np.linalg.norm(design, axis=0), 1e-30)
-    beta = nnls(design / norm, slowdown)[0] / norm
+    beta = nnls(design / norm, target)[0] / norm
     return {"beta_c": float(beta[0]), "beta_n": float(beta[1]), "beta_d": float(beta[2])}
+
+
+MIN_INTERFERENCE_PAIRS = 3
+
+
+def predicted_slowdown(betas: dict, L_node, L_net, L_disk, form: str) -> np.ndarray:
+    load = (betas["beta_c"] * np.asarray(L_node) + betas["beta_n"] * np.asarray(L_net)
+            + betas["beta_d"] * np.asarray(L_disk))
+    if form == "linear":
+        return 1.0 + load
+    return 1.0 / np.maximum(1.0 - load, tier3.MIN_SHARE)
+
+
+def select_interference(solo_T, shared_T, L_node, L_net, L_disk) -> dict:
+    """Linear or queueing slowdown, chosen on the calibration pair with the highest load.
+
+    Fitting on the lighter pairs and predicting the heaviest is the forward-chaining rule
+    applied to load. Below MIN_INTERFERENCE_PAIRS pairs the linear reference form stands.
+    """
+    solo_T, shared_T = np.asarray(solo_T, float), np.asarray(shared_T, float)
+    loads = [np.asarray(v, float) for v in (L_node, L_net, L_disk)]
+    if solo_T.size < MIN_INTERFERENCE_PAIRS:
+        return {"form": "linear", "fallback": True,
+                **fit_interference(solo_T, shared_T, *loads, form="linear")}
+    total = sum(v / max(float(np.max(v)), 1e-30) for v in loads)
+    held = total >= total.max() * (1 - 1e-9)
+    errors = {}
+    for form in ("linear", "queueing"):
+        betas = fit_interference(solo_T[~held], shared_T[~held], *(v[~held] for v in loads),
+                                 form=form)
+        predicted = solo_T[held] * predicted_slowdown(betas, *(v[held] for v in loads), form)
+        errors[form] = float(np.mean((np.log(predicted) - np.log(shared_T[held])) ** 2))
+    # Ties go to the reference form.
+    form = "queueing" if errors["queueing"] < errors["linear"] else "linear"
+    return {"form": form, "fallback": False, "held_out_error": errors,
+            **fit_interference(solo_T, shared_T, *loads, form=form)}

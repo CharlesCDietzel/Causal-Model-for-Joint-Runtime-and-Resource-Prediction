@@ -184,7 +184,7 @@ g_k = g_{\max} \, \sigma\!\left(\gamma_{0,k} + \gamma_{1} \log \rho_k + \gamma_{
 
 If discovery (see Graph learning) finds extra Tier 2 edges, each gets an additive term in log space on the child, with a sign constraint set by the domain check.
 
-The spill function h, the GC equation and the recompute fraction above are heuristic reference forms. Symbolic regression searches for replacements (see Functional-form discovery).
+The spill function h and the GC equation above are heuristic reference forms, and symbolic regression searches for replacements (see Functional-form discovery). The recompute fraction is heuristic too, but no metric observes it, so it keeps its reference form.
 
 ### Tier 3: stage runtime
 
@@ -262,7 +262,7 @@ The skeleton fixes which variables enter each node; this step chooses the functi
 | --- | --- | --- |
 | Fixed | The identities in the provenance table above | Never searched |
 | Library-selected | V_k, W_k, T_k, T_step, A_k, interference slowdown | Sparse selection over a library of mechanism terms |
-| Symbolic regression | Spill amount h, GC fraction g, cache recompute fraction | Dimension-constrained parametric symbolic regression |
+| Symbolic regression | Spill amount h, GC fraction g | Dimension-constrained parametric symbolic regression |
 
 Hardware never enters a search as a free variable. With only a few machine types available, no method can identify a functional form in B_net or c_h. Hardware enters only through the physical normalizations already in the terms, such as V/B_net, which has units of time, and through κ_h (see Cross-job transfer).
 
@@ -326,25 +326,24 @@ For each library-selected node and operator type:
 
 ### Symbolic regression for the regime functions
 
-The spill amount, GC fraction and cache recompute fraction have no published functional form, so they are searched rather than selected:
+The spill amount and GC fraction have no published functional form, so they are searched rather than selected. The cache recompute fraction has none either, but no metric observes it: it shows only inside task durations, multiplied by θ_r. It keeps its reference form until instrumentation can report recomputed partitions.
 
-- **Tool.** PySR with a parametric expression spec: one expression shared by all jobs, with at most 3 constants per job. Φ-SO's class symbolic regression (Tenachi et al.) is the alternative.
+- **Tool.** PySR 2 with a template expression spec, `f(ρ, ρ_C, skew, heap, c0[category], c1[category], c2[category])`: one expression shared by all jobs, with at most 3 constants per job and stage (the category). PySR 2 removed the parametric expression spec that version 1 used for this. Φ-SO's class symbolic regression (Tenachi et al.) is the alternative.
 - **Inputs** are dimensionless groups only: ρ_k, cache pressure C/U_storage, skew and heap ratio M_e/M_base. Every candidate expression is then unit-consistent. If dimensional inputs are added later, enable PySR's dimensional constraints.
 - **Targets.**
   - logit g_k
   - log(S_k/V_k^sh) on stages that spilled. P(S_k > 0) stays logistic in ρ, as in the zero-inflated spill model.
-  - logit of the recompute fraction
-- **Operators:** +, −, ×, ÷, log, exp and max(·, 0), with complexity capped at 15. The reference forms are seeded into the initial population.
-- **Admissibility.** Reject any candidate on the Pareto front that, over ρ ∈ [0, 10 × the largest observed ρ]:
+- **Operators:** +, −, ×, ÷, log, exp and max(·, 0), with complexity capped at 15. The reference forms, rewritten for these targets, are always added to the candidate list, so a search can replace them only by beating them.
+- **Admissibility.** Fit each candidate's constants per job and stage, then reject it if, for any of them, over ρ ∈ (0, 10 × the largest observed ρ], it:
   - is not monotone non-decreasing in ρ
   - is not finite
-  - predicts spill or recompute at ρ ≤ 1
-- **Data.** Pool task-level data from the Phase A step 2 memory-shrink runs of all jobs. These are the only training runs with ρ > 1, so they remain required.
+  - gives a spill amount that does not fall to zero as ρ → 1⁺, which would predict spill at ρ ≤ 1
+- **Data.** Pool stage executions with GC time, and those that spilled, from all jobs' runs. The Phase A step 2 memory-shrink runs are the only training runs with ρ > 1, so they remain required.
 - **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries.
 
 ### Form uncertainty
 
-Every retained form of a node is fitted in NumPyro. Their predictions are combined by Bayesian stacking (Yao et al., 2018), with weights fitted to the forward-chaining held-out log predictive density. Each Monte Carlo draw of the forward pass picks one form per node with the stacking weights. Intervals therefore widen where plausible forms disagree, typically at machine counts far beyond the profiling grid, where log m and m log m can fit equally well yet diverge.
+Every retained form of a node is fitted in NumPyro: one fit with every unit at its top form, then one per alternative form of each unit, with the other units at their top forms. That is 1 + Σ(forms − 1) fits, not one per combination. Their predictions are combined by Bayesian stacking (Yao et al., 2018), with weights fitted to the forward-chaining held-out log predictive density. Each Monte Carlo draw of the forward pass picks one form per unit with the stacking weights, and takes that unit's parameters from the fit that used its form. This is sound because the likelihood factorizes along the graph on observed parents. A unit's top form is the one with the highest stacking weight. Intervals therefore widen where plausible forms disagree, typically at machine counts far beyond the profiling grid, where log m and m log m can fit equally well yet diverge.
 
 ### Rediscovery check
 
@@ -575,7 +574,7 @@ These decisions are fixed for v1, and the sections above already reflect them. I
 | 7 | Input size for GPU training | Split into dataset size, which sets steps per epoch and total runtime, and per-step inputs (batch size, sequence length or image size), which set step time and memory. |
 | 8 | Job specification | One YAML file per job declares the entry point, job parameters p with types, data characteristics d to extract, profiling sweep values and the workload family. |
 | 9 | Chameleon environment | See below. |
-| 10 | Functional forms | Forms are shared per operator type, not per job or workload type. Library-selected nodes use sparse selection over terms with stated mechanisms, scored by forward-chaining validation. Only spill amount, GC fraction and cache recompute fraction use symbolic regression (PySR, dimensionless inputs). Up to 5 forms per node are kept and stacked. Reference forms are the fallback and the baseline. Discovery never sees test-split runs. |
+| 10 | Functional forms | Forms are shared per operator type, not per job or workload type. Library-selected nodes use sparse selection over terms with stated mechanisms, scored by forward-chaining validation. Only spill amount and GC fraction use symbolic regression (PySR, dimensionless inputs). Up to 5 forms per node are kept and stacked. Reference forms are the fallback and the baseline. Discovery never sees test-split runs. |
 
 **Example job specification:**
 
@@ -626,7 +625,7 @@ profile:
 
 The system is a Python package with a Scala Spark listener; each module maps to one section above.
 
-**Stack:** Python 3.11; Spark 3.5 (standalone cluster manager, AQE off); NumPy, SciPy (nnls, least_squares); JAX + NumPyro for joint and Bayesian fits; ArviZ for stacking weights; PySR for symbolic regression (it needs a Julia runtime, which the setup script must install); LightGBM for residuals; causal-learn for constrained PC; pandas + PyArrow for storage. Listener in Scala, emitting JSON lines per stage.
+**Stack:** Python 3.11; Spark 3.5 (standalone cluster manager, AQE off); NumPy, SciPy (nnls, least_squares); JAX + NumPyro for joint and Bayesian fits; SymPy for regime expressions; PySR 2 for symbolic regression, as the optional `symbolic` extra (it downloads a Julia runtime on first import); LightGBM for residuals; causal-learn for constrained PC; pandas + PyArrow for storage. Listener in Scala, emitting JSON lines per stage.
 
 ```
 tscm/
@@ -643,9 +642,12 @@ tscm/
   forms/
     optypes.py           # operator-type rules from stage signatures and GPU phases
     library.py           # candidate terms per node, with mechanism and anchor flags
+    catalog.py           # the selected forms per unit, shared by fitters and forward pass
+    expression.py        # regime expressions: parsing, numpy/JAX evaluation, admissibility
     select.py            # subset enumeration, forward-chaining scores, stability, fallback
-    symbolic.py          # PySR runs for regime functions, admissibility checks
-    stacking.py          # stacking weights over retained forms
+    symbolic.py          # PySR runs for regime functions, candidate checks and selection
+    gpu.py               # step-time and activation selection, stacked GPU fits
+    stacking.py          # stacking weights over retained forms, mixed draws
     rediscover.py        # rediscovery check
   mechanisms/
     tier1.py             # volume power laws, task counts

@@ -8,7 +8,7 @@ with ``fit(train)`` and ``predict(test)`` and it slots into ``evaluate``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import lightgbm as lgb
@@ -17,6 +17,8 @@ import pandas as pd
 from scipy.optimize import nnls
 
 from tscm.fit.modular import ModularFit
+from tscm.forms import library as lib
+from tscm.forms.catalog import REFERENCE, Forms
 from tscm.model import GiB, Job, Stage
 from tscm.query import forward as fwd
 from tscm.query import queries
@@ -361,8 +363,45 @@ def calibration_ok(value: float) -> bool:
 
 ABLATIONS = (
     "no_regime", "generic_functions", "whole_job", "no_tiers", "no_cross_job_priors",
-    "no_phase_a2",
+    "no_phase_a2", "reference_forms", "single_form", "forms_per_family",
 )
+
+
+def forms_for_split(
+    tables: dict[str, tuple],
+    train_runs: pd.DataFrame,
+    test_job: str | None = None,
+    group_by: str = "operator",
+    **options,
+) -> Forms:
+    """Form discovery on one split's training runs only, leaving out the test job.
+
+    ``tables`` maps job id to (job, runs, stages, tasks). Discovery must be rerun per split:
+    forms selected with the test runs in view would make extrapolation results optimistic.
+    """
+    from tscm.fit.data import build_fit_data
+    from tscm.forms.select import discover
+
+    allowed = set(train_runs["run_id"])
+    datasets = []
+    for job_id, (job, runs, stages, tasks) in tables.items():
+        if job_id == test_job:
+            continue
+        kept = runs[runs["run_id"].isin(allowed)]
+        if len(kept) >= 2:
+            datasets.append(build_fit_data(job, kept, stages, tasks))
+    return discover(datasets, group_by=group_by, **options)
+
+
+def ablate_forms(forms: Forms, kind: str, tables=None, train_runs=None, test_job=None) -> Forms:
+    """The form ablations: reference forms only, single best form, or forms per family."""
+    if kind == "reference_forms":
+        return REFERENCE
+    if kind == "single_form":
+        return forms.single()
+    if kind == "forms_per_family":
+        return forms_for_split(tables, train_runs, test_job, group_by="family")
+    raise ValueError(f"unknown form ablation {kind!r}")
 
 
 def no_regime(fit: ModularFit) -> ModularFit:
@@ -372,7 +411,11 @@ def no_regime(fit: ModularFit) -> ModularFit:
     params["theta_r"][:] = 0.0
     params["gamma1"] = np.array(0.0)
     params["gamma2"] = np.array(0.0)
-    return ModularFit(params, fit.pinned, {**fit.diagnostics, "ablation": "no_regime"})
+    # Regime expressions would keep their response, so the ablation drops them too.
+    forms = replace(fit.forms, units=tuple(
+        u for u in fit.forms.units if u.node not in (lib.GC, lib.SPILL)))
+    return ModularFit(params, fit.pinned, {**fit.diagnostics, "ablation": "no_regime"}, forms,
+                      fit.choice, fit.off)
 
 
 def without_phase_a2(runs: pd.DataFrame) -> pd.DataFrame:

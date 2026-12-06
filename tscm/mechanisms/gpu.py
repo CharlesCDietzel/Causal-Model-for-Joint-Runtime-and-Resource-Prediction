@@ -124,6 +124,8 @@ class GpuConfig:
     shard: str = "ddp"
     ckpt: bool = False
     n_load: int = 4
+    seq_len: int | None = None  # sequence length L, for the L and L^2 activation candidates
+    B_mem: float | None = None  # GPU memory bandwidth, for the optimizer-step candidate
 
     @property
     def N(self) -> int:
@@ -161,11 +163,17 @@ def sharding_divisor(shard: str, N: int, betas: tuple[float, float, float]) -> f
     return total / held[shard]
 
 
-def working_set(cfg: GpuConfig, A, G0, alpha_ckpt=0.5):
+def activation_per_sample(cfg: GpuConfig, A, a1=0.0, a2=0.0):
+    """A + a1 L + a2 L^2: the reference A plus the sequence-length library candidates."""
+    L = float(cfg.seq_len or 0)
+    return A + a1 * L + a2 * L * L
+
+
+def working_set(cfg: GpuConfig, A, G0, alpha_ckpt=0.5, a1=0.0, a2=0.0):
     """G_k = P (beta_w + beta_g + beta_o) / z + b A_k + G_0, per phase if A is an array."""
     betas = BYTES_PER_PARAMETER[cfg.precision]
     z = sharding_divisor(cfg.shard, cfg.N, betas)
-    activation = A * (alpha_ckpt if cfg.ckpt else 1.0)
+    activation = activation_per_sample(cfg, A, a1, a2) * (alpha_ckpt if cfg.ckpt else 1.0)
     return cfg.P * sum(betas) / z + cfg.b * activation + G0
 
 
@@ -173,28 +181,49 @@ def oom_probability(G, R_gpu, tau_g):
     return sigmoid((G / R_gpu - 1.0) / tau_g)
 
 
-def step_time_terms(cfg: GpuConfig, th: dict) -> dict:
-    """The compute/load bottleneck and the communication bracket of T_step, in seconds."""
+MAX_OVERLAP = 0.95
+
+
+def overlap(cfg: GpuConfig, th: dict):
+    """omega, or omega + omega_slope log2 N when the overlap-by-N candidate is selected."""
     xp = array_namespace(*th.values())
-    beta_g = BYTES_PER_PARAMETER[cfg.precision][1]
+    value = th["omega"] + th.get("omega_slope", 0.0) * np.log2(float(cfg.N))
+    return xp.clip(value, 0.0, MAX_OVERLAP)
+
+
+def step_time_terms(cfg: GpuConfig, th: dict) -> dict:
+    """The compute/load bottleneck and the communication bracket of T_step, in seconds.
+
+    Library candidates outside the reference form (ring latency, optimizer step, additive
+    loading, overlap by N) read zero-default parameters, so a reference table still works.
+    """
+    xp = array_namespace(*th.values())
+    betas = BYTES_PER_PARAMETER[cfg.precision]
+    beta_g = betas[1]
     N = float(cfg.N)
     compute = th["theta_c"] * cfg.b * cfg.phi / cfg.F_gpu * (
         1.0 + th["kappa_ckpt"] * float(cfg.ckpt))
     load = th["theta_d"] * cfg.b / cfg.n_load
     allreduce = th["theta_a"] * 2.0 * (N - 1.0) / N * cfg.P * beta_g / cfg.B_ic
-    latency = th["theta_l"] * np.log(N)
+    latency = th["theta_l"] * np.log(N) + th.get("theta_n", 0.0) * 2.0 * (N - 1.0)
+    optimizer = 0.0
+    if cfg.B_mem:
+        z = sharding_divisor(cfg.shard, cfg.N, betas)
+        optimizer = th.get("theta_o", 0.0) * cfg.P / z * betas[2] / cfg.B_mem
+    additive = th.get("busy_sum", 0.0) > 0.5
     return {
         "setup": th["theta_0"],
         "compute": compute,
         "load": load,
-        "busy": xp.maximum(compute, load),
-        "communication": (1.0 - th["omega"]) * (allreduce + latency),
+        "optimizer": optimizer,
+        "busy": (compute + load) if additive else xp.maximum(compute, load),
+        "communication": (1.0 - overlap(cfg, th)) * (allreduce + latency),
     }
 
 
 def step_time(cfg: GpuConfig, th: dict):
     terms = step_time_terms(cfg, th)
-    return terms["setup"] + terms["busy"] + terms["communication"]
+    return terms["setup"] + terms["busy"] + terms["optimizer"] + terms["communication"]
 
 
 def job_runtime(cfg: GpuConfig, th: dict):
@@ -209,12 +238,13 @@ def required_memory(G_peak: float) -> float:
     return MEMORY_MARGIN * G_peak
 
 
-def largest_batch(cfg: GpuConfig, A: float, G0: float, alpha_ckpt: float = 0.5) -> int:
+def largest_batch(cfg: GpuConfig, A: float, G0: float, alpha_ckpt: float = 0.5,
+                  a1: float = 0.0, a2: float = 0.0) -> int:
     """The largest batch fitting a fixed GPU: G_k <= R_gpu with the same 10% margin."""
     betas = BYTES_PER_PARAMETER[cfg.precision]
     z = sharding_divisor(cfg.shard, cfg.N, betas)
     state = cfg.P * sum(betas) / z
-    activation = A * (alpha_ckpt if cfg.ckpt else 1.0)
+    activation = activation_per_sample(cfg, A, a1, a2) * (alpha_ckpt if cfg.ckpt else 1.0)
     return max(int((cfg.R_gpu / MEMORY_MARGIN - state - G0) // activation), 0)
 
 
@@ -231,6 +261,13 @@ DEFAULT_GPU_PARAMS = {
     "theta_l": 1e-3,
     "theta_s": 30.0,
     "omega": 0.2,
+    # Library candidates, zero (absent) unless form discovery selects them.
+    "theta_n": 0.0,
+    "theta_o": 0.0,
+    "omega_slope": 0.0,
+    "busy_sum": 0.0,
+    "a1": 0.0,
+    "a2": 0.0,
     "kappa_ckpt": CHECKPOINT_RECOMPUTE,
     "A": 16e6,
     "G0": 1 * GiB,

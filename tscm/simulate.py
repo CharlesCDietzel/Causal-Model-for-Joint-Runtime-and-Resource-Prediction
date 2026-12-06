@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from tscm.collect.store import STAGE_COLUMNS, TASK_COLUMNS, run_row
+from tscm.forms.catalog import REFERENCE, Forms
 from tscm.mechanisms import tier3
 from tscm.model import Config, GiB, Hardware, Job, Machine, MiB, Stage, default_params
 from tscm.query.forward import Posterior, run
@@ -76,10 +77,14 @@ def simulate_runs(
     tasks_per_stage: int = 32,
     source: str = "profiling",
     phase: str = "",
+    forms: Forms = REFERENCE,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """(runs, stages, tasks) tables in the store's schema, one run per config."""
+    """(runs, stages, tasks) tables in the store's schema, one run per config.
+
+    ``forms`` lets ground truth use regime expressions instead of the reference forms.
+    """
     hardware = hardware or Hardware()
-    post = Posterior.from_point(job, params, hardware)
+    post = Posterior.from_point(job, params, hardware, forms=forms)
     rng = np.random.default_rng(seed)
     run_rows, stage_rows, task_rows = [], [], []
 
@@ -95,11 +100,14 @@ def simulate_runs(
         clock = 0.0
         for k, stage in enumerate(job.stages):
             n = float(out["n"][k])
+            queueing = float(hardware.interference == "queueing")
             speed = tier3.compute_speed(
-                hardware.kappa.get(cfg.machine.name, 1.0), hardware.beta_c, cfg.L_node)
+                hardware.kappa.get(cfg.machine.name, 1.0), hardware.beta_c, cfg.L_node, queueing)
             B_disk, B_net = tier3.effective_bandwidths(
                 cfg.machine.disk_bw, cfg.machine.net_bw, hardware.beta_d, hardware.beta_n,
-                cfg.L_disk, cfg.L_net)
+                cfg.L_disk, cfg.L_net, queueing)
+            distinct, record = cfg.d.get("distinct_keys"), cfg.d.get("mean_record_size")
+            keys = float(distinct) * float(record) / n if distinct and record else 0.0
             repeats = int(round(job.repeats(cfg.p)[k]))
             for iteration in range(repeats):
                 # Later iterations jitter around the pass; the run effect stays shared.
@@ -118,16 +126,14 @@ def simulate_runs(
                 r = float(out["r"][k])
                 memory = (float(params["omega0"][k]) + float(params["omega1"][k]) * v_in
                           * (1.0 + float(params["omega2"][k]) * cfg.d.get("skew", 0.0))
+                          + float(params["omega3"][k]) * keys
                           ) * rng.lognormal(0.0, float(params["sigma_W"]), count)
                 if out["S"][k] > 0:
                     memory = np.minimum(memory, cfg.U_e / cfg.c_e)
                 features = tier3.task_features(v_in, v_sh, spill, g, r, cfg.m, B_disk, B_net)
-                duration = (
-                    float(params["theta1"][k]) * speed * features["compute"]
-                    + float(params["theta_r"][k]) * speed * features["recompute"]
-                    + float(params["theta4"][k]) * features["spill"]
-                    + float(params["theta5"][k]) * features["shuffle"]
-                ) * rng.lognormal(0.0, float(params["sigma_task"]), count)
+                stage_params = {p: float(params[p][k]) for p in tier3.TASK_PARAMS.values()}
+                duration = tier3.task_cost(features, stage_params, speed) * rng.lognormal(
+                    0.0, float(params["sigma_task"]), count)
                 stage_rows.append({
                     "run_id": run_id,
                     "stage_signature": stage.signature,

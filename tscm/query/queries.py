@@ -55,6 +55,7 @@ def predict(
     if support is not None:
         rho = dict(zip(signatures, np.median(draws["rho"], axis=0).tolist(), strict=True))
         flags = guards.check(cfg, support, rho, applied)
+    flags += guards.check_forms(post, cfg, seed=seed)
     return Prediction(cfg, outcomes, stages, flags, draws)
 
 

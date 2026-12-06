@@ -20,6 +20,9 @@ GiB = 1024.0**3
 SPARK_RESERVED = 300 * MiB
 DEFAULT_MEMORY_FRACTION = 0.6
 MAX_LOG_S_REF = GiB  # log s is measured from 1 GiB so that a_k stays near log(V / b_k GiB)
+SAT_OFF = 1e3  # log-volume cap that never binds: the saturation term is absent
+MAX_FORMS = 5  # retained forms per node (Functional-form discovery)
+MAX_CONSTANTS = 3  # constants per job and stage in a symbolic-regression expression
 
 
 def array_namespace(*values):
@@ -52,6 +55,12 @@ class Hardware:
     beta_d: float = 0.0
     beta_n: float = 0.0
     beta_c: float = 0.0
+    # Interference slowdown form: "linear" is 1 + beta L, "queueing" is 1 / (1 - beta L).
+    interference: str = "linear"
+
+    def __post_init__(self):
+        if self.interference not in ("linear", "queueing"):
+            raise ValueError(f"unknown interference form {self.interference!r}")
 
 
 @dataclass(frozen=True)
@@ -223,10 +232,13 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         specs[f"a_{volume}"] = ParamSpec((K,), "real", 8.0, log_bytes, loc=log_bytes)
         specs[f"b_{volume}"] = ParamSpec((K,), "nonneg", 1.5, 1.0)
         specs[f"phi_{volume}"] = ParamSpec((K, Z), "real", 1.0, 0.0)
+        # Saturating candidate: log V <= sat_k + log(D r). SAT_OFF means the term is absent.
+        specs[f"sat_{volume}"] = ParamSpec((K,), "real", 8.0, SAT_OFF, loc=log_bytes)
     specs.update(
         omega0=ParamSpec((K,), "nonneg", 256 * MiB, 0.0),
         omega1=ParamSpec((K,), "nonneg", 4.0, 1.0),
         omega2=ParamSpec((K,), "nonneg", 1.0, 0.0),
+        omega3=ParamSpec((K,), "nonneg", 4.0, 0.0),
         lam=ParamSpec((K,), "nonneg", 2.0, 1.0),
         gamma0=ParamSpec((K,), "real", 3.0, -4.0, loc=-3.0),
         theta0=ParamSpec((K,), "nonneg", 10.0, 0.0),
@@ -234,6 +246,14 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         theta4=ParamSpec((K,), "nonneg", 3.0, 1.0),
         theta5=ParamSpec((K,), "nonneg", 3.0, 1.0),
         theta_r=ParamSpec((K,), "nonneg", 1e-6, 2e-8),
+        # Library terms outside the reference form; zero unless form discovery selects them.
+        theta_sort=ParamSpec((K,), "nonneg", 1e-7, 0.0),
+        theta_shl=ParamSpec((K,), "nonneg", 3.0, 0.0),
+        theta_skew=ParamSpec((K,), "nonneg", 1e-6, 0.0),
+        # Constants of symbolic-regression forms: (stage, form, constant). Index params pick
+        # the form for a draw; they are never sampled.
+        c_gc=ParamSpec((K, MAX_FORMS, MAX_CONSTANTS), "real", 3.0, 0.0),
+        c_spill=ParamSpec((K, MAX_FORMS, MAX_CONSTANTS), "real", 3.0, 0.0),
         # Shared across a job's stages (decision 3).
         tau=ParamSpec((), "nonneg", 0.3, 0.1),
         g_max=ParamSpec((), "unit", 1.0, 0.5),
@@ -241,6 +261,10 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         gamma2=ParamSpec((), "real", 2.0, 0.0),
         theta2=ParamSpec((), "nonneg", 10.0, 0.0),
         theta3=ParamSpec((), "nonneg", 1.0, 0.0),
+        theta_mlogm=ParamSpec((), "nonneg", 0.5, 0.0),
+        theta_m2=ParamSpec((), "nonneg", 0.1, 0.0),
+        form_gc=ParamSpec((), "real", 1.0, 0.0),
+        form_spill=ParamSpec((), "real", 1.0, 0.0),
         theta_drv=ParamSpec((), "nonneg", 30.0, 0.0),
         M_base=ParamSpec((), "nonneg", 2 * GiB, 512 * MiB),
         a_c=ParamSpec((), "real", 8.0, log_bytes, loc=log_bytes),
@@ -271,6 +295,8 @@ def default_params(job: Job) -> dict[str, np.ndarray]:
 def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> dict[str, np.ndarray]:
     """A Config as floats, the form the jitted forward pass and the fitters take."""
     hardware = hardware or Hardware()
+    distinct, record = cfg.d.get("distinct_keys"), cfg.d.get("mean_record_size")
+    dr = float(distinct) * float(record) if distinct and record else 0.0
     return {
         "log_s": np.log(cfg.s / MAX_LOG_S_REF),
         "m": float(cfg.m),
@@ -285,6 +311,9 @@ def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> di
         "partition_bytes": float(cfg.partition_bytes),
         "shuffle_partitions": float(cfg.shuffle_partitions),
         "skew": float(cfg.d.get("skew", 0.0)),
+        "dr": dr,
+        "log_dr": float(np.log(dr)) if dr > 0 else 0.0,
+        "queueing": float(hardware.interference == "queueing"),
         "kappa": float(hardware.kappa.get(cfg.machine.name, 1.0)),
         "beta_d": float(hardware.beta_d),
         "beta_n": float(hardware.beta_n),

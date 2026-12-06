@@ -43,7 +43,9 @@ def learn_family_prior(family: str, posteriors: Iterable[Posterior]) -> FamilyPr
         job, point = post.job, post.point()
         specs = param_specs(job)
         for name, spec in specs.items():
-            if name.startswith(("sigma_", "phi_")):
+            # Saturation caps, regime constants and form indices belong to a form, not a job
+            # family, so they get no family prior.
+            if name.startswith(("sigma_", "phi_", "sat_", "c_", "form_")):
                 continue
             value = np.asarray(point[name], dtype=float)
             if spec.per_stage:

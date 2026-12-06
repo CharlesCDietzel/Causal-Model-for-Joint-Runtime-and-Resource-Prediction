@@ -12,6 +12,8 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 
+from tscm.forms import optypes
+
 _EXPR_ID = re.compile(r"#\d+L?")
 _OBJECT_ID = re.compile(r"@[0-9a-f]{4,}\b")  # JVM identity hash, new in every application
 _PLAN_ID = re.compile(r"\[(?:plan_id|id)=\d+\]|\(\d+\)|\*\(\d+\)|\bcodegen id\s*:\s*\d+")
@@ -75,18 +77,6 @@ def assign_iterations(stages: list[tuple[int, str]]) -> dict[int, tuple[str, int
     return result
 
 
-_TYPE_PATTERNS = (
-    ("join", re.compile(r"join", re.I)),
-    ("aggregation", re.compile(r"aggregate|reducebykey|groupby|combine", re.I)),
-    ("shuffle_map", re.compile(r"exchange|shuffle|repartition|sort", re.I)),
-    ("scan", re.compile(r"scan|textfile|parquet|hadooprdd|filerdd", re.I)),
-)
-
-
 def classify_stage(scopes: Iterable[str]) -> str:
-    """Operator type for the hierarchical priors, taken from the stage's operator names."""
-    text = " ".join(scopes)
-    for name, pattern in _TYPE_PATTERNS:
-        if pattern.search(text):
-            return name
-    return "other"
+    """Operator type for form discovery and the hierarchical priors (see tscm.forms.optypes)."""
+    return optypes.classify(scopes)
