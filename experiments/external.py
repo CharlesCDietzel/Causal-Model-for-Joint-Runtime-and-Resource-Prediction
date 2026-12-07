@@ -22,9 +22,9 @@ Not fetched, and why (ARCHITECTURE.md, Evaluation plan):
   torchvision and timm vision models, which take no hardware features, so they predict
   an A100, not our V100s. The weights are pickles: load them only with
   torch.load(weights_only=True).
-- DNNPerf: no code or data was released. It needs per-operator FLOPs, tensor sizes and
-  device features, and was trained on thousands of TensorFlow 1.13 (P40) and PyTorch
-  1.5.1 (P100) configurations; a reimplementation trains on our runs alone.
+- DNNPerf: no code or data was released. It was trained on thousands of TensorFlow 1.13
+  (P40) and PyTorch 1.5.1 (P100) configurations; the reimplementation
+  (`tscm/eval/dnnperf.py`) trains on our runs alone.
 
     uv run python experiments/external.py fetch [--root results/external]
 """

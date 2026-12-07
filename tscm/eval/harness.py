@@ -1,8 +1,10 @@
 """Evaluation: the splits that each test one claim, baselines, metrics and ablations.
 
-Baselines implemented here are the ones that need nothing beyond the runs table. Bellamy,
-DNNPerf, TraPPM, GPUMemNet and QualX need their authors' models and data; wrap one in a class
-with ``fit(train)`` and ``predict(test)`` and it slots into ``evaluate``.
+Baselines implemented here are the ones that need nothing beyond the runs table. Bellamy
+(`tscm.eval.bellamy`) and DNNPerf (`tscm.eval.dnnperf`, on the GPU runs table) are
+reimplementations in their own modules; TraPPM, GPUMemNet and QualX need their authors'
+models and data. Each is a class with ``fit(train)`` and ``predict(test)``, which slots
+into ``evaluate``.
 """
 
 from __future__ import annotations
@@ -642,6 +644,20 @@ def all_baselines(corpus: pd.DataFrame | None = None) -> dict[str, Baseline]:
     from tscm.eval.bellamy import Bellamy
 
     return {**default_baselines(), "bellamy": Bellamy(corpus=corpus)}
+
+
+def gpu_baselines(graphs=None) -> dict[str, Baseline]:
+    """The GPU baselines, each predicting one column of the GPU runs table.
+
+    DNNPerf is one model per outcome: step time (T_step) and peak GPU memory (G_peak).
+    ``graphs`` maps a run's row to its training graph (default: traced from its model on
+    CPU fake tensors, `dnnperf_graph.row_graph`).
+    """
+    from tscm.eval.dnnperf import DNNPerf
+
+    extra = {} if graphs is None else {"graphs": graphs}
+    return {"dnnperf_step": DNNPerf(target="T_step", **extra),
+            "dnnperf_memory": DNNPerf(target="G_peak", **extra)}
 
 
 def report_by_family(

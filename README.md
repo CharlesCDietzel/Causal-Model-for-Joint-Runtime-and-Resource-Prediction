@@ -10,8 +10,9 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.11 is pinned in `.python-ver
 
 ```bash
 uv sync                      # core package, including python-chi and the OpenStack CLI
-uv sync --extra gpu          # adds torch for step and memory hooks
+uv sync --extra gpu          # adds torch: step and memory hooks, DNNPerf's training graphs
 uv sync --extra symbolic     # adds PySR; its first import downloads Julia (about 1.4 GB)
+uv sync --all-extras         # all of them (each uv sync removes the extras it is not given)
 uv run pytest -m "not slow"  # fast tests
 uv run pytest                # includes NUTS fits
 TSCM_PYSR=1 uv run pytest -m slow  # also runs a real PySR search
@@ -356,8 +357,11 @@ enforces this, and reports each milestone target as passed, failed or not measur
   `harness.all_baselines`, since pretraining takes minutes per algorithm). It misses the
   held-out runs of leases 2 and 3 by 30–63%: they are new contexts at larger inputs, where
   it falls back to its pretrained model. On an interpolation split it misses K-Means and the
-  aggregations by 6–9% but Sort by 23% and the join by 38%. DNNPerf (never released) needs reimplementing,
-  and TraPPM's training data is gone (its weights predict an A100). C3O is ported from its
+  aggregations by 6–9% but Sort by 23% and the join by 38%. DNNPerf (never released) is
+  reimplemented in JAX (`tscm/eval/dnnperf.py`, `harness.gpu_baselines`) on training-step
+  graphs traced from each run's model on fake tensors (`tscm/eval/dnnperf_graph.py`); it is
+  checked on synthetic outcomes only, since no GPU runs exist yet. TraPPM's training data is
+  gone (its weights predict an A100). C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
   own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
   optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no
