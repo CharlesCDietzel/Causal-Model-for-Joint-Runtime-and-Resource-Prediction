@@ -190,7 +190,7 @@ def test_gpu_baselines_are_dnnperf_per_outcome():
     from tcpp.eval import harness
 
     baselines = harness.gpu_baselines(graphs=chain_graph)
-    assert {name: b.target for name, b in baselines.items()} == {
+    assert {name: b.target for name, b in baselines.items() if name.startswith("dnnperf")} == {
         "dnnperf_step": "T_step", "dnnperf_memory": "G_peak"}
     assert baselines["dnnperf_memory"].graphs is chain_graph
     assert harness.gpu_baselines()["dnnperf_step"].graphs is dg.row_graph

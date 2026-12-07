@@ -360,8 +360,11 @@ enforces this, and reports each milestone target as passed, failed or not measur
   aggregations by 6–9% but Sort by 23% and the join by 38%. DNNPerf (never released) is
   reimplemented in JAX (`tcpp/eval/dnnperf.py`, `harness.gpu_baselines`) on training-step
   graphs traced from each run's model on fake tensors (`tcpp/eval/dnnperf_graph.py`); it is
-  checked on synthetic outcomes only, since no GPU runs exist yet. TraPPM's training data is
-  gone (its weights predict an A100). C3O is ported from its
+  checked on synthetic outcomes only, since no GPU runs exist yet. GPUMemNet is ported to
+  JAX and retrained on its public data (`tcpp/eval/gpumemnet.py`): it reaches 0.98 (MLP),
+  0.84–0.85 (CNN) and 0.85 (transformer) bin accuracy on its test split, as its repository
+  reports, and computes its features for our runs' models as its data cleaners did.
+  TraPPM's training data is gone (its weights predict an A100). C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
   own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
   optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no

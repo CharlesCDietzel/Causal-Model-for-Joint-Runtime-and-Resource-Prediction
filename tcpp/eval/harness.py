@@ -1,10 +1,10 @@
 """Evaluation: the splits that each test one claim, baselines, metrics and ablations.
 
 Baselines implemented here are the ones that need nothing beyond the runs table. Bellamy
-(`tcpp.eval.bellamy`) and DNNPerf (`tcpp.eval.dnnperf`, on the GPU runs table) are
-reimplementations in their own modules; TraPPM, GPUMemNet and QualX need their authors'
-models and data. Each is a class with ``fit(train)`` and ``predict(test)``, which slots
-into ``evaluate``.
+(`tcpp.eval.bellamy`), DNNPerf (`tcpp.eval.dnnperf`) and GPUMemNet (`tcpp.eval.gpumemnet`,
+retrained on its public data) have their own modules; the last two predict the GPU runs
+table. TraPPM and QualX need their authors' models and data. Each is a class with
+``fit(train)`` and ``predict(test)``, which slots into ``evaluate``.
 """
 
 from __future__ import annotations
@@ -646,18 +646,23 @@ def all_baselines(corpus: pd.DataFrame | None = None) -> dict[str, Baseline]:
     return {**default_baselines(), "bellamy": Bellamy(corpus=corpus)}
 
 
-def gpu_baselines(graphs=None) -> dict[str, Baseline]:
+def gpu_baselines(graphs=None, gpumemnet_root=None) -> dict[str, Baseline]:
     """The GPU baselines, each predicting one column of the GPU runs table.
 
     DNNPerf is one model per outcome: step time (T_step) and peak GPU memory (G_peak).
     ``graphs`` maps a run's row to its training graph (default: traced from its model on
-    CPU fake tensors, `dnnperf_graph.row_graph`).
+    CPU fake tensors, `dnnperf_graph.row_graph`). GPUMemNet predicts G_peak's bin and
+    trains on its public datasets (under ``gpumemnet_root``, default results/external),
+    not on the runs it is given.
     """
     from tcpp.eval.dnnperf import DNNPerf
+    from tcpp.eval.gpumemnet import GPUMemNet
 
     extra = {} if graphs is None else {"graphs": graphs}
+    memnet = {} if gpumemnet_root is None else {"root": gpumemnet_root}
     return {"dnnperf_step": DNNPerf(target="T_step", **extra),
-            "dnnperf_memory": DNNPerf(target="G_peak", **extra)}
+            "dnnperf_memory": DNNPerf(target="G_peak", **extra),
+            "gpumemnet": GPUMemNet(**memnet)}
 
 
 def report_by_family(

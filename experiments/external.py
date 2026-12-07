@@ -11,9 +11,10 @@ and refuses any whose hash differs.
   columns).
 - Bell's runs (in dos-group/bellamy-runtime-prediction): Grep, PageRank and SGD runtimes
   against node count only, Bellamy's second dataset.
-- GPUMemNet's datasets (itu-rad/GPUMemNet, Apache-2.0; also on Hugging Face, CC-BY-4.0):
-  3,000 MLP, 9,000 CNN and 5,011 Transformer training configurations of generated models
-  on one A100 (40 GB), with peak GPU memory and whether the run ran out of memory.
+- GPUMemNet's datasets (itu-rad/GPUMemNet, code Apache-2.0, data CC-BY-4.0, also on Hugging
+  Face): 3,000 MLP, 9,000 CNN and 5,011 Transformer training configurations of generated
+  models on one A100 (40 GB), with peak GPU memory and whether the run ran out of memory.
+  Its estimators are retrained on them (`tcpp/eval/gpumemnet.py`).
 
 Not fetched, and why (ARCHITECTURE.md, Evaluation plan):
 
@@ -83,6 +84,10 @@ SOURCES = (
            "78fbffaeaba9a6b5d63361ef05fd6ed381bf60563f97834adb0f4c33b0da99e6", BELLAMY[2]),
     Source(*GPUMEMNET[:2], "Datasets/MLP/mlp_data_step2.csv",
            "c095068ad3925800dbd171b93476c3120052d3e49a3b486f79aa60abbb38acaf", GPUMEMNET[2]),
+    # cnn_data1.csv in GPUMemNet's code: the CNN runs with their architecture, which its
+    # estimators train on.
+    Source(*GPUMEMNET[:2], "Datasets/CNN/cnn_data_step1.csv",
+           "1856b809c115cd314e0acfe2ff5baf5752e6f1da3d874d7c7a3ce492c59b590c", GPUMEMNET[2]),
     Source(*GPUMEMNET[:2], "Datasets/CNN/cnn_data_new_approach.csv",
            "3da214ca99692da6f6a4ae1f4346fae162ff6037e9d590284105551ce7b01e30", GPUMEMNET[2]),
     Source(*GPUMEMNET[:2], "Datasets/Transformers/transformer_data.csv",
