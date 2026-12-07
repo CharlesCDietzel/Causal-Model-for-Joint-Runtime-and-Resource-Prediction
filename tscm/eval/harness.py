@@ -8,7 +8,7 @@ with ``fit(train)`` and ``predict(test)`` and it slots into ``evaluate``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 import lightgbm as lgb
@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
+from tscm.eval import frozen
 from tscm.fit.modular import ModularFit
 from tscm.forms import library as lib
 from tscm.forms.catalog import REFERENCE, Forms
@@ -23,7 +24,9 @@ from tscm.model import GiB, Job, Stage
 from tscm.query import forward as fwd
 from tscm.query import queries
 
-COVERAGE_TARGET = (0.88, 0.92)
+# Split names, as `evaluate` and the frozen success targets use them.
+SPLITS = ("interpolation", "size", "regime", "machine_type", "cold_start_0", "cold_start_2",
+          "cold_start_4", "cold_start_8", "memory_sweep", "gpu_one_machine", "gpu_two_machines")
 FEATURES = ("s", "m", "M_e", "c_e", "e")
 
 
@@ -307,6 +310,7 @@ def predict_runs(post: fwd.Posterior, cfgs, n_samples: int = 400, seed: int = 0)
 class SplitReport:
     name: str
     scores: dict[str, dict[str, float]]
+    verdicts: list[frozen.Verdict] = field(default_factory=list)
 
 
 def evaluate(
@@ -315,22 +319,40 @@ def evaluate(
     test: pd.DataFrame,
     tscm_predict: Callable[[pd.DataFrame], dict],
     baselines: dict[str, Baseline] | None = None,
+    final: bool = False,
 ) -> SplitReport:
-    """Score the TSCM and each baseline on one split, overall."""
+    """Score the TSCM and each baseline on one split, overall and for the worst job.
+
+    ``final`` scores a split for the record: every test run must be an evaluation run
+    collected after the freeze (`frozen.check_test_runs`), and the report carries the
+    verdicts of the frozen success targets for every milestone.
+    """
+    if final:
+        frozen.check_test_runs(test)
     observed = test["T"].to_numpy(float)
     predicted = tscm_predict(test)
+    T = predicted["T"]
     scores = {"tscm": {
-        "mape": mape(predicted["T"]["p50"], observed),
-        "median_ape": median_ape(predicted["T"]["p50"], observed),
-        "coverage": coverage(predicted["T"]["lo"], predicted["T"]["hi"], observed),
+        "n": float(len(test)),
+        "mape": mape(T["p50"], observed),
+        "median_ape": median_ape(T["p50"], observed),
+        "coverage": coverage(T["lo"], T["hi"], observed),
+        "median_relative_width": float(np.median((np.asarray(T["hi"]) - np.asarray(T["lo"]))
+                                                 / np.asarray(T["p50"]))),
     }}
+    if "job_id" in test:
+        errors = np.abs(np.asarray(T["p50"]) - observed) / observed
+        scores["tscm"]["worst_job_mape"] = float(
+            pd.Series(errors, index=test.index).groupby(test["job_id"]).mean().max())
     if "M_peak" in predicted and test["M_peak"].notna().all():
         scores["tscm"]["memory_mape"] = mape(predicted["M_peak"]["p50"], test["M_peak"])
     for label, model in (baselines or default_baselines()).items():
         fitted = model.fit(train)
         scores[label] = {"mape": mape(fitted.predict(test), observed),
                          "median_ape": median_ape(fitted.predict(test), observed)}
-    return SplitReport(name, scores)
+    verdicts = ([v for milestone in sorted({t.milestone for t in frozen.TARGETS})
+                 for v in frozen.check(milestone, name, scores)] if final else [])
+    return SplitReport(name, scores, verdicts)
 
 
 def default_baselines() -> dict[str, Baseline]:
@@ -354,8 +376,9 @@ def report_by_family(
     }
 
 
-def calibration_ok(value: float) -> bool:
-    return COVERAGE_TARGET[0] <= value <= COVERAGE_TARGET[1]
+def calibration_ok(value: float, n: int) -> bool:
+    """Coverage consistent with 90% at n test runs (the frozen milestone-4 rule)."""
+    return frozen.coverage_p(value, n) >= frozen.COVERAGE_ALPHA
 
 
 # Ablations

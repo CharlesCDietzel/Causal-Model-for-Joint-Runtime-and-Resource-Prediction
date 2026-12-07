@@ -518,7 +518,7 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 **Data characteristics d** are computed once per input from a 0.1% sample: record count, mean record size, HyperLogLog distinct count of the main key, share of records held by the top 1% of keys, and fraction of zero values for numeric data.
 
-**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash their operator scopes plus the names and types of their RDDs, normalized like plans. Both hash whether the stage is its Spark job's result stage (the job's largest stage id) or a shuffle-map stage. A global sort's range-partitioner sample is a result stage that reads the whole input and writes nothing; the sort's map stage has the same plan and scopes but writes the shuffle, and took a quarter of the time. K-Means' caching pass and its iterations differ the same way. Not the call site: Spark takes it from the first frame outside Spark core, and inside MLlib which frame that is changed between runs of one K-Means program, splitting its stages. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
+**Matching stages across runs.** Spark stage ids differ between runs. Each stage gets a signature. SQL jobs hash the physical-plan operator chain (operator names and key expressions, not literal values); RDD jobs hash their operator scopes plus the names and types of their RDDs, normalized like plans. Both hash whether the stage is its Spark job's result stage (the job's largest stage id) or a shuffle-map stage. A global sort's range-partitioner sample is a result stage that reads the whole input and writes nothing; the sort's map stage has the same plan and scopes but writes the shuffle, and took a quarter of the time. K-Means' caching pass and its iterations differ the same way. Not the call site: Spark takes it from the first frame outside Spark core, and inside MLlib which frame that is changed between runs of one K-Means program, splitting its stages. Normalization also has to handle two things. A cached relation read inside another cached relation loses its lineage: PageRank caches each iteration's ranks from the last one's, so its plan otherwise prints every earlier iteration and its signature never repeats. Spark ML uids (`LogisticRegression_4bfde0df7e08`) are stripped: MLlib puts them in the names of the RDDs it caches, and they are new on every run. A signature that repeats within a job gets iteration indices 0, 1, 2 and so on. Models are keyed by job id and stage signature.
 
 **Storage.** Two Parquet tables:
 
@@ -722,13 +722,12 @@ profile:
 - GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2.
 - Overlap ω: the reference form fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Both versions are in the T_step library, so selection across the 4 GPU models decides between them.
 - Term libraries: finalize the candidate lists above once the first profiling data shows which terms are identifiable at all. Adding a term needs a stated mechanism.
-- Thresholds for form discovery (10% stability, K = 5, the fallback at 3 jobs or 20 stage instances): tune on milestone 1 data, then freeze before any test split is evaluated.
 - Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan). Sweep f_spark as well as M_e: the deployment question is still the smallest M_e, but the knee in M_e mixes the pool with user memory.
 - M_base: add an executor plugin that reports old-generation usage after collection (see Instrumentation). Until then M_base is fitted from peak heap metrics and overstates the base.
 - Slot waits before December 2026: the listener now records task launch and finish times, and ingest measures each stage's wait for earlier stages' slots from them. Events from the first two leases have no launch times, so their waits are still inferred from busy slot-time spread evenly over the earlier stage's window. Compare the two on the next two-machine lease.
 - Warm-up order: the first-wave warm-up belongs to whichever sibling runs first, which varies between runs of one join, so the per-stage θ_w averages it. A job-level warm-up paid by the first stage to run may fit better once more SQL jobs are profiled.
-- Recompute at scale, beyond these jobs: the recompute tail and the mean-unbiased task fit took K-Means' held-out recompute runs (8–16% of s_target) from 0.52–0.64× to 0.94–1.00×. Check on logistic regression, the other iterative job, before milestone 3 evaluates regime extrapolation.
-- Success thresholds: set target MAPE and interval-coverage numbers per milestone before milestone 2.
+- Recompute at scale, beyond these jobs: the recompute tail and the mean-unbiased task fit took K-Means' held-out recompute runs (8–16% of s_target) from 0.52–0.64× to 0.94–1.00×. Logistic regression cannot check it: MLlib caches its blocks at MEMORY_AND_DISK whatever the job asks, so evicted blocks are reread from disk, not recomputed. PageRank with `--storage MEMORY_ONLY` recomputes its links; run a few such runs before milestone 3 evaluates regime extrapolation.
+- SQL stage types: a SQL stage's RDD scopes are `WholeStageCodegen (n)`, `Exchange` and scans, which name no join or aggregate. So the type rule makes every SQL stage a shuffle-map stage: all of Sort's, the aggregations' and the join's stages in the store. Form discovery therefore pools them into one unit, and the join and aggregation units are empty. Typing them needs each stage's plan operators. The listener can map the SQL metrics a stage updates to plan nodes, as the Spark UI does. Fix before milestone 2's discovery run.
 
 ## Implementation plan
 
@@ -821,6 +820,28 @@ The central claim to test is that the TSCM extrapolates better than correlationa
 
 **Workloads:** Spark MLlib (K-Means, logistic regression, GBT), SQL (TPC-DS queries), graph (PageRank), Sort and Grep. GPU (v1): step-limited PyTorch DDP and FSDP training of the smaller MLPerf Training reference models (RetinaNet, DLRMv2, RGAT, on subsampled or synthetic data) plus TorchBench or Hugging Face models such as ResNet-50, BERT-base and a GPT-2-size model. Extension: Spark RAPIDS on NDS, the TPC-DS-derived benchmark in NVIDIA's spark-rapids-benchmarks repository, across several scale factors. Collect a new dataset with resource metrics, since public runtime datasets (C3O, Bell) lack them. Enel's experiment repository is a starting point for the listener.
 
+**v1 Spark jobs (`jobs/`).** The five of the Budget plan. Every input is Parquet part files, written identically on each node by a deterministic generator. Except for TPC-DS, a run at input fraction f reads the first f × 400 parts, so each fraction is a sample of the full-size input.
+
+| Job | Family | Input | Repeated stages | Cache |
+| --- | --- | --- | --- | --- |
+| K-Means | 1 | Uniform points, 32 features | max_iter (10) iterations | Features, MEMORY_ONLY: evicted partitions are recomputed |
+| Logistic regression | 1 | The same points, labeled with one of 10 bands of a feature mean | 12–14 loss evaluations for 10 L-BFGS iterations | MLlib's own blocks, MEMORY_AND_DISK: evicted blocks are reread from disk |
+| TPC-DS query 25 | 2 | dsdgen's tables at scale factor f × S, one dataset per scale factor, for an s_target at scale factor S | None | None |
+| PageRank | 2 | R-MAT edges with Graph500's parameters over 2^26 vertices | iterations (10) | Weighted links and each iteration's ranks, MEMORY_AND_DISK |
+| Sort | 4 | The points | None | None |
+
+- **Logistic regression is multinomial.** Spark's L-BFGS stops once the gradient is below 1e-8, even with tol = 0. A binary label over these features converged in 9–10 iterations, a count that changed with input size. 10 classes had not converged after 100 iterations.
+- **TPC-DS scales by scale factor, not by a prefix of pieces.** A first version took the first f × 400 pieces of one large dataset, as for the points. It failed on two counts:
+  - dsdgen writes catalog_sales in date order, so its first pieces are its first weeks. Every TPC-DS query filters on dates, so date-filtered queries read nothing at small fractions: query 40 was empty below 4% of SF 7.
+  - Two independently sampled fact tables, joined on customer and item, match in proportion to f². Query 25's three-fact join matched 0–5 rows at 1–8%.
+
+  dsdgen writes whole scale factors only (it writes nothing for SF 0.5), so f × S must be a whole number. Phase A therefore runs at SF 1, 2 and 4 for TPC-DS, and S must be at least 100 for 1% to be a fraction. Each node holds every scale factor a lease runs, about 1.7 S in all for fractions 1–100%. One SF unit of query 25's tables is about 330 MB of Parquet.
+- **Broadcast joins are disabled** in the query, PageRank and the self-join, so the plan is the same at every input size.
+- **Query 25** joins store sales, their returns and later catalog purchases, with five dimension tables; its text is dsqgen's with the qualification values (year 2000). Query 72, the usual join-heavy pick, would reshuffle its exploded inventory join about nine times without broadcasts. Query 25's three-fact join is selective: the kit's SF 1 answer set has a few rows. On the local cluster at SF 1–4, its plan had the same 22 stages at every scale factor. Its fact-table stages grew with SF; its last six stages read under 2 KB, so their time is per-stage overhead.
+- **PageRank's ranks grow more slowly than its edges.** A sample of edges reaches a growing share of the vertices: 8× the edges gave 2.3× the ranked vertices on the local cluster. So its shuffle volume is not linear in input, the case family 2 is for.
+
+The hash aggregations and the self-join of leases 2 and 3 remain in `jobs/` as development jobs.
+
 **Workload priorities.** The largest accuracy gains are expected where runtime or memory changes abruptly with scale; smooth scalers are already handled well by Ernest-style models. Gains should appear mainly in extrapolation, not interpolation. These are hypotheses for the evaluation to test.
 
 | Priority | Family | Examples | Why baselines struggle | Model features that target it | Expected gain |
@@ -864,6 +885,37 @@ Form discovery is part of training in every split: it is rerun per split on that
 - No tiers (unconstrained discovery).
 - No cross-job priors.
 - No Phase A step 2 (memory-shrink runs).
+
+**Freeze (2026-12-07).** Discovery thresholds, the test-data rule and the success targets are fixed in `tscm/eval/frozen.py`, before milestone 1's 8-node data. The plan was to tune the thresholds on milestone 1 data first. Two rules (the machine-count rule and keeping warm-up out of stage-level selection) had already been changed after looking at held-out runs, so the freeze comes now, to stop further tuning against held-out results.
+
+- **Thresholds.** Form selection:
+  - at least 3 jobs and 20 stage instances per unit
+  - 3 machine counts before terms in m are judged
+  - 10% stability over 200 bootstrap resamples
+  - at most 5 forms per unit
+  - at most 2 coordination terms
+
+  Symbolic regression: complexity at most 15, the operators listed above, and admissibility checked up to 10 × the largest observed ρ. Graph discovery: 30 jobs, α = 0.05, 70% stability over 200 resamples. Also frozen, because targets are measured against them: the M_req tolerance (5% of unlimited-memory runtime), Phase C's ±20% stopping rule and the 10× size guard. A test fails if any live value differs from the frozen one.
+- **Test data.** Only evaluation runs that start after the freeze are scored as test data; `harness.evaluate(final=True)` refuses any other run. The 37 held-out runs of leases de0a4ca6 and fa881f35 shaped the rule changes above, so they are development data.
+- **Changes.** Model code may still change, on evidence from training and development runs only. A threshold change is logged in `frozen.CHANGES` and here, with its reason. If it comes after a test split was scored, the scores before and after it are both reported.
+
+**Success targets.** Each is judged once, on test runs, at the end of its milestone. A missed target is reported, not tuned away.
+
+| Milestone | Split | Target |
+| --- | --- | --- |
+| 2 | NUTS fit | R̂ ≤ 1.01, bulk ESS ≥ 400 and at most 1% divergent draws |
+| 2 | Interpolation | Runtime MAPE ≤ 10%, and at most 2 points above the best baseline |
+| 2 | Size extrapolation | Runtime MAPE ≤ 20%; at most 0.7 × the best baseline's; no job above 35% |
+| 3 | Regime extrapolation | Runtime MAPE ≤ 25%, at most 0.5 × the best baseline's; peak-memory MAPE ≤ 15% |
+| 3 | Memory sweep | Median M_req error ≤ 25% against the bisected knee |
+| 4 | Every split | 90% interval coverage not rejected by a two-sided binomial test at α = 0.05 (with 40 runs: 80–98%); at least 20 runs |
+| 4 | Interpolation | Median 90% interval width ≤ 50% of the median prediction |
+| 5 | Machine-type transfer | Runtime MAPE ≤ 20%, with calibration only |
+| 6 | Cold start | Runtime MAPE ≤ 30% with 0 runs of the job, ≤ 15% with 4 |
+| 7 | GPU, one machine | Step-time MAPE ≤ 10%; peak GPU memory MAPE ≤ 10% |
+| 7 | GPU, two machines | Step-time MAPE ≤ 20% |
+
+The interpolation targets follow published accuracy: Ernest and C3O report 5–15%. The extrapolation ratios state the central claim as a number. The regime ratio is stricter, because that is where baselines fail most (Ernest: 127–187% on K-Means). The coverage rule replaces an 88–92% band, which a few dozen test runs cannot resolve.
 
 ## Budget plan
 

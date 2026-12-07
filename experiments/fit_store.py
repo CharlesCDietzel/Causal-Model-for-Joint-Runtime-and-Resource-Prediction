@@ -35,7 +35,10 @@ from tscm.query.forward import Posterior, run
 
 STORE = Path("results/store")
 OUT = Path("results/fit")
-ITERATION_PARAM = {"kmeans": "max_iter", "kmeans_disk": "max_iter"}
+# The job parameter that counts a repeated stage's executions. Logistic regression has none:
+# L-BFGS evaluates the loss once or more per iteration (12-14 passes for max_iter = 10), so
+# its repeated stages keep their observed mean count.
+ITERATION_PARAM = {"kmeans": "max_iter", "kmeans_disk": "max_iter", "pagerank": "iterations"}
 SAMPLES = 400
 
 

@@ -23,8 +23,10 @@ def test_profiling_cost_stops_at_the_first_run_under_target():
     assert harness.profiling_cost_to_target([5], [0.4]) == float("inf")
 
 
-def test_calibration_target():
-    assert harness.calibration_ok(0.9) and not harness.calibration_ok(0.8)
+def test_calibration_target_allows_for_the_number_of_test_runs():
+    assert harness.calibration_ok(0.9, 40) and harness.calibration_ok(0.825, 40)
+    assert not harness.calibration_ok(0.7, 40)
+    assert not harness.calibration_ok(0.9, 10)  # too few runs to judge
 
 
 @pytest.fixture(scope="module")

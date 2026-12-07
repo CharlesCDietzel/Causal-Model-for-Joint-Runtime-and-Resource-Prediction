@@ -36,7 +36,7 @@ The Scala listener builds separately; see
 | `tscm/eval/` | Splits, baselines, metrics and ablations |
 | `tscm/simulate.py` | Synthetic cluster with known parameters, for tests and the example |
 | `calibration/` | Measured Chameleon node types, one file per site; pass as `execute_batch(calibration_cache=...)` |
-| `jobs/` | Spark workloads (K-Means, Sort, hash aggregation, sort-merge join) and their synthetic-data generator |
+| `jobs/` | Spark workloads (the v1 five: K-Means, logistic regression, TPC-DS query 25, PageRank, Sort; plus the development jobs: hash aggregation and sort-merge join) and their data generators (`points.py`, `graph.py`, `tpcds_data.py`) |
 | `experiments/` | Driver scripts for Chameleon experiments; results go to `results/`, which git ignores |
 
 ## Where the code differs from ARCHITECTURE.md
@@ -207,10 +207,46 @@ stage's slots (the stages table's `wait` column) and each run's hosts and lost e
 still inferred. A local-cluster run of the join with the rebuilt listener is a test
 fixture (`tests/fixtures/join_local_cluster.jsonl`).
 
+**The five v1 Spark jobs exist (2026-12-07).** `jobs/logreg.py`, `jobs/pagerank.py` (with
+the R-MAT generator `jobs/graph.py`) and `jobs/tpcds.py` with query 25 (with
+`jobs/tpcds_data.py`, which builds the TPC-DS kit and runs dsdgen) join K-Means and Sort;
+ARCHITECTURE.md (Evaluation plan, v1 Spark jobs) explains the choices. All three new jobs
+ran on a local two-worker cluster with the listener, logistic regression and PageRank at
+four input sizes, generous and with `spark.memory.fraction` at 0.02, and query 25 at SF 1,
+2 and 4. Each was ingested and fitted with `fit_store`'s path. That turned up four
+problems, now fixed:
+
+- A binary logistic regression converged in 9–10 iterations, varying with input size, even
+  with tol = 0. The label is now multinomial (10 classes), which runs max_iter iterations.
+- MLlib names its cached blocks with a per-run uid, so no logistic-regression stage matched
+  across runs. Signatures strip it.
+- PageRank's plan printed every earlier iteration's cached ranks, so its iterations never
+  shared a signature. Signatures now cut the lineage of a cache read inside a cache. A
+  three-iteration run is a test fixture (`tests/fixtures/pagerank_local_cluster.jsonl`).
+- TPC-DS fractions first read a prefix of one dataset's pieces. dsdgen writes catalog_sales
+  in date order, so date-filtered queries read nothing at small fractions. Each fraction is
+  now its own dataset at scale factor f × S, which must be a whole number.
+
+Neither signature change alters a signature already in the store; all 243 stored plans were
+checked. The local runs show that the jobs, ingest and fit work, not how accurate the model
+is. They last 15–30 s, mostly Spark start-up, and query 25 took longer at SF 1 than at
+SF 2, twice.
+
+**Thresholds and success targets are frozen** (`tscm/eval/frozen.py`; ARCHITECTURE.md,
+Evaluation plan, Freeze). A test fails if a discovery threshold changes without a logged
+entry. Only evaluation runs started after 2026-12-07 02:15 UTC count as test data, so the 37
+held-out runs of leases 2 and 3 are development data. `harness.evaluate(final=True)`
+enforces this, and reports each milestone target as passed, failed or not measured.
+
 **Never run against real systems:**
 
 - Spark on more than two machines: the coordination terms have data at `m ∈ {1, 2}` only,
   not from Phase B's `m ∈ {2, 4, 8}` grid.
+- Logistic regression, PageRank and TPC-DS query 25 on Chameleon. The lease scripts
+  (`experiments/memory_regime.py`) know one dataset, the points: running the new jobs needs
+  their data generation and per-job input paths added, and the TPC-DS kit's build tools (gcc,
+  make, flex, bison) in the node setup. TPC-DS needs one dataset per scale factor, about
+  1.7 × s_target per node for fractions 1–100%.
 - Multi-machine GPU training and `B_ic` across machines.
 - The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
@@ -222,6 +258,16 @@ fixture (`tests/fixtures/join_local_cluster.jsonl`).
   step from batch to store rows.
 
 **Known gaps:**
+
+- Every SQL stage is typed as a shuffle-map stage: a SQL stage's RDD scopes are
+  `WholeStageCodegen (n)` and `Exchange`, which the type rule cannot read as a join or an
+  aggregation. Form discovery has pooled Sort's, the aggregations' and the join's stages into
+  one unit, and the join and aggregation units are empty. Typing them needs the listener to
+  map each stage's SQL metrics to plan nodes (ARCHITECTURE.md, Deferred to implementation).
+- Query 25's last six stages read under 2 KB at SF 1–4 (its three-fact join is selective),
+  so their volume laws rest on near-empty stages.
+- Logistic regression's repeated stages run 12–14 times for 10 iterations (L-BFGS line
+  searches), so their count is the observed mean, not a job parameter.
 
 - The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
   K-Means, failing at about 128 MiB. Other jobs may need more or less.

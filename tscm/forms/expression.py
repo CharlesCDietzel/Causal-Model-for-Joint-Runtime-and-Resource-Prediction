@@ -173,6 +173,7 @@ def fit_constants(expr: RegimeExpression, inputs: dict, y: np.ndarray,
 
 
 MONOTONE_TOLERANCE = 1e-6
+ADMISSIBLE_RANGE = 10.0  # rho is checked up to this multiple of the largest observed rho
 
 
 def admissible(expr: RegimeExpression, constants: np.ndarray, rho_max: float,
@@ -186,7 +187,7 @@ def admissible(expr: RegimeExpression, constants: np.ndarray, rho_max: float,
     at rho <= 1 whatever the amount form.
     """
     low = 1.0 + 1e-6 if requires_threshold else 1e-3
-    grid = np.linspace(low, max(10.0 * rho_max, 2.0), 400)
+    grid = np.linspace(low, max(ADMISSIBLE_RANGE * rho_max, 2.0), 400)
     inputs = {**(others or {}), "rho": grid}
     values = np.asarray(expr.node(inputs, np.broadcast_to(constants, (grid.size, len(constants)))),
                         dtype=float)

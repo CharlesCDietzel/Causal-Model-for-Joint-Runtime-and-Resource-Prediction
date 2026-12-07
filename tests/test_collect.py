@@ -121,6 +121,60 @@ def test_listener_task_times_give_hosts_and_measured_waits():
     assert len(waited) == 1 and 0 < waited["wait"].iloc[0] < waited["T_k"].iloc[0]
 
 
+def test_iterations_that_cache_from_the_last_share_signatures():
+    # jobs/pagerank.py, 3 iterations, local-cluster mode: each iteration caches its ranks
+    # from the last one's, so the plan prints every earlier iteration unless the lineage
+    # of a cache read inside a cache is cut.
+    events = store.read_events(FIXTURES / "pagerank_local_cluster.jsonl")
+    plans = [e["physical_plan"] for e in events if e["event"] == "sql"]
+    assert len(plans[-2]) > len(plans[1])  # the raw plans grow
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=4,
+                 shuffle_partitions=16)
+    _, stages, _ = store.ingest_listener(events, cfg, "r", "pagerank", "graph")
+    executions = stages.groupby("stage_signature").size()
+    assert sorted(executions[executions > 1].tolist()) == [3, 3, 3]
+    repeated = stages[stages["stage_signature"].isin(executions[executions > 1].index)]
+    assert (repeated.groupby("stage_signature")["iteration"].apply(sorted)
+            .map(lambda i: i == [0, 1, 2]).all())
+
+
+def test_ml_uids_do_not_split_signatures():
+    names = ["MapPartitionsRDD", "LogisticRegression_4bfde0df7e08: training blocks"]
+    other_run = ["MapPartitionsRDD", "LogisticRegression_0153aa1d8d00: training blocks"]
+    scopes = ["treeAggregate", "mapPartitions"]
+    assert (signatures.stage_signature(scopes, names)
+            == signatures.stage_signature(scopes, other_run))
+
+
+def test_cutting_nested_caches_keeps_their_columns_and_one_level_plans():
+    plan = "\n".join([
+        "== Physical Plan ==",
+        "* HashAggregate (5)",
+        "+- InMemoryTableScan (1)",
+        "      +- InMemoryRelation (2)",
+        "            +- InMemoryTableScan (3)",
+        "                  +- InMemoryRelation (4)",
+        "                        +- Scan parquet  (6)",
+        "",
+        "(1) InMemoryTableScan",
+        "Output [1]: [rank#2]",
+        "",
+        "(4) InMemoryRelation",
+        "Arguments: [id#1L, rank#2], CachedRDDBuilder(x,StorageLevel(disk),*(1) Project [id#1L]",
+        "+- Scan parquet [id#1L]",
+        "",
+        "(6) Scan parquet ",
+        "Output [1]: [id#1L]",
+        "",
+    ])
+    cut = signatures._cut_nested_caches(plan)
+    assert "Scan parquet" not in cut and "(6)" not in cut and "CachedRDDBuilder" not in cut
+    assert "Arguments: [id#1L, rank#2]" in cut and "InMemoryRelation (4)" in cut
+    one_level = plan.replace("InMemoryTableScan (3)", "Filter (3)").replace(
+        "InMemoryRelation (4)", "Project (4)").replace("(4) InMemoryRelation", "(4) Project")
+    assert signatures._cut_nested_caches(one_level) == one_level
+
+
 def test_slot_wait_counts_earlier_tasks_inside_the_window():
     def stage(stage_id, start, end):
         return {"stage_id": stage_id, "attempt": 0, "submission_time": start,
