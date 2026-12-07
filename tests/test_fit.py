@@ -68,6 +68,11 @@ def test_free_stage_times_remove_the_wait_for_an_earlier_sibling():
     assert free.tolist() == [5.0, 4.0]
 
 
+def test_measured_waits_replace_inferred_ones():
+    stages = timeline(("left", 0.0, 5.0), ("right", 0.0, 8.0)).assign(wait=[0.0, 3.0])
+    assert free_stage_times(stages, np.array([4.0, 6.0])).tolist() == [5.0, 5.0]
+
+
 def test_first_wave_is_the_first_n_task_ids_of_each_stage_execution():
     tasks = pd.DataFrame({"run_id": "r", "stage_signature": ["a"] * 5 + ["b"] * 2,
                           "iteration": 0, "task_id": [9, 3, 4, 7, 5, 11, 10]})

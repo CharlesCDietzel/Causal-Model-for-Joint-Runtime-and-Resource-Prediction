@@ -79,8 +79,8 @@ exceeded the 25% MAPE check in-sample (worst 74%).
 - the Spark install with its hash check
 - standalone clusters on one machine, side by side and back to back. Runs planned on two
   machines ran on one: the second node's executors could not resolve the driver's hostname
-  and died at start-up. `spark_partition_script` now sets `spark.driver.host`; no run has
-  tested the fix yet.
+  and died at start-up. `spark_partition_script` now sets `spark.driver.host`, which the
+  two-machine lease confirmed (below).
 - SSH between nodes and the firewall trust
 - network calibration with `iperf3` (2.57 GB/s; the node type is now in `calibration/chi-uc.json`)
 
@@ -178,11 +178,39 @@ reference forms below 3 jobs. Where truth terms are nearly collinear on the prof
 several forms and stacks them rather than recovering the truth. PySR's template search ran for
 real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output parses.
 
+**Spark on two machines works (lease fa881f35, 2026-12-06, 48 minutes, 1.59 SU).**
+`experiments/two_machines.py` ran 48 runs of the four scale jobs, all successful:
+- training: generous runs at 2–8% on one and two machines, and memory-shrunk runs
+  (`ρ` = 1.5 and 3) on two machines at 4%
+- held out: generous runs at 16% on each machine count, and the shrunk runs at 16% on two
+  machines
+
+Every two-machine run had executors on both hosts and read shuffle data over the network
+(2.1 GiB for Sort at 4%), and no executor was lost. A gate run went first and would have
+released the lease otherwise. The runs are in `results/store` (159 runs in all).
+
+Fitted together with lease 2's runs (`results/fit/20261206-194431`), held-out MAPE under the
+reference forms is 2.5% for the join, 7.2% for K-Means, 8.8% for Sort and 12.7% for the
+aggregation, with 2–5% training error for every job. On the new 16% held-out runs on two
+machines, predicted over observed is 1.00–1.04 for the join and 0.94–1.14 for the
+aggregation, including the memory-shrunk runs. K-Means (0.86–0.92) and Sort (0.85–0.91)
+are underpredicted. Sort is also 9% low at 16% on one machine.
+
+Discovery kept the reference coordination and remote-shuffle forms: terms in m are now
+judged only once 3 jobs have runs on 3 machine counts. A first run that judged them from
+one and two machines dropped both, and underpredicted Sort on two machines by about 20%.
+
+The listener now also records each task's launch and finish times and host, and executor
+added and removed events. Ingest uses them to measure each stage's wait for an earlier
+stage's slots (the stages table's `wait` column) and each run's hosts and lost executors
+(`hosts`, `executors_lost`). Events from earlier leases lack them, so their waits are
+still inferred. A local-cluster run of the join with the rebuilt listener is a test
+fixture (`tests/fixtures/join_local_cluster.jsonl`).
+
 **Never run against real systems:**
 
-- Spark on more than one machine: every Chameleon run ran on one, so `θ_2`, `θ_3`, the
-  network terms and the coordination terms have no real data from Phase B's `m ∈ {2, 4, 8}`
-  grid.
+- Spark on more than two machines: the coordination terms have data at `m ∈ {1, 2}` only,
+  not from Phase B's `m ∈ {2, 4, 8}` grid.
 - Multi-machine GPU training and `B_ic` across machines.
 - The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
@@ -204,12 +232,16 @@ real (PySR 2.7.3) on a toy spill problem and on simulated GC data; its output pa
   heap-only forms that do are unstable.
 - The aggregation's deepest-spill held-out runs are overpredicted by 25–41%; its spill cost
   `θ_4` comes from 2.8 GB runs whose spill stayed in the page cache.
-- A stage's wait for an earlier sibling's slots is inferred, not measured: the listener does
-  not record task launch and finish times.
+- A stage's wait for an earlier sibling's slots is inferred, not measured, for the first two
+  leases' runs; the listener records the task times needed from now on.
 - Warm-up belongs to whichever of a join's scans runs first, which varies between runs, so
   the per-stage warm-up term only averages it.
 - Coordination and remote-shuffle forms are the reference forms until 3 jobs have runs on
-  more than one machine count; no Spark run has yet.
+  3 machine counts; Spark has run on 1 and 2 machines only.
+- K-Means and Sort are underpredicted by 8–15% on two machines at 8–16% of `s_target`, and
+  Sort by 9% at 16% on one machine.
+- Spill selection is unstable once two-machine runs are included (top form in 25% of
+  resamples).
 - `s` is bytes on disk, and the experiment measures the input file size with `stat` from the
   next lease on. Lease 2's size (332.05 MiB per file) was inferred from Sort's scans.
 - NUTS takes about 5 minutes for 13 runs on 16 cores, not the design's "seconds to a minute".

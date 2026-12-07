@@ -108,6 +108,31 @@ def test_result_and_shuffle_map_stages_get_different_signatures():
     assert stages["iteration"].tolist() == [0, 0, 1]
 
 
+def test_listener_task_times_give_hosts_and_measured_waits():
+    # Spark 3.5.1 in local-cluster mode (two executors), joining two parts: the join's
+    # scans are submitted together, and the second waits for the first's slots.
+    events = store.read_events(FIXTURES / "join_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=2, shuffle_partitions=8)
+    runs, stages, tasks = store.ingest_listener(events, cfg, "r", "join", "sql")
+    assert runs["hosts"].iloc[0] == 1 and runs["executors_lost"].iloc[0] == 0
+    assert tasks["launch_time"].notna().all() and tasks["host"].notna().all()
+    assert (tasks["finish_time"] >= tasks["launch_time"]).all()
+    waited = stages[stages["wait"] > 0]
+    assert len(waited) == 1 and 0 < waited["wait"].iloc[0] < waited["T_k"].iloc[0]
+
+
+def test_slot_wait_counts_earlier_tasks_inside_the_window():
+    def stage(stage_id, start, end):
+        return {"stage_id": stage_id, "attempt": 0, "submission_time": start,
+                "completion_time": end}
+    tasks = {(0, 0): [{"launch_time": 0, "finish_time": 4000}] * 2,
+             (1, 0): [{"launch_time": 4000, "finish_time": 6000}] * 2}
+    waits = store.slot_waits([stage(0, 0, 4000), stage(1, 0, 6000)], tasks, slots=2)
+    assert waits == {0: 0.0, 1: 4.0}
+    old = {(0, 0): [{}], (1, 0): [{}]}  # listener output without launch times
+    assert np.isnan(store.slot_waits([stage(0, 0, 4000), stage(1, 0, 6000)], old, 2)[1])
+
+
 def test_failed_attempts_are_dropped():
     _, stages, _ = store.ingest_listener(minimal_events(failed=True), config(), "r", "j", "f")
     assert stages.empty

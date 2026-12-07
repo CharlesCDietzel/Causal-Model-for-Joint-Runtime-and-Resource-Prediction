@@ -22,16 +22,16 @@ RUN_COLUMNS = (
     "rate", "e", "c_e", "M_e", "f_spark", "partition_bytes", "file_bytes", "shuffle_partitions",
     "start_time", "end_time", "T", "M_peak", "cluster_load", "lease_id", "node_partition",
     "sharing_mode", "co_runners", "co_runner_shuffle_rate", "co_runner_disk_rate",
-    "L_node", "L_net", "L_disk", "node_seconds", "source", "phase",
+    "L_node", "L_net", "L_disk", "node_seconds", "source", "phase", "hosts", "executors_lost",
 )
 STAGE_COLUMNS = (
     "run_id", "stage_signature", "iteration", "parent_signatures", "stage_type", "reads_cache",
     "submission_time", "V_read", "V_shuffle_read", "V_in", "V_sh", "V_out", "remote_shuffle_bytes",
-    "n", "S_memory", "S", "g", "compute_time", "W_p95", "T_k", "C", "cpu_util",
+    "n", "S_memory", "S", "g", "compute_time", "W_p95", "T_k", "C", "cpu_util", "wait",
 )
 TASK_COLUMNS = (
     "run_id", "stage_signature", "iteration", "task_id", "duration", "gc_time", "cpu_time",
-    "peak_execution_memory", "v_in", "v_sh", "spill",
+    "peak_execution_memory", "v_in", "v_sh", "spill", "launch_time", "finish_time", "host",
 )
 TABLES = {"runs": RUN_COLUMNS, "stages": STAGE_COLUMNS, "tasks": TASK_COLUMNS}
 # Values of the runs table's source column. Evaluation runs are held-out tests: they are
@@ -148,6 +148,8 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "node_seconds": np.nan,
         "source": PROFILING,
         "phase": "",
+        "hosts": np.nan,  # hosts whose executors ran tasks, when the events say
+        "executors_lost": np.nan,
         **{f"p_{k}": v for k, v in cfg.p.items()},
         **{f"d_{k}": v for k, v in cfg.d.items()},
     }
@@ -158,6 +160,46 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
 def read_events(path: Path) -> list[dict]:
     with open(path) as handle:
         return [json.loads(line) for line in handle if line.strip()]
+
+
+def executor_fields(events: list[dict], end: float) -> dict:
+    """Hosts that ran tasks, and executors removed before the application ended.
+
+    Listener output from before task hosts were recorded leaves both unknown (NaN).
+    """
+    hosts = {e["host"] for e in events if e["event"] == "task" and e.get("host")}
+    if not hosts:
+        return {}
+    lost = [e for e in events if e["event"] == "executor_removed" and e["time"] / 1000.0 < end]
+    return {"hosts": float(len(hosts)), "executors_lost": float(len(lost))}
+
+
+def slot_waits(stages: list[dict], tasks: dict, slots: int) -> dict[int, float]:
+    """Per stage, the busy slot-seconds over N of earlier-submitted stages inside its window.
+
+    Stages submitted together (a join's scans) share the slots, and under FIFO the later
+    one runs only in the slots the earlier ones leave; this is the time it waited. NaN
+    when a task in the comparison has no launch time (listener output from before it
+    recorded one), so the fit falls back to inferring the wait.
+    """
+    def intervals(event):
+        rows = tasks.get((event["stage_id"], event["attempt"]), [])
+        return [(t.get("launch_time"), t.get("finish_time")) for t in rows]
+
+    waits = {}
+    for i, later in enumerate(stages):
+        start, end = later["submission_time"], later["completion_time"]
+        busy = 0.0
+        for earlier in stages[:i]:
+            if earlier["completion_time"] <= start:
+                continue
+            for launch, finish in intervals(earlier):
+                if launch is None or finish is None or finish <= 0:
+                    busy = np.nan
+                    break
+                busy += max(min(finish, end) - max(launch, start), 0.0)
+        waits[later["stage_id"]] = busy / 1000.0 / slots
+    return waits
 
 
 def ingest_listener(
@@ -209,6 +251,7 @@ def ingest_listener(
             key = (event["stage_id"], event["stage_attempt"])
             tasks_by_stage.setdefault(key, []).append(event)
 
+    waits = slot_waits(ordered, tasks_by_stage, cfg.N)
     stage_rows, task_rows = [], []
     peak_memory = 0.0
     for event in ordered:
@@ -249,6 +292,7 @@ def ingest_listener(
             "T_k": window,
             "C": float(event.get("storage_memory_max", 0.0)),
             "cpu_util": min(cpu_seconds / (window * cfg.N), 1.0),
+            "wait": waits[stage_id],
         })
         peak_memory = max(peak_memory, float(event.get("executor_peak_memory", 0.0)))
         for task in tasks:
@@ -265,13 +309,16 @@ def ingest_listener(
                               + task["shuffle_remote_bytes"]),
                 "v_sh": float(task["shuffle_write_bytes"]),
                 "spill": float(task["disk_bytes_spilled"]),
+                "launch_time": task.get("launch_time", np.nan) / 1000.0,
+                "finish_time": task.get("finish_time", np.nan) / 1000.0,
+                "host": task.get("host"),
             })
 
     span = [e for e in events if e["event"] in ("app_start", "app_end")]
     start = min((e["time"] for e in span), default=float("nan")) / 1000.0
     end = max((e["time"] for e in span), default=float("nan")) / 1000.0
     measured = dict(start_time=start, end_time=end, T=end - start, M_peak=peak_memory,
-                    node_seconds=(end - start) * cfg.m)
+                    node_seconds=(end - start) * cfg.m, **executor_fields(events, end))
     run = run_row(cfg, run_id, job_id, family, **{**measured, **run_fields})
     return (
         pd.DataFrame([run]),

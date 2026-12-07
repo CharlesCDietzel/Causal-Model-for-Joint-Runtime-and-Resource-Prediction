@@ -265,12 +265,14 @@ def test_terms_in_m_keep_their_reference_status_without_machine_counts():
     assert len(candidates) == len(library.candidates()) // 2
 
 
-def test_discovery_on_one_machine_count_falls_back_for_coordination(family):
-    one_machine = [build_fit_data(d.job, *simulate_runs(
-        d.job, example_params(d.job), family_configs()[:5], seed=40 + i)) for i, d in
+def test_discovery_on_two_machine_counts_falls_back_for_coordination(family):
+    # Holding out m = 2 leaves one-machine runs, which cannot fit any term in m.
+    two_counts = [c for c in family_configs() if c.m <= 2]
+    few = [build_fit_data(d.job, *simulate_runs(
+        d.job, example_params(d.job), two_counts, seed=40 + i)) for i, d in
         enumerate(family[:3])]
-    assert select.machine_jobs(one_machine) == 0 and select.machine_jobs(family) == 4
-    forms = select.discover(one_machine, bootstrap=5, regime=False)
+    assert select.machine_jobs(few) == 0 and select.machine_jobs(family) == 4
+    forms = select.discover(few, bootstrap=5, regime=False)
     unit = forms.unit(lib.COORDINATION)
     assert unit.fallback and "machine count" in unit.reason
     for op_type in ("scan", "iteration_body", "aggregation"):

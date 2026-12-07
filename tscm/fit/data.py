@@ -84,10 +84,13 @@ def free_stage_times(stages: pd.DataFrame, busy: np.ndarray) -> np.ndarray:
     Stages submitted together (a join's two scans) overlap, and under FIFO the later one
     gets only the slots the earlier one leaves. Its window then holds the earlier stage's
     work too, which the stage runtime equation does not model: Job.makespan adds it back.
-    The wait is the earlier stage's busy slot-time during the overlap, taken as spread
-    evenly over its window.
+    The wait is the earlier stages' busy slot-time during the overlap: measured from task
+    launch and finish times where the listener recorded them (the ``wait`` column), and
+    otherwise taken as each earlier stage's busy time spread evenly over its window.
     """
     T_k = stages["T_k"].to_numpy(dtype=float)
+    measured = (stages["wait"].to_numpy(dtype=float) if "wait" in stages
+                else np.full(T_k.shape, np.nan))
     free = T_k.copy()
     start = stages["submission_time"].to_numpy(dtype=float)
     end = start + T_k
@@ -98,6 +101,8 @@ def free_stage_times(stages: pd.DataFrame, busy: np.ndarray) -> np.ndarray:
                 overlap = min(end[earlier], end[later]) - start[later]
                 if overlap > ORDER_TOLERANCE:
                     free[later] -= busy[earlier] * overlap / max(T_k[earlier], 1e-9)
+    known = np.isfinite(measured)
+    free[known] = T_k[known] - measured[known]
     return np.maximum(free, MIN_FREE_SHARE * T_k)
 
 

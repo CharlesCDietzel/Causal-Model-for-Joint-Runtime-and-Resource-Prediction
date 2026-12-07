@@ -176,5 +176,5 @@ def simulate_runs(
     return (
         pd.DataFrame(run_rows),
         pd.DataFrame(stage_rows, columns=list(STAGE_COLUMNS)),
-        pd.concat(task_rows, ignore_index=True)[list(TASK_COLUMNS)],
+        pd.concat(task_rows, ignore_index=True).reindex(columns=list(TASK_COLUMNS)),
     )

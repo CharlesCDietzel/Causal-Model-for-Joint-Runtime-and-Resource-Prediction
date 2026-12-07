@@ -31,6 +31,11 @@ from tscm.mechanisms import tier3
 from tscm.model import MAX_FORMS
 
 MIN_JOBS = 3
+# Machine counts a job needs before its runs can judge terms in m: the machine fold holds
+# out the largest count, and fitting a term in m needs two counts left. With m in {1, 2}
+# the fold leaves one-machine runs only, where remote shuffle is zero and every
+# coordination term is constant, so forward chaining always prefers dropping them.
+MIN_MACHINE_COUNTS = 3
 MIN_INSTANCES = 20
 STABILITY = 0.10
 BOOTSTRAP = 200
@@ -383,8 +388,8 @@ def op_types(datasets: Sequence[FitData], forms: Forms) -> list[str]:
 
 
 def machine_jobs(datasets: Sequence[FitData]) -> int:
-    """Jobs whose runs span more than one machine count."""
-    return sum(bool(np.ptp(d.x["m"]) > 0) for d in datasets)
+    """Jobs whose runs span at least MIN_MACHINE_COUNTS machine counts."""
+    return sum(np.unique(d.x["m"]).size >= MIN_MACHINE_COUNTS for d in datasets)
 
 
 def _instances(datasets, forms, op_type) -> int:
@@ -411,7 +416,7 @@ def discover(
     base = {d.job.job_id: fit_modular(d) for d in datasets}
     by_id = {d.job.job_id: d for d in datasets}
     total = sum(d.r.size for d in datasets)
-    # Terms in m need jobs profiled on several machine counts; until MIN_JOBS have been,
+    # Terms in m need jobs profiled on 3 machine counts or more; until MIN_JOBS have been,
     # they keep their reference form rather than being dropped for lack of evidence.
     machines = machine_jobs(datasets) >= MIN_JOBS
 
@@ -426,8 +431,8 @@ def discover(
         coordination = Unit(
             lib.COORDINATION, JOB_LEVEL, (_term_form(lib.COORDINATION_LIBRARY.reference),),
             fallback=True, instances=total, jobs=len(datasets),
-            reason=f"{machine_jobs(datasets)} job(s) ran on more than one machine count; "
-                   f"terms in m need {MIN_JOBS}")
+            reason=f"{machine_jobs(datasets)} job(s) ran on {MIN_MACHINE_COUNTS} or more "
+                   f"machine counts; terms in m need {MIN_JOBS}")
     units = [coordination]
     with_coordination = Forms(units=(coordination,), group_by=group_by)
     refit = {d.job.job_id: fit_modular(d, with_coordination) for d in datasets}

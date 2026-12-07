@@ -56,6 +56,23 @@ class TscmListener(conf: SparkConf) extends SparkListener {
     writer = None
   }
 
+  override def onExecutorAdded(event: SparkListenerExecutorAdded): Unit = {
+    emit(Json.obj(
+      "event" -> "executor_added",
+      "time" -> event.time,
+      "executor_id" -> event.executorId,
+      "host" -> event.executorInfo.executorHost,
+      "cores" -> event.executorInfo.totalCores))
+  }
+
+  override def onExecutorRemoved(event: SparkListenerExecutorRemoved): Unit = {
+    emit(Json.obj(
+      "event" -> "executor_removed",
+      "time" -> event.time,
+      "executor_id" -> event.executorId,
+      "reason" -> event.reason))
+  }
+
   override def onJobStart(event: SparkListenerJobStart): Unit = {
     val sqlId = Option(event.properties)
       .flatMap(p => Option(p.getProperty("spark.sql.execution.id")))
@@ -112,7 +129,13 @@ class TscmListener(conf: SparkConf) extends SparkListener {
         "stage_attempt" -> event.stageAttemptId,
         "task_id" -> event.taskInfo.taskId,
         "executor_id" -> event.taskInfo.executorId,
+        "host" -> event.taskInfo.host,
+        "locality" -> event.taskInfo.taskLocality.toString,
         "successful" -> event.taskInfo.successful,
+        // Wall-clock launch and finish: a stage's wait for another's slots is measured
+        // from these rather than inferred from run times.
+        "launch_time" -> event.taskInfo.launchTime,
+        "finish_time" -> event.taskInfo.finishTime,
         "duration_ms" -> event.taskInfo.duration,
         "executor_run_time_ms" -> metrics.executorRunTime,
         "executor_cpu_time_ns" -> metrics.executorCpuTime,

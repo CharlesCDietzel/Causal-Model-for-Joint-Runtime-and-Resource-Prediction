@@ -282,11 +282,15 @@ def set_memory(p: Planned, out: Path, machine: Machine, generous: int, skew: dic
                          f"{MIN_TASK_PAGES} pages, where sorters fail instead of spilling")
 
 
-def run_wave(cluster, wave: list[Planned], out: Path,
-             generous: int) -> list[chameleon.RunRecord]:
+def batch_plan(wave: list[Planned]) -> BatchPlan:
     requests = [RunRequest(p.run_id, JOBS[p.job].job_id, p.m, p.hours_p75, NODE_TYPE,
                            phase=p.phase, evaluation=p.evaluation) for p in wave]
-    plan = BatchPlan(NODE_TYPE, NODES, chameleon.CPU_RATE, pack(requests, NODES))
+    return BatchPlan(NODE_TYPE, NODES, chameleon.CPU_RATE, pack(requests, NODES))
+
+
+def run_wave(cluster, wave: list[Planned], out: Path,
+             generous: int) -> list[chameleon.RunRecord]:
+    plan = batch_plan(wave)
     by_id = {p.run_id: p for p in wave}
     worker_mib = worker_memory_mib(wave, generous)
 
@@ -319,13 +323,19 @@ def skew_script(path: str) -> str:
     return f"cd ~/tscm && .venv/bin/python -c {shlex.quote(code)}"
 
 
-def run(args) -> None:
+def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
+        hours: float = LEASE_HOURS, gate=None) -> None:
+    """Lease, prepare, run ``plan()``'s waves in order, release.
+
+    ``gate(out, wave_records)``, if given, runs after each wave and returns a reason to
+    stop the remaining waves, or None to go on.
+    """
     started = time.time()
     cluster = chameleon.provision(
-        "tscm-memregime", NODE_TYPE, NODES, LEASE_HOURS, key_name=args.key_name,
+        name, NODE_TYPE, NODES, hours, key_name=args.key_name,
         key_file=str(Path(args.key_file).expanduser()), floating_ip=args.floating_ip,
         rate=chameleon.CPU_RATE)
-    out = RESULTS / cluster.lease_id
+    out = results / cluster.lease_id
     out.mkdir(parents=True, exist_ok=True)
     print(f"lease {cluster.lease_id}: hosts {cluster.hosts}", flush=True)
     planned: list[Planned] = []
@@ -349,7 +359,7 @@ def run(args) -> None:
         generous = extra["generous_mib"] = generous_mib(machine)
         if generous < 4 * 1024:
             raise RuntimeError(f"{machine.memory / GiB:.0f} GiB per node is too little")
-        largest = max(p.files for wave in waves() for p in wave)
+        largest = max(p.files for wave in plan() for p in wave)
         need = largest * PART_BYTES * 1.2
         for result in cluster.run_all("df --output=avail -B1 $HOME | tail -1"):
             if int(result.stdout) < need:
@@ -366,7 +376,7 @@ def run(args) -> None:
         print(f"data ready after {(time.time() - started) / 60:.0f} min; skew {skew}",
               flush=True)
         measured: dict = {}
-        for number, wave in enumerate(waves(), 1):
+        for number, wave in enumerate(plan(), 1):
             for p in [p for p in wave if p.rho is not None]:
                 try:
                     set_memory(p, out, machine, generous, skew, measured)
@@ -382,6 +392,11 @@ def run(args) -> None:
             for record in done:
                 print(f"wave {number} {record.run_id}: rc={record.returncode} "
                       f"{record.end_time - record.start_time:.0f}s {record.note}", flush=True)
+            stop = gate(out, done) if gate else None
+            if stop:
+                extra["stopped"] = stop
+                print(f"stopping after wave {number}: {stop}", flush=True)
+                break
     finally:
         su = cluster.release()
         extra["su"] = su
@@ -505,11 +520,16 @@ _GRANT = re.compile(r"Granted executor ID \S+/(\d+) on hostPort ([^\s:]+):")
 
 
 def task_hosts(run_dir: Path) -> set[str]:
-    """Hosts whose executors ran at least one task, from the driver log's executor grants.
+    """Hosts whose executors ran at least one task.
 
-    Until spark.driver.host was set, executors on every host but the driver's failed to
-    resolve the driver and died, so runs planned on two machines ran on one.
+    From the task events where the listener records hosts, else from the driver log's
+    executor grants. Until spark.driver.host was set, executors on every host but the
+    driver's failed to resolve the driver and died, so runs planned on two machines ran
+    on one.
     """
+    recorded = {e["host"] for e in _task_events(run_dir) if e.get("host")}
+    if recorded:
+        return recorded
     log = run_dir / "driver.log"
     granted = dict(_GRANT.findall(log.read_text(errors="replace"))) if log.exists() else {}
     return {granted[e["executor_id"]] for e in _task_events(run_dir)
