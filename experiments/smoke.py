@@ -192,6 +192,11 @@ def size(args) -> None:
     table = pd.DataFrame(rows)
     with pd.option_context("display.float_format", "{:.3g}".format, "display.width", 200):
         print(table.to_string(index=False))
+        # Whether the idle probes are cheap enough at generous memory, or a second batch
+        # should run without them.
+        probes = ["run_id", "M_base_mib", "M_jvm_mib", "probes_idle", "probe_pause_max_ms",
+                  "probe_pause_share"]
+        print(ok[[c for c in probes if c in ok]].to_string(index=False))
     table.to_csv(out / "sizing.csv", index=False)
 
 

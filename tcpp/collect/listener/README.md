@@ -9,9 +9,11 @@ Build for Scala 2.12 and Spark 3.5:
 sbt package
 # or, without sbt, with the Scala compiler Spark ships for spark-shell:
 SPARK_HOME=/path/to/spark-3.5.1 ./build.sh
-# pyspark's package is a Spark distribution too; build with JDK 17, which Spark 3.5 runs on:
-SPARK_HOME=.venv/lib/python3.11/site-packages/pyspark JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
-  tcpp/collect/listener/build.sh
+# pyspark's package is a Spark distribution too. Build against the cluster's version (3.5.1;
+# the plugin uses Spark internals), with JDK 17, which Spark 3.5 runs on:
+uv venv /tmp/spark351 --python 3.11 && uv pip install --python /tmp/spark351/bin/python pyspark==3.5.1
+SPARK_HOME=/tmp/spark351/lib/python3.11/site-packages/pyspark \
+  JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 tcpp/collect/listener/build.sh
 ```
 
 Besides stages, tasks, jobs and SQL plans, it writes `executor_memory` (each executor's

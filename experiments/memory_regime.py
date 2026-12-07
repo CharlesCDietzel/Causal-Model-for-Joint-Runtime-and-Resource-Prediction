@@ -91,6 +91,11 @@ GC_LOG = "-Xlog:gc:file=gc.log"  # in each executor's work directory, fetched wi
 # no task. Generous runs rarely collect the whole heap on their own, so without idle
 # probes they would measure no M_base. A probe is a pause the next stage can run into.
 GC_PROBE = "idle"
+# After a full collection G1 returns free heap to the OS, and the next stage pays to take
+# it back: on a local cluster an idle probe cut an executor's committed heap from 1406 to
+# 508 MiB, regrown to 1262 within 2 s. With idle probes that would happen at every idle
+# spell, and RSS, which M_peak reads, would drop with it. So the heap never shrinks.
+NO_SHRINK = "-XX:MaxHeapFreeRatio=100"
 MIN_EXECUTOR_MIB = 450  # Spark refuses executors below 1.5 x its 300 MiB reserve
 TIMEOUT_FACTOR = 3.0
 EXECUTOR, FRACTION = "executor", "fraction"  # what a shrunk run shrinks
@@ -376,7 +381,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "--conf", f"spark.driver.memory={DRIVER_MIB}m",
         "--conf", f"spark.buffer.pageSize={PAGE_SIZE}",
         "--conf", f"spark.sql.shuffle.partitions={SHUFFLE_PARTITIONS}",
-        "--conf", f"spark.executor.extraJavaOptions={GC_LOG}",
+        "--conf", f"spark.executor.extraJavaOptions={GC_LOG} {NO_SHRINK}",
         "--conf", f"spark.tcpp.gcProbe={GC_PROBE}",
         "--conf", f"spark.tcpp.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
@@ -764,9 +769,30 @@ def _log_counts(path: Path) -> dict:
     }
 
 
-def _task_events(run_dir: Path) -> list[dict]:
+def _events(run_dir: Path) -> list[dict]:
     paths = sorted((run_dir / "events").glob("*.jsonl"))
-    return [e for e in store.read_events(paths[0]) if e["event"] == "task"] if paths else []
+    return store.read_events(paths[0]) if paths else []
+
+
+def _task_events(run_dir: Path) -> list[dict]:
+    return [e for e in _events(run_dir) if e["event"] == "task"]
+
+
+def probe_fields(events: list[dict], T: float) -> dict:
+    """What the plugin's forced collections cost a run (`GC_PROBE`).
+
+    The idle probes, the longest pause of any probe, and the largest share of T one
+    executor spent paused in probes. A pause only delays the job when a stage starts
+    during it, so the share is an upper bound on the slowdown.
+    """
+    gc = store.gc_rows(events, "")
+    gc = gc[(gc["probe"] != "") & (gc["executor_id"] != "driver")]
+    if gc.empty:
+        return {"probes_idle": 0, "probe_pause_max_ms": np.nan, "probe_pause_share": np.nan}
+    paused = gc.groupby("executor_id")["duration"].sum().max()
+    return {"probes_idle": int((gc["probe"] == "idle").sum()),
+            "probe_pause_max_ms": 1000.0 * float(gc["duration"].max()),
+            "probe_pause_share": float(paused / T) if T > 0 else np.nan}
 
 
 _GC_PAUSE = re.compile(r"(\d+)([KMG])->(\d+)([KMG])\(\d+[KMG]\)")
@@ -818,7 +844,8 @@ def summarize(out: Path) -> pd.DataFrame:
                   if record else None)
         if tables is not None:
             runs, stages, tasks = tables
-            events = _task_events(out / run_id)
+            everything = _events(out / run_id)
+            events = [e for e in everything if e["event"] == "task"]
             live = live_heap_mib(out / run_id)
             row.update(
                 T=float(runs["T"].iloc[0]),
@@ -833,6 +860,7 @@ def summarize(out: Path) -> pd.DataFrame:
                 gc_pauses=len(live),
                 M_base_mib=float(runs["M_base"].iloc[0]) / MiB,  # the plugin's; NaN without it
                 M_jvm_mib=float(runs["M_jvm"].iloc[0]) / MiB,
+                **probe_fields(everything, float(runs["T"].iloc[0])),
             )
         rows.append(row)
     frame = pd.DataFrame(rows)
@@ -852,7 +880,8 @@ def analyze(args) -> None:
     frame = summarize(Path(args.out))
     columns = [c for c in ("run_id", "ok", "evaluation", "M_e_mib", "f_spark", "rho",
                            "rho_achieved", "clamped", "T", "slowdown", "spill_per_byte",
-                           "spilled_stages", "gc", "live_heap_max_mib", "executors",
+                           "spilled_stages", "gc", "live_heap_max_mib", "M_base_mib",
+                           "probes_idle", "probe_pause_max_ms", "probe_pause_share", "executors",
                            "failed_tasks", "oom", "executor_lost", "iterations", "note")
                if c in frame]
     with pd.option_context("display.width", 250, "display.max_columns", None,

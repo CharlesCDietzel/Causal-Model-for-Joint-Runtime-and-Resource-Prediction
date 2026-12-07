@@ -86,6 +86,24 @@ def test_measure_inputs_reads_sizes_and_skew_from_generated_parts(tmp_path):
 def test_runs_probe_executor_heaps_for_m_base():
     command = mr.submit_command(mr.Planned("sort", 0.08, 2), ["a", "b"], mr.GENEROUS_MIB)
     assert "spark.tcpp.gcProbe=idle" in command and mr.GC_LOG in command
+    assert "-XX:MaxHeapFreeRatio=100" in command  # probes must not shrink the heap
+
+
+def test_probe_costs_are_summarized_per_run():
+    def probe(executor, kind, seconds):
+        return {"event": "gc", "time": 0, "executor_id": executor, "host": "h",
+                "collector": "G1 Old Generation", "action": "end of major GC",
+                "cause": "System.gc()", "probe": kind, "duration_ms": 1000 * seconds,
+                "heap_before": 0, "heap_after": 0, "heap_committed": 0, "old_after": 0,
+                "execution": 0, "storage": 0, "non_heap": 0}
+
+    events = [probe("0", "start", 0.03), probe("0", "idle", 0.2), probe("0", "idle", 0.3),
+              probe("1", "idle", 0.4), probe("driver", "idle", 9.0),
+              {**probe("1", None, 2.0), "cause": "Allocation Failure"}]  # the JVM's own
+    fields = mr.probe_fields(events, T=100.0)
+    assert fields["probes_idle"] == 3 and fields["probe_pause_max_ms"] == pytest.approx(400)
+    assert fields["probe_pause_share"] == pytest.approx(0.53 / 100)  # executor 0's pauses
+    assert mr.probe_fields([], 100.0)["probes_idle"] == 0
 
 
 # The 8-node smoke batch (experiments/smoke.py).
