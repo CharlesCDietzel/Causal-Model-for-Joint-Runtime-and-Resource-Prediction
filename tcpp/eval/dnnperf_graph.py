@@ -42,6 +42,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import weakref
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
@@ -176,8 +177,8 @@ class _Recorder:
         self.ops, self.hyper, self.tensors, self.flops, self.phases = [], [], [], [], []
         self.edges: dict[tuple[int, int], list] = {}
         self.producer: dict[int, int] = {}  # TensorImpl address -> node
-        self.outputs: dict[int, list[int]] = {}  # TensorImpl address -> nodes that made it
-        # Fake tensors cost nothing; keeping them alive keeps their addresses unique.
+        # Fake tensors cost nothing; keeping them alive keeps their addresses unique. Real
+        # ones are forgotten when freed, so a reused address does not name a stale node.
         self.alive = [] if keep_alive else None
 
     def add_input(self, tensor) -> None:
@@ -193,14 +194,29 @@ class _Recorder:
         return len(self.ops) - 1
 
     def _produced(self, tensor, node) -> None:
-        self.producer[tensor._cdata] = node
-        self.outputs.setdefault(tensor._cdata, []).append(node)
+        address = tensor._cdata
+        self.producer[address] = node
         if self.alive is not None:
             self.alive.append(tensor)
+        else:
+            weakref.finalize(tensor, self._forget, address, node)
+
+    def _forget(self, address: int, node: int) -> None:
+        if self.producer.get(address) == node:
+            del self.producer[address]
 
     def record(self, func, args, kwargs, out) -> None:
         name = str(func)
-        if not name.startswith("aten.") or name in SKIPPED:
+        if name in SKIPPED:
+            # A detached alias (autograd stores a parameter's first gradient as one) comes
+            # from whatever produced the tensor it aliases.
+            source = next((self.producer[t._cdata] for t in _tensors(args)
+                           if t._cdata in self.producer), None)
+            if source is not None:
+                for tensor in _tensors(out):
+                    self._produced(tensor, source)
+            return
+        if not name.startswith("aten."):
             return
         produced = _tensors(out)
         if not produced:
@@ -352,17 +368,89 @@ def _huggingface(spec: ModelSpec):
 # source -> spec -> (model, inputs(b) -> tuple of tensors, loss_fn(model, *inputs)). Models
 # are built on the meta device, so a builder allocates nothing. The MLPerf references and
 # generated models need their own builders: register one here.
+# MLPerf Training's RetinaNet reference (mlcommons/training at e309244, Apache-2.0; retired to
+# retired_benchmarks/retinanet): train.py's defaults and its DGX A100 configurations.
+MLPERF_RETINANET = {"backbone": "resnext50_32x4d", "num_classes": 264,
+                    "trainable_backbone_layers": 3, "data_layout": "channels_last",
+                    "boxes_per_image": 8}
+
+
+def _mlperf(spec: ModelSpec):
+    """MLPerf's RetinaNet, rebuilt from torchvision's parts as its reference builds it.
+
+    Its ssd/model is a fork of torchvision's RetinaNet: the same ResNeXt50-32x4d backbone
+    (frozen batch normalization, the stem and layer1 frozen: 3 trainable layers), FPN on
+    layers 2-4 with P6 and P7 from P5, 9 anchors per location, heads, matcher, box coder,
+    focal and L1 losses, and initialization. It differs in preprocessing: each image is
+    resized to a fixed size (800 x 800) and the batch stacked, without padding, then made
+    channels-last before the backbone. ``spec.config`` overrides MLPERF_RETINANET;
+    ``sample_shape`` is (3, height, width). Training data are synthetic: images uniform in
+    [0, 1] with ``boxes_per_image`` random boxes each, labelled at random over the 264
+    OpenImages classes of the MLPerf subset.
+    """
+    import torch
+    from torchvision.models.detection import RetinaNet
+    from torchvision.models.detection.backbone_utils import resnet_fpn_backbone
+    from torchvision.models.detection.transform import GeneralizedRCNNTransform
+    from torchvision.ops.feature_pyramid_network import LastLevelP6P7
+
+    if spec.name != "retinanet":
+        raise NotImplementedError(f"no builder for MLPerf model {spec.name!r}")
+    settings = {**MLPERF_RETINANET, **dict(spec.config)}
+    _, height, width = (int(n) for n in spec.sample_shape)
+
+    class FixedSizeTransform(GeneralizedRCNNTransform):
+        """The reference's transform: normalize, resize to the fixed size, stack."""
+
+        def batch_images(self, images, size_divisible=32):
+            return torch.stack(images)
+
+    backbone = resnet_fpn_backbone(
+        backbone_name=settings["backbone"], weights=None,
+        trainable_layers=settings["trainable_backbone_layers"], returned_layers=[2, 3, 4],
+        extra_blocks=LastLevelP6P7(256, 256))
+    model = RetinaNet(backbone, num_classes=settings["num_classes"])
+    model.transform = FixedSizeTransform(
+        min_size=min(height, width), max_size=max(height, width),
+        image_mean=[0.485, 0.456, 0.406], image_std=[0.229, 0.224, 0.225],
+        fixed_size=(width, height))  # torchvision's fixed_size is (width, height)
+    if settings["data_layout"] == "channels_last":
+        model = model.to(memory_format=torch.channels_last)
+        model.backbone.register_forward_pre_hook(
+            lambda module, args: (args[0].to(memory_format=torch.channels_last),))
+    classes, n_boxes = int(settings["num_classes"]), int(settings["boxes_per_image"])
+
+    def inputs(b):
+        images = torch.rand(b, 3, height, width)
+        corner = torch.rand(b, n_boxes, 2) * 0.8
+        size = 0.05 + torch.rand(b, n_boxes, 2) * 0.15
+        scale = torch.tensor([width, height, width, height], dtype=torch.float32)
+        boxes = torch.cat([corner, corner + size], dim=-1) * scale
+        return images, boxes, torch.randint(0, classes, (b, n_boxes))
+
+    def loss_fn(model, images, boxes, labels):
+        targets = [{"boxes": boxes[i], "labels": labels[i]} for i in range(len(boxes))]
+        return sum(model(list(images), targets).values())
+
+    return model, inputs, loss_fn
+
+
 BUILDERS: dict[str, Callable] = {"torchvision": _torchvision, "timm": _timm,
-                                 "huggingface": _huggingface}
+                                 "huggingface": _huggingface, "mlperf": _mlperf}
+# Sources whose training step has data-dependent operators (detection's anchor matching):
+# fake tensors cannot trace them, so their graphs are traced with real tensors.
+DATA_DEPENDENT = frozenset({"mlperf"})
 
 
 def model_graph(spec: ModelSpec, b: int, precision: str = "fp32", ckpt: bool = False,
                 device: str = "cpu", fake: bool = True) -> OpGraph:
     """The training-step graph of ``spec`` at per-GPU batch size ``b``.
 
-    The model is built on the meta device and materialized as fake tensors (``fake``) or
-    real, uninitialized ones on ``device``, since copying fake tensors (as
-    nn.TransformerEncoder does with its layers) mixes fake modes.
+    With ``fake``, the model is built on the meta device and materialized as fake tensors,
+    since copying fake tensors (as nn.TransformerEncoder does with its layers) mixes fake
+    modes. Otherwise it is built on ``device`` and runs one real step there: the way to
+    trace models with data-dependent operators (DATA_DEPENDENT), on the GPU node that runs
+    them, since a full RetinaNet step at its batch size does not fit a CPU host.
     """
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -370,21 +458,28 @@ def model_graph(spec: ModelSpec, b: int, precision: str = "fp32", ckpt: bool = F
     if spec.source not in BUILDERS:
         raise NotImplementedError(f"no graph builder for {spec.source!r} models: add one to "
                                   "dnnperf_graph.BUILDERS, or trace the run with trace_step")
-    with torch.device("meta"):
+    if fake and spec.source in DATA_DEPENDENT:
+        raise NotImplementedError(
+            f"{spec.source} models match anchors to boxes by value, which fake tensors cannot "
+            "trace: use fake=False (on the GPU node, device='cuda')")
+    with torch.device(device if not fake else "meta"):
         model, make_inputs, loss_fn = BUILDERS[spec.source](spec)
     if ckpt:
         if not hasattr(model, "gradient_checkpointing_enable"):
             raise NotImplementedError(f"no activation checkpointing for {spec.name}")
         model.gradient_checkpointing_enable()
+    if not fake:
+        with torch.device(device):
+            optimizer = _optimizer(spec.optimizer, model.parameters())
+            return trace_step(model.train(), make_inputs(int(b)), loss_fn, optimizer,
+                              precision, device, keep_alive=False)
     # The meta parameters are converted to fake ones by to_empty, so the mode accepts them.
-    with (FakeTensorMode(allow_non_fake_inputs=True) if fake else nullcontext(),
-          torch.device(device)):
+    with FakeTensorMode(allow_non_fake_inputs=True), torch.device(device):
         model = model.to_empty(device=device).train()
         if hasattr(model, "tie_weights"):  # to_empty gives shared weights a copy each
             model.tie_weights()
         optimizer = _optimizer(spec.optimizer, model.parameters())
-        return trace_step(model, make_inputs(int(b)), loss_fn, optimizer, precision, device,
-                          keep_alive=fake)
+        return trace_step(model, make_inputs(int(b)), loss_fn, optimizer, precision, device)
 
 
 def graph_key(spec: ModelSpec, b: int, precision: str, ckpt: bool, device: str) -> str:
@@ -397,13 +492,19 @@ def graph_key(spec: ModelSpec, b: int, precision: str, ckpt: bool, device: str) 
 
 def cached_graph(spec: ModelSpec, b: int, precision: str = "fp32", ckpt: bool = False,
                  device: str = "cpu", cache: str | Path | None = CACHE) -> OpGraph:
-    """`model_graph`, kept in ``cache`` by model, batch size, precision, device and torch."""
+    """`model_graph`, kept in ``cache`` by model, batch size, precision, device and torch.
+
+    Models with data-dependent operators (DATA_DEPENDENT) run one real step on ``device``:
+    trace them on the GPU node (``device="cuda"``) and copy the cache, since a RetinaNet
+    step at its batch size does not fit a CPU host.
+    """
+    fake = spec.source not in DATA_DEPENDENT
     if cache is None:
-        return model_graph(spec, b, precision, ckpt, device)
+        return model_graph(spec, b, precision, ckpt, device, fake=fake)
     path = Path(cache) / f"{graph_key(spec, b, precision, ckpt, device)}.json.gz"
     if path.is_file():
         return OpGraph.load(path)
-    graph = model_graph(spec, b, precision, ckpt, device)
+    graph = model_graph(spec, b, precision, ckpt, device, fake=fake)
     graph.save(path)
     return graph
 

@@ -220,7 +220,12 @@ def export_onnx(model, inputs: tuple):
 
 
 def _Logits(model):  # noqa: N802 - builds a module
-    """The model returning its output tensor alone, as TraPPM's timm models did.
+    """The model returning its output tensors alone, as TraPPM's timm models did.
+
+    A detection model's detections (boxes, scores and labels per image) are returned as a
+    tuple of tensors. Their non-maximum suppression is scripted when traced, so it exports
+    as an ONNX If holding both branches, which onnx-tool profiles as one node; the graph
+    therefore does not depend on how many boxes the (untrained) model detects.
 
     Hugging Face models return an output object, with a key-value cache for GPT-2 that the
     exporter cannot trace; the cache is turned off and the logits kept. They are given an
@@ -250,6 +255,9 @@ def _Logits(model):  # noqa: N802 - builds a module
                 out = self.model(x)
             if isinstance(out, torch.Tensor):
                 return out
+            if isinstance(out, list) and out and isinstance(out[0], dict):
+                # Detections, one dict per image: their tensors, in order.
+                return tuple(t for image in out for t in image.values())
             return out.logits if hasattr(out, "logits") else out[0]
 
     return Logits()

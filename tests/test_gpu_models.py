@@ -79,3 +79,62 @@ def test_trappm_exports_and_profiles_each_model(spec):
     assert len(graph.x) > 20 and graph.static[3] > 0  # operators and MACs
     ops = {tp.OPS[i] for i in np.argmax(graph.x[:, :len(tp.OPS)], axis=1)}
     assert ("Conv" in ops) == (spec is RESNET) and ops & {"MatMul", "Gemm"}
+
+
+RETINANET = ModelSpec("retinanet", "mlperf", "e309244", (3, 800, 800), "adam")
+SMALL_RETINANET = ModelSpec("retinanet", "mlperf", "e309244", (3, 128, 128), "adam")
+
+
+def test_retinanet_is_mlperfs_reference_model():
+    with torch.device("meta"):
+        model, inputs, _ = dg.BUILDERS["mlperf"](RETINANET)
+    parameters = list(model.parameters())
+    assert sum(p.numel() for p in parameters) == 37_060_652
+    # The stem and layer1 are frozen: 3 trainable backbone layers.
+    assert sum(p.numel() for p in parameters if p.requires_grad) == 36_849_004
+    assert not any(p.requires_grad for p in model.backbone.body.layer1.parameters())
+    assert sum(type(m).__name__ == "FrozenBatchNorm2d" for m in model.modules()) == 53
+    assert model.head.classification_head.cls_logits.out_channels == 9 * 264
+    images, boxes, labels = inputs(2)
+    assert images.shape == (2, 3, 800, 800) and boxes.shape == (2, 8, 4)
+    assert labels.shape == (2, 8)
+
+
+def test_retinanet_resizes_to_a_fixed_size_and_stacks_without_padding():
+    model, _, _ = dg.BUILDERS["mlperf"](ModelSpec("retinanet", "mlperf", "1", (3, 100, 100)))
+    batch, _ = model.transform([torch.rand(3, 120, 90), torch.rand(3, 100, 100)])
+    assert batch.tensors.shape == (2, 3, 100, 100)  # torchvision would pad to 128
+    with pytest.raises(NotImplementedError, match="MLPerf model 'ssd'"):
+        dg.BUILDERS["mlperf"](ModelSpec("ssd", "mlperf", "1", (3, 300, 300)))
+
+
+def test_dnnperf_traces_retinanet_with_real_tensors():
+    with pytest.raises(NotImplementedError, match="fake=False"):
+        dg.model_graph(SMALL_RETINANET, 1)
+    graph = dg.model_graph(SMALL_RETINANET, 1, fake=False)
+    # Each trainable parameter's gradient is credited once, through autograd's detached
+    # alias of the gradient, and frozen layers get none.
+    assert graph.tensors[:, 3].sum() == 4 * 36_849_004
+    assert {"aten.convolution_backward.default"} <= set(graph.ops)
+
+
+def test_gpumemnet_reads_retinanet_as_a_cnn():
+    kind, x = gm.model_features(row(RETINANET, 32))
+    assert kind == "cnn" and x[4] == 32
+    assert x[5:8].tolist() == [111, 53, 0]  # Conv2d, (Frozen)BatchNorm2d, Dropout
+    # Parameters per call, as torchsummary lists them: the shared head runs on 5 levels,
+    # and a frozen batch norm's weight and bias (buffers) count too.
+    with torch.device("meta"):
+        model, _, _ = dg.BUILDERS["mlperf"](RETINANET)
+    head = sum(p.numel() for p in model.head.parameters())
+    frozen = sum(m.weight.numel() + m.bias.numel() for m in model.modules()
+                 if type(m).__name__ == "FrozenBatchNorm2d")
+    assert x[3] == 37_060_652 + frozen + 4 * head
+
+
+def test_trappm_exports_retinanets_detections():
+    graph = tp.model_graph(SMALL_RETINANET, 1)
+    ops = {tp.OPS[i] for i in np.argmax(graph.x[:, :len(tp.OPS)], axis=1)}
+    # Post-processing keeps the top candidates per level; non-maximum suppression is in an
+    # ONNX If, one node outside TraPPM's types.
+    assert {"Conv", "TopK", "NonZero", "None"} <= ops and graph.static[0] == 1

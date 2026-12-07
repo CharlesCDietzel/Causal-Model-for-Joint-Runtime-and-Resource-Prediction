@@ -104,7 +104,7 @@ def test_models_that_copy_their_layers_trace_and_graphs_are_cached(monkeypatch, 
 def test_unknown_model_sources_need_a_builder():
     pytest.importorskip("torch")
     with pytest.raises(NotImplementedError, match="BUILDERS"):
-        dg.model_graph(ModelSpec("retinanet", "mlperf", "1", (3, 800, 800)), 2)
+        dg.model_graph(ModelSpec("generated", "synthetic", "1", (3, 32, 32)), 2)
 
 
 # Features and the encoder

@@ -296,13 +296,39 @@ CNN_ACTIVATIONS = ("ReLU6", "ReLU", "LeakyReLU", "PReLU", "ELU", "SELU", "GELU",
                    "Softplus", "Mish")
 
 
-def cnn_features(model, sample, batch_size: int) -> np.ndarray:
+def _cnn_layer(name: str) -> tuple[str | None, str | None]:
+    """A module class's layer type and activation, as its cleaner's patterns match it.
+
+    The cleaner searches torchsummary lines for "Conv2d-", "BatchNorm2d-" and so on, so a
+    class whose name ends with a listed one (FrozenBatchNorm2d) counts as it; of the
+    activations, the longest that ends the name.
+    """
+    for key, kind in CNN_LAYERS.items():
+        if name.endswith(key):
+            return kind, None
+    if name == "ReLU6":  # its test pipeline's reading
+        return None, "ReLU"
+    matches = [a for a in CNN_ACTIVATIONS if a != "ReLU6" and name.endswith(a)]
+    return (None, max(matches, key=len)) if matches else (None, None)
+
+
+def _summary_parameters(module) -> int:
+    """torchsummary's count: the module's weight and bias, buffers or parameters."""
+    import torch
+
+    return sum(int(t.numel()) for t in (getattr(module, "weight", None),
+                                        getattr(module, "bias", None))
+               if isinstance(t, torch.Tensor))
+
+
+def cnn_features(model, sample, batch_size: int, forward=None) -> np.ndarray:
     """The CNN estimator's features, from one forward pass of ``sample`` (one sample).
 
     As its data cleaner (Data_Cleaner_scripts/CNN/data_cleaner_cnn_step1.py) reads a
     torchsummary table: each call of a listed layer or activation module is a layer of
     the depth and adds its output size per sample to the activations; the parameters are
-    those of the convolution, batch-normalization and linear calls.
+    those of the convolution, batch-normalization and linear calls. ``forward`` runs the
+    model (default: the model on ``sample``).
     """
     import torch
 
@@ -310,23 +336,24 @@ def cnn_features(model, sample, batch_size: int) -> np.ndarray:
 
     def hook(module, inputs, output):
         nonlocal depth, total, params
-        name = type(module).__name__
-        if name not in CNN_LAYERS and name not in CNN_ACTIVATIONS:
+        kind, activation = _cnn_layer(type(module).__name__)
+        if kind is None and activation is None:
             return
         depth += 1
         total += int(np.prod(output.shape[1:]))
-        if name in ("Conv2d", "BatchNorm2d", "Linear"):
-            params += sum(p.numel() for p in module.parameters())
-        if name in CNN_LAYERS:
-            counts[CNN_LAYERS[name]] += 1
+        if kind in ("conv2d", "batchnorm2d", "linear"):
+            params += _summary_parameters(module)
+        if kind is not None:
+            counts[kind] += 1
         else:
-            activations.append("ReLU" if name == "ReLU6" else name)
+            activations.append(activation)
 
     handles = [m.register_forward_hook(hook) for m in model.modules()
                if not list(m.children())]
     try:
         with torch.no_grad():
-            model.eval()(sample)
+            model.eval()
+            (forward or model)(sample)
     finally:
         for handle in handles:
             handle.remove()
@@ -377,7 +404,18 @@ def transformer_features(model, sequence_length: int, batch_size: int) -> np.nda
                      counts["LayerNorm"], counts["Dropout"]], float)
 
 
-FAMILIES = {"torchvision": "cnn", "timm": "cnn", "huggingface": "transformer"}
+FAMILIES = {"torchvision": "cnn", "timm": "cnn", "huggingface": "transformer", "mlperf": "cnn"}
+
+
+def _detection_forward(model):
+    """A torchvision detection model's layers without its data-dependent post-processing.
+
+    The backbone (with its FPN) and the head hold every layer the summary would list;
+    anchor matching and box decoding have none, and cannot run on the meta device.
+    """
+    if hasattr(model, "backbone") and hasattr(model, "head"):
+        return lambda images: model.head(list(model.backbone(images).values()))
+    return None
 
 
 def model_features(row: Mapping) -> tuple[str, np.ndarray]:
@@ -395,7 +433,7 @@ def model_features(row: Mapping) -> tuple[str, np.ndarray]:
     with torch.device("meta"):
         model, inputs, _ = BUILDERS[spec.source](spec)
         if kind == "cnn":
-            return kind, cnn_features(model, inputs(1)[0], b)
+            return kind, cnn_features(model, inputs(1)[0], b, _detection_forward(model))
     return kind, transformer_features(model, int(spec.sample_shape[0]), b)
 
 

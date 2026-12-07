@@ -152,9 +152,9 @@ def test_gpumemnet_trains_on_public_data_and_predicts_bin_midpoints(tmp_path):
 
 def test_models_without_an_estimator_are_refused():
     pytest.importorskip("torch")
-    row = {"model_name": "retinanet", "model_source": "mlperf", "model_revision": "1",
-           "sample_shape": "[3, 800, 800]", "optimizer": "sgd", "model_config": "{}", "b": 2}
-    with pytest.raises(NotImplementedError, match="mlperf"):
+    row = {"model_name": "generated", "model_source": "synthetic", "model_revision": "1",
+           "sample_shape": "[3, 32, 32]", "optimizer": "sgd", "model_config": "{}", "b": 2}
+    with pytest.raises(NotImplementedError, match="synthetic"):
         gm.model_features(row)
 
 

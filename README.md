@@ -367,9 +367,11 @@ enforces this, and reports each milestone target as passed, failed or not measur
   TraPPM is ported to JAX (`tcpp/eval/trappm.py`): its graph autoencoder is reused and its
   regressor, whose training data is gone, is retrained on our runs; with its released
   weights, the port reproduces its own example report exactly. All three compute their
-  features for ResNet-50, BERT-base and GPT-2 (`tests/test_gpu_models.py`); TraPPM's export
-  of transformers needed opset 14, eager attention and an attention mask, and RetinaNet
-  still needs a builder for the MLPerf reference. C3O is ported from its
+  features for ResNet-50, BERT-base, GPT-2 and MLPerf's RetinaNet, rebuilt from
+  torchvision's parts as its reference builds it (`tests/test_gpu_models.py`); TraPPM's
+  export of transformers needed opset 14, eager attention and an attention mask, and
+  DNNPerf traces RetinaNet with real tensors on the GPU node, since its anchor matching
+  depends on values. C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
   own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
   optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no
