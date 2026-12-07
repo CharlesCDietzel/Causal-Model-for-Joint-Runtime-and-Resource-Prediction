@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import types
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -274,7 +275,13 @@ def test_spark_nodes_need_the_built_listener(tmp_path):
         chameleon.prepare_nodes(cluster(FakeShell()), tmp_path, gpu=False, spark=True)
     jar = tmp_path / chameleon.LISTENER_JAR
     jar.parent.mkdir(parents=True)
-    jar.write_bytes(b"jar")
+    with zipfile.ZipFile(jar, "w") as archive:  # a build from before the plugin
+        archive.writestr(chameleon.LISTENER_CLASSES[0], b"")
+    with pytest.raises(ValueError, match="TcppPlugin.class"):
+        chameleon.prepare_nodes(cluster(FakeShell()), tmp_path, gpu=False, spark=True)
+    with zipfile.ZipFile(jar, "w") as archive:
+        for name in chameleon.LISTENER_CLASSES:
+            archive.writestr(name, b"")
     shell = FakeShell()
     chameleon.prepare_nodes(cluster(shell), tmp_path, gpu=False, spark=True)
     copied = [argv[-1] for argv in shell.calls if argv[0] == "rsync" and str(jar) in argv]
@@ -446,6 +453,35 @@ def test_a_batch_brings_its_memory_samples(tmp_path):
     assert set(memory["run_id"]) == {"L-new"}  # the old listener wrote no samples
     runs = target.load("runs").set_index("run_id")
     assert runs.loc["L-new", "M_total"] > 0 and np.isnan(runs.loc["L-old", "M_total"])
+
+
+def test_a_batch_brings_the_plugins_collections(tmp_path):
+    from tcpp.collect import store
+    from tcpp.model import Config, GiB, MiB
+    from tcpp.simulate import DEFAULT_MACHINE
+
+    # The local-cluster run, with collections as the plugin reports them appended.
+    collections = [{"event": "gc", "time": 1_796_620_045_000, "executor_id": "0", "host": "h",
+                    "collector": "G1 Old Generation", "action": store.FULL_GC,
+                    "cause": "System.gc()", "probe": probe, "duration_ms": 30,
+                    "heap_before": 2.0 * GiB, "heap_after": after, "heap_committed": GiB,
+                    "old_after": after, "execution": 0, "storage": 0, "non_heap": 80 * MiB}
+                   for probe, after in (("start", 50 * MiB), ("idle", 200 * MiB))]
+    events = tmp_path / "events.jsonl"
+    events.write_text((FIXTURES / "memory_local_cluster.jsonl").read_text()
+                      + "".join(json.dumps(c) + "\n" for c in collections))
+    cfg = Config(s=1e8, m=1, machine=DEFAULT_MACHINE, M_e=2 * GiB, e=2, c_e=4)
+    records = [record("new", ["n0"], 0.0, 100.0), record("old", ["n1"], 0.0, 100.0)]
+    sources = {"new": chameleon.RunSource(cfg, "sort", "f", events),
+               "old": chameleon.RunSource(cfg, "sort", "f",
+                                          FIXTURES / "memory_local_cluster.jsonl")}
+    target = store.Store(tmp_path / "store")
+    chameleon.ingest_batch(records, sources, target, id_prefix="L-")
+    gc = target.load("gc")
+    assert gc["run_id"].tolist() == ["L-new", "L-new"]  # no plugin, no collections
+    runs = target.load("runs").set_index("run_id")
+    assert runs.loc["L-new", "M_base"] == 200 * MiB and runs.loc["L-new", "M_jvm"] == 50 * MiB
+    assert np.isnan(runs.loc["L-old", "M_base"])
 
 
 def test_a_plan_larger_than_the_cluster_is_refused(tmp_path):

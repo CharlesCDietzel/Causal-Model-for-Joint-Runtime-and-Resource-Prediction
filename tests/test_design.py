@@ -281,6 +281,7 @@ def test_spark_setup_disables_aqe_and_attaches_the_listener():
     script = chameleon.spark_partition_script(["a", "b"])
     assert "spark.sql.adaptive.enabled false" in script
     assert "org.apache.spark.tcpp.TcppListener" in script
+    assert "spark.plugins org.apache.spark.tcpp.TcppPlugin" in script  # M_base
     assert "spark.executor.processTreeMetrics.enabled true" in script
     assert script.count("start-worker.sh") == 2
 

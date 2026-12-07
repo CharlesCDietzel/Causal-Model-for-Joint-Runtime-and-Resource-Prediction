@@ -17,7 +17,8 @@ before run time does. This lease measures both:
    its two 8-machine times predicts at most MAX_FULL_MINUTES, its data fits on the disk
    left, and the predicted times fit in the lease. Cheapest first.
 
-Every run has generous memory and 64 shuffle partitions, as in Phase A and B. None is an
+Every run has generous memory and 64 shuffle partitions, as in Phase A and B, and
+measures M_base with the listener's plugin (idle probes, `memory_regime.GC_PROBE`). None is an
 evaluation run: they are stored as profiling runs, and the size split, which trains on
 inputs up to 8% of s_target by bytes, leaves out the larger ones.
 

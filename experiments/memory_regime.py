@@ -24,11 +24,14 @@ for discovery:
   small row groups alone avoid the first lease's failures.
 
 Every run fixes Spark's page size, so peakExecutionMemory (and the W fitted from it)
-does not track the memory settings, and logs executor GC, whose live heap after
-collection gives M_base. A sorter cannot spill without one page and its pointer array:
-with less, Spark fails the task ("Unable to acquire memory") instead. Runs therefore use
-64 shuffle partitions, which keeps reduce tasks well above a page at 2%, and a shrunk
-run whose pool share per task would fall below MIN_TASK_PAGES pages is skipped.
+does not track the memory settings. It also logs executor GC, and the listener's plugin
+reports each collection and forces full ones when an executor starts and when it idles:
+the heap left after a full collection, outside Spark's pools, gives M_base.
+
+A sorter cannot spill without one page and its pointer array: with less, Spark fails
+the task ("Unable to acquire memory") instead. Runs therefore use 64 shuffle partitions,
+which keeps reduce tasks well above a page at 2%, and a shrunk run whose pool share per
+task would fall below MIN_TASK_PAGES pages is skipped.
 
     source <openrc> && uv run python experiments/memory_regime.py run \\
         --key-name NAME --key-file PATH [--floating-ip IP]
@@ -84,6 +87,10 @@ PAGE_SIZE, PAGE_BYTES = "1m", MiB  # fixed, or Spark sizes pages from the pool
 MIN_TASK_PAGES = 4  # pool share per task below which sorters fail instead of spilling
 SHUFFLE_PARTITIONS = 64
 GC_LOG = "-Xlog:gc:file=gc.log"  # in each executor's work directory, fetched with its logs
+# The plugin's forced full collections (TcppPlugin): at executor start, and after 1 s with
+# no task. Generous runs rarely collect the whole heap on their own, so without idle
+# probes they would measure no M_base. A probe is a pause the next stage can run into.
+GC_PROBE = "idle"
 MIN_EXECUTOR_MIB = 450  # Spark refuses executors below 1.5 x its 300 MiB reserve
 TIMEOUT_FACTOR = 3.0
 EXECUTOR, FRACTION = "executor", "fraction"  # what a shrunk run shrinks
@@ -370,6 +377,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "--conf", f"spark.buffer.pageSize={PAGE_SIZE}",
         "--conf", f"spark.sql.shuffle.partitions={SHUFFLE_PARTITIONS}",
         "--conf", f"spark.executor.extraJavaOptions={GC_LOG}",
+        "--conf", f"spark.tcpp.gcProbe={GC_PROBE}",
         "--conf", f"spark.tcpp.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
         "--conf", f"spark.pyspark.driver.python={PYTHON}", *fraction,
@@ -823,6 +831,8 @@ def summarize(out: Path) -> pd.DataFrame:
                 failed_tasks=sum(not e.get("successful", True) for e in events),
                 live_heap_max_mib=max(live) if live else np.nan,
                 gc_pauses=len(live),
+                M_base_mib=float(runs["M_base"].iloc[0]) / MiB,  # the plugin's; NaN without it
+                M_jvm_mib=float(runs["M_jvm"].iloc[0]) / MiB,
             )
         rows.append(row)
     frame = pd.DataFrame(rows)

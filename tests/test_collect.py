@@ -598,3 +598,91 @@ def test_io_rates_average_bytes_over_the_run():
     })
     # a: shuffle 150 B / 10 s; disk 1000 + 200 + 200 + 100 + 2 x 50 = 1600 B / 10 s.
     assert store.io_rates(runs, stages) == {"a": (15.0, 160.0)}
+
+
+def gc_event(executor="0", action=store.FULL_GC, probe=None, after=1.0 * GiB,
+             execution=0.0, storage=0.0, time=1_000):
+    """A collection as the listener writes the plugin's reports (TcppPlugin)."""
+    major = action == store.FULL_GC
+    return {"event": "gc", "time": time, "executor_id": executor, "host": "h",
+            "collector": "G1 Old Generation" if major else "G1 Young Generation",
+            "action": action, "cause": "System.gc()" if probe else "G1 Evacuation Pause",
+            "probe": probe, "duration_ms": 40, "heap_before": 4.0 * GiB,
+            "heap_after": after, "heap_committed": 8.0 * GiB, "old_after": after,
+            "execution": execution, "storage": storage, "non_heap": 90.0 * MiB}
+
+
+def test_full_collections_measure_the_memory_outside_sparks_pools():
+    events = [
+        gc_event("0", probe="start", after=60 * MiB),
+        gc_event("1", probe="start", after=70 * MiB),
+        # Young collections leave old-generation garbage: never M_base.
+        gc_event("0", action="end of minor GC", after=6.0 * GiB),
+        # An idle probe with 512 MiB of cached blocks still held.
+        gc_event("0", probe="idle", after=900 * MiB, storage=512 * MiB),
+        # The JVM's own full collection mid-stage, pages and cache held.
+        gc_event("1", after=1.5 * GiB, execution=600 * MiB, storage=512 * MiB),
+        # In local mode the driver runs the executor plugin too; it is not an executor.
+        gc_event("driver", probe="idle", after=3.0 * GiB),
+    ]
+    assert store.base_fields(events) == {"M_base": pytest.approx(1.5 * GiB - 1112 * MiB),
+                                         "M_jvm": 70 * MiB}
+    # Spark's pools can be estimated above what survived; the base is never negative.
+    assert store.base_fields([gc_event(after=100 * MiB, storage=200 * MiB)])["M_base"] == 0.0
+    only_start = store.base_fields([gc_event(probe="start", after=60 * MiB)])
+    assert np.isnan(only_start["M_base"]) and only_start["M_jvm"] == 60 * MiB
+    assert store.base_fields([gc_event(action="end of minor GC")]) == {}
+
+    rows = store.gc_rows(events, "r")
+    assert list(rows.columns) == list(store.GC_COLUMNS) and len(rows) == len(events)
+    assert rows["full"].tolist() == [True, True, False, True, True, True]
+    assert rows["probe"].tolist() == ["start", "start", "", "idle", "", "idle"]
+    assert rows["time"].iloc[0] == 1.0 and rows["duration"].iloc[0] == 0.04
+
+
+def test_runs_record_m_base_when_the_plugin_ran():
+    events = store.read_events(FIXTURES / "memory_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=4, shuffle_partitions=16)
+    before, _, _ = store.ingest_listener(events, cfg, "r", "sort", "simple")
+    assert before[["M_base", "M_jvm"]].isna().all(axis=None)  # recorded without the plugin
+    probed = events + [gc_event(probe="start", after=60 * MiB),
+                       gc_event(probe="idle", after=300 * MiB)]
+    after, _, _ = store.ingest_listener(probed, cfg, "r", "sort", "simple")
+    assert after["M_base"].iloc[0] == 300 * MiB and after["M_jvm"].iloc[0] == 60 * MiB
+
+
+def test_the_listener_writes_the_gc_fields_the_ingest_reads():
+    import re
+
+    source = (Path(store.__file__).parent / "listener/src/main/scala/org/apache/spark/tcpp/"
+              "TcppListener.scala").read_text()
+    block = source[source.index('"event" -> "gc"'):]
+    block = block[:block.index("case _ =>")]
+    written = set(re.findall(r'"(\w+)" ->', block))
+    assert written == set(gc_event())
+
+
+def test_the_plugin_measures_m_base_on_a_local_cluster():
+    # jobs/kmeans.py (MEMORY_ONLY cache) on two 4 GiB local-cluster executors, JDK 17, with
+    # spark.plugins=TcppPlugin and spark.tcpp.gcProbe=idle.
+    events = store.read_events(FIXTURES / "gc_local_cluster.jsonl")
+    gc = store.gc_rows(events, "r")
+    full, young = gc[gc["full"]], gc[~gc["full"]]
+    assert set(gc["collector"]) == {"G1 Old Generation", "G1 Young Generation"}
+    assert (full["cause"] == "System.gc()").all() and set(full["probe"]) == {"start", "idle"}
+    # Each executor's start probe comes before its first task.
+    for executor in ("0", "1"):
+        probe = full[(full["executor_id"] == executor) & (full["probe"] == "start")]["time"]
+        first = min(e["launch_time"] for e in events
+                    if e["event"] == "task" and e["executor_id"] == executor) / 1000.0
+        assert len(probe) == 1 and probe.iloc[0] < first
+    assert (full["duration"] < 0.1).all()  # the probes' pauses, at 4 GiB executors
+    # An idle probe after the points are cached: Spark's storage memory is subtracted.
+    assert full["storage"].max() > 50 * MiB
+    fields = store.base_fields(events)
+    assert 20 * MiB < fields["M_jvm"] < fields["M_base"] < 200 * MiB
+    # Young collections leave garbage behind; executors peak at over 1.5 GiB.
+    assert young["heap_after"].max() > 3 * fields["M_base"]
+    peaks = [e["memory"] for e in events if e["event"] == "executor_peak"
+             and e["executor_id"] != "driver"]
+    assert min(peaks) > 1.5 * GiB

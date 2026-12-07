@@ -25,6 +25,7 @@ import shlex
 import subprocess
 import threading
 import time
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -498,11 +499,24 @@ def spark_download_script(workers: Sequence[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Every class the cluster setup names (spark.extraListeners, spark.plugins): Spark fails to
+# start, and so every run fails, if one is missing.
+LISTENER_CLASSES = ("org/apache/spark/tcpp/TcppListener.class",
+                    "org/apache/spark/tcpp/TcppPlugin.class")
+
+
 def _listener_jar(repo: str | Path, listener_jar: str | Path | None) -> Path:
     jar = Path(listener_jar) if listener_jar else Path(repo) / LISTENER_JAR
+    build = "run `sbt package` or build.sh in tcpp/collect/listener first"
     if not jar.is_file():
-        raise FileNotFoundError(f"listener jar {jar} not found; run `sbt package` or "
-                                "build.sh in tcpp/collect/listener first")
+        raise FileNotFoundError(f"listener jar {jar} not found; {build}")
+    try:
+        with zipfile.ZipFile(jar) as archive:
+            missing = set(LISTENER_CLASSES) - set(archive.namelist())
+    except zipfile.BadZipFile as error:
+        raise ValueError(f"listener jar {jar} is not a jar; {build}") from error
+    if missing:
+        raise ValueError(f"listener jar {jar} lacks {sorted(missing)}, an older build; {build}")
     return jar
 
 
@@ -667,12 +681,13 @@ def ingest_batch(
             run_id = id_prefix + record.run_id
             tables[record.run_id] = (*store.ingest_listener(
                 events, source.cfg, run_id, source.job_id, source.family,
-                **{**fields, **source.fields}), store.memory_rows(events, run_id))
+                **{**fields, **source.fields}), store.memory_rows(events, run_id),
+                store.gc_rows(events, run_id))
     if not tables:
         return [], skipped
 
-    runs, stages, tasks, memory = (pd.concat([t[i] for t in tables.values()], ignore_index=True)
-                                   for i in range(4))
+    runs, stages, tasks, memory, gc = (
+        pd.concat([t[i] for t in tables.values()], ignore_index=True) for i in range(5))
     rates = {run_id[len(id_prefix):]: rate for run_id, rate in store.io_rates(runs, stages).items()}
     prefixed = lambda ids: {id_prefix + i: v for i, v in ids.items()}  # noqa: E731
     for run_id, columns in interference_fields(records, rates).items():
@@ -697,6 +712,9 @@ def ingest_batch(
         sampled = memory[memory["run_id"].isin(keep)].reset_index(drop=True)
         if len(sampled):  # listeners before December 2026 wrote no samples
             target.append("memory", sampled)
+        collections = gc[gc["run_id"].isin(keep)].reset_index(drop=True)
+        if len(collections):  # runs without the plugin report none
+            target.append("gc", collections)
     return sorted(keep), skipped
 
 
@@ -828,6 +846,8 @@ def spark_partition_script(
         # The listener's memory samples come with heartbeats, every 10 s by default.
         "spark.executor.heartbeatInterval": "2s",
         "spark.extraListeners": "org.apache.spark.tcpp.TcppListener",
+        # Reports executors' garbage collections to the listener, for M_base; the same jar.
+        "spark.plugins": "org.apache.spark.tcpp.TcppPlugin",
         "spark.tcpp.output": SPARK_EVENTS_DIR,
         **(extra_conf or {}),
     }

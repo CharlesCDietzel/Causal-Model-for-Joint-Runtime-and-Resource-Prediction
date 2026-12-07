@@ -9,6 +9,9 @@ Build for Scala 2.12 and Spark 3.5:
 sbt package
 # or, without sbt, with the Scala compiler Spark ships for spark-shell:
 SPARK_HOME=/path/to/spark-3.5.1 ./build.sh
+# pyspark's package is a Spark distribution too; build with JDK 17, which Spark 3.5 runs on:
+SPARK_HOME=.venv/lib/python3.11/site-packages/pyspark JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+  tcpp/collect/listener/build.sh
 ```
 
 Besides stages, tasks, jobs and SQL plans, it writes `executor_memory` (each executor's
@@ -16,12 +19,20 @@ memory metrics at every heartbeat: set `spark.executor.heartbeatInterval` for th
 rate) and, at the end, `executor_peak` per executor. Stage peaks count executors only; the
 driver's memory is in its own samples and peak.
 
+The jar also holds an executor plugin, `TcppPlugin`, for M_base: each executor reports its
+garbage collections, which the listener writes as `gc` lines (heap before and after, the
+old generation after, Spark's on-heap pools). Since the JVM rarely collects the whole heap
+at generous memory, the plugin also forces full collections, set by `spark.tcpp.gcProbe`:
+`start` (default) once as each executor starts, before it gets tasks; `idle` also after an
+executor has run no task for `spark.tcpp.gcProbeIdle` (1 s); `off` never.
+
 Attach it to a job:
 
 ```bash
 spark-submit \
   --jars target/scala-2.12/tcpp-listener_2.12-0.1.0.jar \
   --conf spark.extraListeners=org.apache.spark.tcpp.TcppListener \
+  --conf spark.plugins=org.apache.spark.tcpp.TcppPlugin \
   --conf spark.tcpp.output=/path/to/events \
   --conf spark.executor.processTreeMetrics.enabled=true \
   --conf spark.executor.metrics.pollingInterval=1s \

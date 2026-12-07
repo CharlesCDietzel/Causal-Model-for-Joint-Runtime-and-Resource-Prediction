@@ -327,8 +327,9 @@ enforces this, and reports each milestone target as passed, failed or not measur
 - The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
   K-Means, failing at about 128 MiB. Other jobs may need more or less.
 - `M_base` is fitted from peak heap metrics, which at generous memory mostly count uncollected
-  garbage. Measuring it needs an executor plugin reporting old-generation usage after
-  collection (ARCHITECTURE.md, Instrumentation).
+  garbage. The listener's executor plugin (`TcppPlugin`) now measures it, from the heap left
+  after full collections, as the runs table's `M_base` (ARCHITECTURE.md, Instrumentation),
+  but the fit does not use the measurement yet, and runs before December 2026 have none.
 - Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection, and the
   heap-only forms that do are unstable.
 - The aggregation's deepest-spill held-out runs are overpredicted by 25–41%; its spill cost

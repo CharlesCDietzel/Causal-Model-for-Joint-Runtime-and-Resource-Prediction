@@ -11,7 +11,8 @@ import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
 import org.apache.spark.storage.{BlockUpdatedInfo, RDDBlockId}
 
 /**
- * Writes one JSON line per event to ${spark.tcpp.output}/<application id>.jsonl.
+ * Writes one JSON line per event to ${spark.tcpp.output}/<application id>.jsonl, including
+ * the garbage collections `TcppPlugin` reports from executors, when it is enabled.
  *
  * It lives under org.apache.spark because RDDInfo.scope, which holds the operator names that
  * stage signatures hash, is private[spark]. Nothing here changes the job.
@@ -95,6 +96,24 @@ class TcppListener(conf: SparkConf) extends SparkListener {
         "event" -> "sql",
         "execution_id" -> start.executionId,
         "physical_plan" -> start.physicalPlanDescription))
+    case gc: TcppCollection =>
+      emit(Json.obj(
+        "event" -> "gc",
+        "time" -> gc.time,
+        "executor_id" -> gc.executorId,
+        "host" -> gc.host,
+        "collector" -> gc.collector,
+        "action" -> gc.action,
+        "cause" -> gc.cause,
+        "probe" -> gc.probe,
+        "duration_ms" -> gc.durationMs,
+        "heap_before" -> gc.heapBefore,
+        "heap_after" -> gc.heapAfter,
+        "heap_committed" -> gc.heapCommitted,
+        "old_after" -> gc.oldAfter,
+        "execution" -> gc.execution,
+        "storage" -> gc.storage,
+        "non_heap" -> gc.nonHeap))
     case _ =>
   }
 

@@ -83,6 +83,11 @@ def test_measure_inputs_reads_sizes_and_skew_from_generated_parts(tmp_path):
         tmp_path / "rmat" / "part-00000.parquet").stat().st_size
 
 
+def test_runs_probe_executor_heaps_for_m_base():
+    command = mr.submit_command(mr.Planned("sort", 0.08, 2), ["a", "b"], mr.GENEROUS_MIB)
+    assert "spark.tcpp.gcProbe=idle" in command and mr.GC_LOG in command
+
+
 # The 8-node smoke batch (experiments/smoke.py).
 
 import smoke  # noqa: E402

@@ -24,7 +24,7 @@ RUN_COLUMNS = (
     "start_time", "end_time", "T", "M_peak", "cluster_load", "lease_id", "node_partition",
     "sharing_mode", "co_runners", "co_runner_shuffle_rate", "co_runner_disk_rate",
     "L_node", "L_net", "L_disk", "node_seconds", "source", "phase", "hosts", "executors_lost",
-    "dataset", "M_total", "M_driver",
+    "dataset", "M_total", "M_driver", "M_base", "M_jvm",
 )
 STAGE_COLUMNS = (
     "run_id", "stage_signature", "iteration", "parent_signatures", "stage_type", "reads_cache",
@@ -62,9 +62,18 @@ MEMORY_COLUMNS = (
     "run_id", "executor_id", "host", "time", "used", "heap", "rss", "execution", "storage",
     "off_heap_execution", "off_heap_storage",
 )
+# Garbage collections, one row per collection on an executor (`gc_rows`), from the listener's
+# plugin (TcppPlugin). Sizes in bytes; heap sums the JVM's heap pools; execution and
+# storage are Spark's on-heap pools in use just after the collection; probe names the
+# plugin's forced collections ("start", "idle"), empty for the JVM's own.
+GC_COLUMNS = (
+    "run_id", "executor_id", "host", "time", "collector", "action", "cause", "probe",
+    "duration", "full", "heap_before", "heap_after", "heap_committed", "old_after",
+    "execution", "storage", "non_heap",
+)
 # GPU training runs (`tcpp.collect.gpu_runs`): no stages, and a model instead of an input.
 TABLES = {"runs": RUN_COLUMNS, "stages": STAGE_COLUMNS, "tasks": TASK_COLUMNS,
-          "memory": MEMORY_COLUMNS, "gpu_runs": GPU_RUN_COLUMNS}
+          "memory": MEMORY_COLUMNS, "gc": GC_COLUMNS, "gpu_runs": GPU_RUN_COLUMNS}
 # Values of the runs table's source column. Evaluation runs are held-out tests: they are
 # stored with the rest so the harness can score against them, but are never used for
 # fitting or form selection.
@@ -195,6 +204,10 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         # the listener's executor_peak events; NaN in runs recorded before them.
         "M_total": np.nan,
         "M_driver": np.nan,
+        # Executor memory outside Spark's pools after full collections (`base_fields`);
+        # NaN in runs recorded without the plugin.
+        "M_base": np.nan,
+        "M_jvm": np.nan,
         **{f"p_{k}": v for k, v in cfg.p.items()},
         **{f"d_{k}": v for k, v in cfg.d.items()},
     }
@@ -244,6 +257,47 @@ def memory_fields(events: list[dict]) -> dict:
     executors = [v for k, v in peaks.items() if k != "driver"]
     return {"M_total": float(sum(executors)) if executors else np.nan,
             "M_driver": peaks.get("driver", np.nan)}
+
+
+# HotSpot names a collection of the whole heap (G1's, Parallel's or Serial's full GC) a
+# major GC; young and G1's mixed collections are minor and leave old-generation garbage.
+FULL_GC = "end of major GC"
+
+
+def gc_rows(events: list[dict], run_id: str) -> pd.DataFrame:
+    """The plugin's garbage collections as gc-table rows; times in seconds."""
+    rows = [{"run_id": run_id, "executor_id": e["executor_id"], "host": e.get("host", ""),
+             "time": e["time"] / 1000.0, "collector": e["collector"], "action": e["action"],
+             "cause": e["cause"], "probe": e.get("probe") or "",
+             "duration": e["duration_ms"] / 1000.0, "full": e["action"] == FULL_GC,
+             **{k: float(np.nan if e.get(k) is None else e[k])
+                for k in ("heap_before", "heap_after", "heap_committed", "old_after",
+                          "execution", "storage", "non_heap")}}
+            for e in events if e["event"] == "gc"]
+    return pd.DataFrame(rows, columns=list(GC_COLUMNS))
+
+
+def base_fields(events: list[dict]) -> dict:
+    """M_base and M_jvm from the plugin's full collections, when it ran.
+
+    Each full collection gives the heap in use outside Spark's pools: what survived it,
+    less the execution and storage memory Spark held. M_base is the largest over the
+    run's executors and the collections made while it ran: the JVM's own under memory
+    pressure, and the plugin's idle probes. M_jvm is the same at executor start-up (the
+    start probe), the JVM's and Spark's floor before any task. Driver excluded.
+    """
+    full = [e for e in events if e["event"] == "gc" and e["action"] == FULL_GC
+            and e["executor_id"] != "driver"]
+    if not full:
+        return {}
+
+    def outside(e):
+        return max(float(e["heap_after"]) - float(e["execution"]) - float(e["storage"]), 0.0)
+
+    during = [outside(e) for e in full if e.get("probe") != "start"]
+    start = [outside(e) for e in full if e.get("probe") == "start"]
+    return {"M_base": max(during) if during else np.nan,
+            "M_jvm": max(start) if start else np.nan}
 
 
 def slot_waits(stages: list[dict], tasks: dict, slots: int) -> dict[int, float]:
@@ -394,7 +448,7 @@ def ingest_listener(
     end = max((e["time"] for e in span), default=float("nan")) / 1000.0
     measured = dict(start_time=start, end_time=end, T=end - start, M_peak=peak_memory,
                     node_seconds=(end - start) * cfg.m, **executor_fields(events, end),
-                    **memory_fields(events))
+                    **memory_fields(events), **base_fields(events))
     run = run_row(cfg, run_id, job_id, family, **{**measured, **run_fields})
     return (
         pd.DataFrame([run]),
