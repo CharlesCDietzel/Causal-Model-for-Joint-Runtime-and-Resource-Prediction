@@ -2459,6 +2459,7 @@ dependencies = [
     { name = "python-chi" },
     { name = "python-openstackclient" },
     { name = "pyyaml" },
+    { name = "scikit-learn" },
     { name = "scipy" },
     { name = "sympy" },
 ]
@@ -2496,6 +2497,7 @@ requires-dist = [
     { name = "python-chi", specifier = "==1.2.11" },
     { name = "python-openstackclient", specifier = ">=10.7.0" },
     { name = "pyyaml", specifier = ">=6" },
+    { name = "scikit-learn", specifier = ">=1.4" },
     { name = "scipy", specifier = ">=1.12" },
     { name = "sympy", specifier = ">=1.12" },
     { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "tscm", extra = "gpu" } },

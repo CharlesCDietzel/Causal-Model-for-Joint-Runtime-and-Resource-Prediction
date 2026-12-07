@@ -220,3 +220,4 @@ def test_c3o_runs_take_the_runs_table_columns(tmp_path, monkeypatch):
     assert run["m"] == 2 and run["c_h"] == 8 and run["R_h"] == 32e9  # totals per node
     assert run["s"] == 8e9 and run["T"] == 1126 and run["p_k"] == 3 and run["p_features"] == 5
     assert run["source"] == "historical" and run["job_id"] == "c3o_kmeans"
+    assert len(external.c3o_corpus(tmp_path)) == 1  # every pinned C3O job: one here

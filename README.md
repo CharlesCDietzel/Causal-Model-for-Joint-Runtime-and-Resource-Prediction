@@ -352,10 +352,16 @@ enforces this, and reports each milestone target as passed, failed or not measur
 - The residual learner corrects job runtime only, not each Tier 3 node.
 - Baselines from their authors' sources (checked December 2026; ARCHITECTURE.md, Evaluation
   plan): C3O's 4,650 runs and GPUMemNet's datasets are fetched by `experiments/external.py`.
-  Bellamy (GPL, 2021 dependencies) and DNNPerf (never released) need reimplementing, and
-  TraPPM's training data is gone (its weights predict an A100). Our C3O models differ from
-  C3O's code: tree settings, the optimistic model's speedup curve, and C3O's selection among
-  its models by leave-one-out error. Bell, KS+ and Ruya are reimplementations.
+  Bellamy is reimplemented in JAX (`tscm/eval/bellamy.py`; added by
+  `harness.all_baselines`, since pretraining takes minutes per algorithm). It misses the
+  held-out runs of leases 2 and 3 by 30–63%: they are new contexts at larger inputs, where
+  it falls back to its pretrained model. On an interpolation split it misses K-Means and the
+  aggregations by 6–9% but Sort by 23% and the join by 38%. DNNPerf (never released) needs reimplementing,
+  and TraPPM's training data is gone (its weights predict an A100). C3O is ported from its
+  code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
+  own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
+  optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no
+  random seed. Bell, KS+ and Ruya are reimplementations.
 - The Spark RAPIDS extension has its transfer term only, as planned for after v1.
 - Form discovery needs several jobs per operator type; with the five v1 Spark jobs most units
   will fall back to reference forms. On the design's `m ∈ {2, 4, 8}` grid, the coordination terms

@@ -160,6 +160,12 @@ def c3o_runs(job: str, root: Path = ROOT) -> pd.DataFrame:
     return runs
 
 
+def c3o_corpus(root: Path = ROOT) -> pd.DataFrame:
+    """Every C3O job's runs (`c3o_runs`), Bellamy's pretraining corpus."""
+    jobs = [s.path.removesuffix(".tsv") for s in SOURCES if s.repo == C3O[0]]
+    return pd.concat([c3o_runs(job, root) for job in jobs], ignore_index=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)

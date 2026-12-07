@@ -120,6 +120,73 @@ def test_memory_baselines(grid):
     assert (safe.predict(test) >= plain.predict(test)).all()
 
 
+# C3O, as in dos-group/c3o's RuntimePrediction.
+
+
+def c3o_runs(runtime, job="j", repeats=1):
+    """Runs over scale-outs 2-12 and three data sizes, T = runtime(m, size, k)."""
+    rows = [{"job_id": job, "m": m, "s": size, "p_k": k, "T": runtime(m, size, k)}
+            for m in (2, 4, 6, 8, 10, 12) for size in (1.0, 2.0, 4.0) for k in (3.0, 5.0)
+            for _ in range(repeats)]
+    return pd.DataFrame(rows)
+
+
+def test_c3o_features_put_scale_out_first_then_size():
+    runs = c3o_runs(lambda m, s, k: 1.0).assign(p_other=np.nan, f_spark=0.6)
+    assert harness.C3O._columns(runs) == ["m", "s", "f_spark", "p_k"]  # all-NaN dropped
+
+
+def test_c3o_ernest_takes_the_size_as_its_problem_size():
+    runs = c3o_runs(lambda m, s, k: 5.0 + 20.0 * s / m + 2.0 * np.log(m) + 0.5 * m)
+    model = harness.C3O(models=("ernest",)).fit(runs)
+    np.testing.assert_allclose(model.fitted["j"][2].coefficients, [5.0, 20.0, 2.0, 0.5],
+                               atol=1e-6)
+
+
+def test_c3o_speedup_comes_from_the_largest_group_and_stays_flat_beyond_it():
+    X = np.array([[2, 1.0], [4, 1.0], [8, 1.0], [2, 2.0], [4, 2.0]])
+    y = np.array([8.0, 4.0, 2.0, 99.0, 99.0])  # the size-2 group is ignored
+    curve = harness._C3OScaleOut(harness._c3o_poly3()).fit(X, y)
+    np.testing.assert_allclose(curve.predict(np.array([[2.0], [4.0], [8.0]])),
+                               [1.0, 0.5, 0.25], atol=1e-9)
+    assert curve.predict(np.array([[16.0]]))[0] == pytest.approx(0.25)  # flat beyond 8
+
+
+def test_c3o_basic_optimistic_recovers_separable_runtimes():
+    # The speedup is cubic in m and the runtime at the smallest scale-out linear in the
+    # context, which is the basic optimistic model's own form.
+    speedup = lambda m: 1.0 - 0.1 * (m - 2) + 0.005 * (m - 2) ** 2  # noqa: E731
+    runs = c3o_runs(lambda m, s, k: (10.0 + 30.0 * s + 2.0 * k) * speedup(m))
+    test = c3o_runs(lambda m, s, k: (10.0 + 30.0 * s + 2.0 * k) * speedup(m)).assign(s=3.0)
+    test["T"] = (10.0 + 90.0 + 2.0 * test["p_k"]) * speedup(test["m"])
+    predicted = harness.C3O(models=("basic_optimistic",)).fit(runs).predict(test)
+    np.testing.assert_allclose(predicted, test["T"], rtol=1e-6)
+
+
+def test_c3o_picks_its_model_by_leave_one_out_error_per_job():
+    ernest = c3o_runs(lambda m, s, k: 5.0 + 20.0 * s / m + 0.5 * m, job="a")
+    optimistic = c3o_runs(lambda m, s, k: (10.0 + 30.0 * s) * 12.0 / (10.0 + m), job="b")
+    model = harness.C3O(models=("ernest", "basic_optimistic")).fit(
+        pd.concat([ernest, optimistic]))
+    assert model.chosen() == {"a": "ernest", "b": "basic_optimistic"}
+    unseen = ernest.assign(job_id="c").iloc[:2]
+    assert np.isnan(model.predict(unseen)).all()  # C3O has no runs of the job
+
+
+def test_c3o_fits_the_median_of_repeated_configurations():
+    runs = c3o_runs(lambda m, s, k: 5.0 + 20.0 * s / m, repeats=3)
+    runs["T"] += np.tile([-1.0, 0.0, 50.0], len(runs) // 3)  # one slow repeat each
+    model = harness.C3O(models=("ernest",)).fit(runs)
+    np.testing.assert_allclose(model.fitted["j"][2].coefficients[:2], [5.0, 20.0], atol=1e-6)
+
+
+def test_c3o_default_tries_all_four_models():
+    runs = c3o_runs(lambda m, s, k: 5.0 + 20.0 * s / m)
+    model = harness.C3O().fit(runs.sample(12, random_state=0))
+    assert model.chosen()["j"] in harness.C3O_MODELS
+    assert np.isfinite(model.predict(runs)).all()
+
+
 def memory_series(run_id, share, executors=2, peak_per_gib=2e8, base=3e8):
     """An executor's memory: a base, then a step to a peak that grows with its input share."""
     rows = []

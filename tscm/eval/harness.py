@@ -226,36 +226,177 @@ class BlackBoxGbm:
         return np.exp(predicted) if self.log_target else predicted
 
 
-@dataclass
-class C3OGbm(BlackBoxGbm):
-    """C3O's GBM: the same features, fitted to runtime itself rather than its log.
+# C3O (Will et al., 2021), ported from dos-group/c3o at 4ee5a4b (RuntimePrediction/): its
+# four runtime models and its choice among them by leave-one-out error. Its features are
+# the scale-out first, then the execution context; here the context is every Tier 0
+# column but m, data size first, since C3O's Ernest takes its second feature as the
+# problem size. C3O fits one predictor per job, on the median runtime of each repeated
+# configuration.
 
-    Trees ignore monotone transforms of features, so an earlier version that differed from
-    the black box only in taking no log of the features made the same predictions.
+
+def _c3o_gbm(learning_rate: float = 0.1, n_estimators: int = 1000):
+    """C3O's GradientBoosting: standardized features, scikit-learn's GBM on runtime."""
+    from sklearn.ensemble import GradientBoostingRegressor
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    return Pipeline([("ss", StandardScaler()),
+                     ("gb", GradientBoostingRegressor(learning_rate=learning_rate,
+                                                      n_estimators=n_estimators,
+                                                      random_state=0))])
+
+
+def _c3o_poly3():
+    from sklearn.linear_model import LinearRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import PolynomialFeatures
+
+    return make_pipeline(PolynomialFeatures(3), LinearRegression())
+
+
+def _c3o_linear():
+    from sklearn.linear_model import LinearRegression
+
+    return LinearRegression()
+
+
+class _C3OErnest:
+    """C3O's ErnestModel: 1, size / scale-out, log scale-out, scale-out, by NNLS."""
+
+    @staticmethod
+    def _design(X):
+        scaleout, size = X[:, 0], X[:, 1]
+        return np.c_[np.ones_like(scaleout), size / scaleout, np.log(scaleout), scaleout]
+
+    def fit(self, X, y):
+        self.coefficients = nnls(self._design(X), np.asarray(y, float))[0]
+        return self
+
+    def predict(self, X):
+        return self._design(X) @ self.coefficients
+
+
+class _C3OScaleOut:
+    """C3O's SSModel: speedup over the smallest scale-out, from the largest group of runs
+    that differ in scale-out alone; flat beyond the largest scale-out seen."""
+
+    def __init__(self, regressor):
+        self.regressor = regressor
+
+    def fit(self, X, y):
+        if X.shape[1] > 1:
+            frame = pd.DataFrame(np.column_stack([X, y]))
+            groups = frame.groupby(list(range(1, X.shape[1])), dropna=False)
+            # C3O's sorted(groups, key=len)[-1]: of equally large groups, the last one.
+            largest = sorted((group for _, group in groups), key=len)[-1]
+            X, y = largest.iloc[:, [0]].to_numpy(), largest.iloc[:, -1].to_numpy()
+        self.low, self.high = X.min(), X.max()
+        self.regressor.fit(X, y)
+        return self
+
+    def predict(self, scaleout):
+        base = self.regressor.predict(np.array([[self.low]]))
+        runtime = self.regressor.predict(scaleout).astype(float)
+        runtime[scaleout.ravel() > self.high] = self.regressor.predict(np.array([[self.high]]))[0]
+        return runtime / base
+
+
+class _C3OOptimistic:
+    """C3O's OptimisticModel: the speedup curve times a model of the runtime projected to
+    the smallest scale-out, fitted on the context alone."""
+
+    def __init__(self, inputs, scaleout):
+        self.inputs, self.scaleout = inputs, _C3OScaleOut(scaleout)
+
+    def fit(self, X, y):
+        self.scaleout.fit(X, y)
+        projected = np.asarray(y, float) / self.scaleout.predict(X[:, [0]])
+        self.inputs.fit(X[:, 1:] if X.shape[1] > 1 else X[:, [0]], projected)
+        return self
+
+    def predict(self, X):
+        context = X[:, 1:] if X.shape[1] > 1 else X[:, [0]]
+        return self.scaleout.predict(X[:, [0]]) * self.inputs.predict(context)
+
+
+C3O_MODELS = {
+    "basic_optimistic": lambda: _C3OOptimistic(_c3o_linear(), _c3o_poly3()),
+    "optimistic_gbm": lambda: _C3OOptimistic(_c3o_gbm(0.05, 300), _c3o_gbm(0.5, 50)),
+    "gbm": _c3o_gbm,
+    "ernest": _C3OErnest,
+}
+
+
+@dataclass
+class C3O:
+    """C3O's runtime predictor, or one of its models (``models``), fitted per job.
+
+    With several models it picks, per job, the one with the lowest leave-one-out mean
+    absolute error and refits it on all the job's configurations, as C3O's Predictor does.
+    A test run of a job with no training runs gets NaN: C3O predicts only jobs it has runs
+    of, and a baseline with a non-finite MAPE is left out of the frozen comparisons.
     """
 
-    log_target: bool = False
+    models: tuple[str, ...] = tuple(C3O_MODELS)
+    fitted: dict = field(default_factory=dict)  # job -> (columns, model name, model)
 
+    @staticmethod
+    def _columns(frame: pd.DataFrame) -> list[str]:
+        context = [c for c in tier0_columns(frame, exclude=("m",)) if frame[c].notna().all()]
+        return ["m", *sorted(context, key=lambda c: c != "s")]
 
-@dataclass
-class C3OOptimistic:
-    """C3O's optimistic model: a scale-out curve times a correction from everything else.
+    @staticmethod
+    def _by_job(frame: pd.DataFrame):
+        if "job_id" not in frame:
+            return [(None, frame)]
+        return list(frame.groupby("job_id", sort=False))
 
-    The correction sees every Tier 0 column but the machine count, which the curve models.
-    """
-
-    scale_out: Ernest | None = None
-    correction: BlackBoxGbm | None = None
+    def _choose(self, X, y) -> str:
+        if len(self.models) == 1 or len(y) < 3:
+            return self.models[0]
+        errors = {}
+        for name in self.models:
+            folds = []
+            for i in range(len(y)):
+                keep = np.arange(len(y)) != i
+                model = C3O_MODELS[name]().fit(X[keep], y[keep])
+                folds.append(abs(float(model.predict(X[[i]])[0]) - y[i]))
+            errors[name] = float(np.mean(folds))
+        return min(errors, key=errors.get)
 
     def fit(self, train):
-        self.scale_out = Ernest().fit(train)
-        ratio = train.assign(ratio=train["T"].to_numpy(float)
-                             / np.maximum(self.scale_out.predict(train), 1e-9))
-        self.correction = BlackBoxGbm(target="ratio", exclude=("m",)).fit(ratio)
+        self.fitted = {}
+        for job, rows in self._by_job(train):
+            columns = self._columns(rows)
+            medians = rows.groupby(columns, dropna=False)["T"].median().reset_index()
+            X, y = medians[columns].to_numpy(float), medians["T"].to_numpy(float)
+            name = self._choose(X, y)
+            self.fitted[job] = columns, name, C3O_MODELS[name]().fit(X, y)
         return self
 
     def predict(self, test):
-        return self.scale_out.predict(test) * self.correction.predict(test)
+        test = test.reset_index(drop=True)
+        predicted = np.full(len(test), np.nan)
+        for job, rows in self._by_job(test):
+            if job not in self.fitted:
+                continue
+            columns, _, model = self.fitted[job]
+            predicted[rows.index] = model.predict(rows.reindex(columns=columns).to_numpy(float))
+        return predicted
+
+    def chosen(self) -> dict:
+        """The model picked for each job."""
+        return {job: name for job, (_, name, _) in self.fitted.items()}
+
+
+def C3OGbm() -> C3O:  # noqa: N802 - kept as the baseline's name
+    """C3O's GBM alone."""
+    return C3O(models=("gbm",))
+
+
+def C3OOptimistic() -> C3O:  # noqa: N802
+    """C3O's optimistic model with GBM parts (OptimisticGradientBoosting) alone."""
+    return C3O(models=("optimistic_gbm",))
 
 
 @dataclass
@@ -484,10 +625,23 @@ def default_baselines() -> dict[str, Baseline]:
     return {
         "ernest": Ernest(),
         "bell": Bell(),
+        "c3o": C3O(),
         "c3o_gbm": C3OGbm(),
         "c3o_optimistic": C3OOptimistic(),
         "black_box_gbm": BlackBoxGbm(),
     }
+
+
+def all_baselines(corpus: pd.DataFrame | None = None) -> dict[str, Baseline]:
+    """The default baselines and Bellamy, for the evaluation proper.
+
+    Bellamy pretrains a network per algorithm (12 trials of up to 2,500 epochs), minutes
+    each, so `evaluate` does not run it by default. ``corpus`` adds other contexts' runs
+    to its pretraining, such as C3O's (`experiments/external.py`, `c3o_corpus`).
+    """
+    from tscm.eval.bellamy import Bellamy
+
+    return {**default_baselines(), "bellamy": Bellamy(corpus=corpus)}
 
 
 def report_by_family(
