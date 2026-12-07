@@ -10,7 +10,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.11 is pinned in `.python-ver
 
 ```bash
 uv sync                      # core package, including python-chi and the OpenStack CLI
-uv sync --extra gpu          # adds torch: step and memory hooks, DNNPerf's training graphs
+uv sync --extra gpu          # torch, torchvision, onnx: hooks and the GPU baselines' graphs
 uv sync --extra symbolic     # adds PySR; its first import downloads Julia (about 1.4 GB)
 uv sync --all-extras         # all of them (each uv sync removes the extras it is not given)
 uv run pytest -m "not slow"  # fast tests
@@ -364,7 +364,9 @@ enforces this, and reports each milestone target as passed, failed or not measur
   JAX and retrained on its public data (`tcpp/eval/gpumemnet.py`): it reaches 0.98 (MLP),
   0.84–0.85 (CNN) and 0.85 (transformer) bin accuracy on its test split, as its repository
   reports, and computes its features for our runs' models as its data cleaners did.
-  TraPPM's training data is gone (its weights predict an A100). C3O is ported from its
+  TraPPM is ported to JAX (`tcpp/eval/trappm.py`): its graph autoencoder is reused and its
+  regressor, whose training data is gone, is retrained on our runs; with its released
+  weights, the port reproduces its own example report exactly. C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
   own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
   optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no

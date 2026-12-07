@@ -15,14 +15,16 @@ and refuses any whose hash differs.
   Face): 3,000 MLP, 9,000 CNN and 5,011 Transformer training configurations of generated
   models on one A100 (40 GB), with peak GPU memory and whether the run ran out of memory.
   Its estimators are retrained on them (`tcpp/eval/gpumemnet.py`).
+- TraPPM's weights (karthickai/trappm, MIT, archived): its graph autoencoder, which
+  depends on model graphs only and is reused (`tcpp/eval/trappm.py`); two of its
+  regressors trained on A100 runs, and its example ResNet-101 graph, which check the
+  port against its own report. The weights are pickles: load them only with
+  torch.load(weights_only=True).
 
 Not fetched, and why (ARCHITECTURE.md, Evaluation plan):
 
-- TraPPM (karthickai/trappm, MIT, archived): its training data link is dead (HTTP 404 in
-  December 2026). The repository holds weights pretrained on A100 measurements of
-  torchvision and timm vision models, which take no hardware features, so they predict
-  an A100, not our V100s. The weights are pickles: load them only with
-  torch.load(weights_only=True).
+- TraPPM's training data: the link is dead (HTTP 404 in December 2026), so its regressor
+  is retrained on our runs.
 - DNNPerf: no code or data was released. It was trained on thousands of TensorFlow 1.13
   (P40) and PyTorch 1.5.1 (P100) configurations; the reimplementation
   (`tcpp/eval/dnnperf.py`) trains on our runs alone.
@@ -64,6 +66,7 @@ C3O = "dos-group/c3o-experiments", "ccdbbaa4142225d7c057aeabde6cf1d09eae7efb", "
 BELLAMY = "dos-group/bellamy-runtime-prediction", "08272a2aa004c44ce59c1334e2cc847b75900618", \
     "GPL-3.0"
 GPUMEMNET = "itu-rad/GPUMemNet", "1029288675829c55ad027936fe086ce5380736b0", "Apache-2.0"
+TRAPPM = "karthickai/trappm", "ef155de5d6c9c6d17bd5b340fc99a67430237118", "MIT"
 
 SOURCES = (
     Source(*C3O[:2], "grep.tsv",
@@ -92,6 +95,14 @@ SOURCES = (
            "3da214ca99692da6f6a4ae1f4346fae162ff6037e9d590284105551ce7b01e30", GPUMEMNET[2]),
     Source(*GPUMEMNET[:2], "Datasets/Transformers/transformer_data.csv",
            "957857b58141220d9fc7acd663ebd977d424d0cd940b248897efbe7e2f8e8815", GPUMEMNET[2]),
+    Source(*TRAPPM[:2], "trappm/models/autoenc_343.pth",
+           "ba29dd4ec8aa36dcb78242eceb6e6a60ca2b4901fb6ced205968200eb4988671", TRAPPM[2]),
+    Source(*TRAPPM[:2], "trappm/models/fold_1_Train_Step_Time.pth",
+           "083f31eaa986aada6b3531d4f6c2801c026c9e3df3df7e6478375c5a433332ee", TRAPPM[2]),
+    Source(*TRAPPM[:2], "trappm/models/fold_1_Train_Gpu_Memory_Mb.pth",
+           "59bc2aa59b95136a13f714ed209b1c6b9f2aff96dc2973b6a7ce0553d314fef5", TRAPPM[2]),
+    Source(*TRAPPM[:2], "examples/resnet101_32.onnx",
+           "0eba01949f5a005c66661c1b8e23b0a353a2f0dd2b66e5ad52f8212d91588e9a", TRAPPM[2]),
 )
 
 

@@ -1,10 +1,11 @@
 """Evaluation: the splits that each test one claim, baselines, metrics and ablations.
 
 Baselines implemented here are the ones that need nothing beyond the runs table. Bellamy
-(`tcpp.eval.bellamy`), DNNPerf (`tcpp.eval.dnnperf`) and GPUMemNet (`tcpp.eval.gpumemnet`,
-retrained on its public data) have their own modules; the last two predict the GPU runs
-table. TraPPM and QualX need their authors' models and data. Each is a class with
-``fit(train)`` and ``predict(test)``, which slots into ``evaluate``.
+(`tcpp.eval.bellamy`), DNNPerf (`tcpp.eval.dnnperf`), GPUMemNet (`tcpp.eval.gpumemnet`,
+retrained on its public data) and TraPPM (`tcpp.eval.trappm`, its regressor retrained on
+our runs) have their own modules; the last three predict the GPU runs table. QualX needs
+its authors' model and data. Each is a class with ``fit(train)`` and ``predict(test)``,
+which slots into ``evaluate``.
 """
 
 from __future__ import annotations
@@ -646,23 +647,29 @@ def all_baselines(corpus: pd.DataFrame | None = None) -> dict[str, Baseline]:
     return {**default_baselines(), "bellamy": Bellamy(corpus=corpus)}
 
 
-def gpu_baselines(graphs=None, gpumemnet_root=None) -> dict[str, Baseline]:
+def gpu_baselines(graphs=None, external_root=None, trappm_graphs=None) -> dict[str, Baseline]:
     """The GPU baselines, each predicting one column of the GPU runs table.
 
-    DNNPerf is one model per outcome: step time (T_step) and peak GPU memory (G_peak).
-    ``graphs`` maps a run's row to its training graph (default: traced from its model on
-    CPU fake tensors, `dnnperf_graph.row_graph`). GPUMemNet predicts G_peak's bin and
-    trains on its public datasets (under ``gpumemnet_root``, default results/external),
-    not on the runs it is given.
+    DNNPerf and TraPPM are one model per outcome: step time (T_step) and peak GPU memory
+    (G_peak), trained on the runs given to ``fit``. ``graphs`` maps a run's row to its
+    training graph for DNNPerf (default: traced from its model on CPU fake tensors,
+    `dnnperf_graph.row_graph`), ``trappm_graphs`` to its ONNX graph for TraPPM (default
+    `trappm.row_graph`). GPUMemNet predicts G_peak's bin and trains on its public
+    datasets, not on the runs it is given. Its data and TraPPM's autoencoder are under
+    ``external_root`` (default results/external; `experiments/external.py` fetches them).
     """
     from tcpp.eval.dnnperf import DNNPerf
     from tcpp.eval.gpumemnet import GPUMemNet
+    from tcpp.eval.trappm import TraPPM
 
     extra = {} if graphs is None else {"graphs": graphs}
-    memnet = {} if gpumemnet_root is None else {"root": gpumemnet_root}
+    root = {} if external_root is None else {"root": external_root}
+    onnx = {} if trappm_graphs is None else {"graphs": trappm_graphs}
     return {"dnnperf_step": DNNPerf(target="T_step", **extra),
             "dnnperf_memory": DNNPerf(target="G_peak", **extra),
-            "gpumemnet": GPUMemNet(**memnet)}
+            "gpumemnet": GPUMemNet(**root),
+            "trappm_step": TraPPM(target="T_step", **root, **onnx),
+            "trappm_memory": TraPPM(target="G_peak", **root, **onnx)}
 
 
 def report_by_family(

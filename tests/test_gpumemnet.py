@@ -161,7 +161,7 @@ def test_models_without_an_estimator_are_refused():
 def test_gpu_baselines_include_gpumemnet(tmp_path):
     from tcpp.eval import harness
 
-    baselines = harness.gpu_baselines(gpumemnet_root=tmp_path)
+    baselines = harness.gpu_baselines(external_root=tmp_path)
     assert isinstance(baselines["gpumemnet"], gm.GPUMemNet)
     assert baselines["gpumemnet"].root == tmp_path
 
