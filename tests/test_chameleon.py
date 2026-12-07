@@ -1,5 +1,6 @@
 """Provisioning, the batch runner and calibration, against stand-ins for python-chi and SSH."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -259,18 +260,38 @@ def test_spark_setup_checks_the_tarball_and_adds_the_listener():
 
 def test_setup_scripts_are_valid_bash():
     for script in (chameleon.node_setup_script(True, spark=True, dcgm=True),
-                   chameleon.spark_download_script([WORKER]),
-                   chameleon.spark_download_script([])):
+                   chameleon.spark_distribute_script([WORKER]),
+                   chameleon.spark_distribute_script([])):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
 
-def test_spark_is_downloaded_once_and_copied_to_workers():
-    script = chameleon.spark_download_script([WORKER, "10.0.0.3"])
-    assert script.count("curl") == 1 and chameleon.SPARK_URL in script
+def test_the_head_checks_spark_and_copies_it_to_workers():
+    script = chameleon.spark_distribute_script([WORKER, "10.0.0.3"])
+    assert "curl" not in script and chameleon.SPARK_URL not in script  # uploaded, not fetched
+    assert script.index("sha512sum -c") < script.index("scp")
     assert f"scp -q $HOME/spark.tgz {WORKER}:spark.tgz &" in script and "wait" in script
 
 
-def test_spark_nodes_need_the_built_listener(tmp_path):
+def fake_spark(tmp_path, monkeypatch) -> Path:
+    """A stand-in tarball, with the pinned hash set to its own."""
+    tarball = tmp_path / "spark.tgz"
+    tarball.write_bytes(b"not really spark")
+    monkeypatch.setattr(chameleon, "SPARK_SHA512", hashlib.sha512(b"not really spark").hexdigest())
+    return tarball
+
+
+def test_spark_is_fetched_once_here_and_checked(tmp_path, monkeypatch):
+    source = fake_spark(tmp_path, monkeypatch)
+    cache = tmp_path / "cache" / "spark.tgz"
+    assert chameleon.fetch_spark(cache, url=source.as_uri()) == cache
+    assert cache.read_bytes() == source.read_bytes()
+    assert chameleon.fetch_spark(cache, url="file:///nowhere") == cache  # cached: no fetch
+    cache.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="SHA-512"):
+        chameleon.fetch_spark(cache)
+
+
+def test_spark_nodes_need_the_built_listener(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="sbt package"):
         chameleon.prepare_nodes(cluster(FakeShell()), tmp_path, gpu=False, spark=True)
     jar = tmp_path / chameleon.LISTENER_JAR
@@ -282,13 +303,21 @@ def test_spark_nodes_need_the_built_listener(tmp_path):
     with zipfile.ZipFile(jar, "w") as archive:
         for name in chameleon.LISTENER_CLASSES:
             archive.writestr(name, b"")
+    # Spark must be here already: a lease never waits on the Apache archive.
+    with pytest.raises(FileNotFoundError, match="fetch_spark"):
+        chameleon.prepare_nodes(cluster(FakeShell()), tmp_path, gpu=False, spark=True,
+                                spark_tarball=tmp_path / "missing.tgz")
+    tarball = fake_spark(tmp_path, monkeypatch)
     shell = FakeShell()
-    chameleon.prepare_nodes(cluster(shell), tmp_path, gpu=False, spark=True)
+    chameleon.prepare_nodes(cluster(shell), tmp_path, gpu=False, spark=True,
+                            spark_tarball=tarball)
     copied = [argv[-1] for argv in shell.calls if argv[0] == "rsync" and str(jar) in argv]
     assert copied == [f"cc@{FIP}:~/tcpp-listener.jar", f"cc@{WORKER}:~/tcpp-listener.jar"]
+    uploaded = [argv[-1] for argv in shell.calls if argv[0] == "rsync" and str(tarball) in argv]
+    assert uploaded == [f"cc@{FIP}:~/spark.tgz"]  # to the head only
     head = shell.commands(HEAD)
-    assert chameleon.SPARK_URL in head[0]  # only the head downloads Spark
-    assert all(chameleon.SPARK_URL not in c for c in shell.commands(WORKER))
+    assert f"scp -q $HOME/spark.tgz {WORKER}:spark.tgz" in head[0]
+    assert not any(chameleon.SPARK_URL in c for c in head + shell.commands(WORKER))
 
 
 def test_spark_partitions_send_listener_events_to_a_known_place():
@@ -356,10 +385,50 @@ def test_runs_are_capped_on_the_node_and_skipped_near_the_lease_end(tmp_path):
     plan = BatchPlan("gpu_v100", 1, 2.0, [slot("a", (0,), 0.0, 1.0)])
     shell = timed_shell(log)
     chameleon.run_batch(plan, cluster(shell, hosts=[HEAD]), commands, tmp_path)
-    assert shell.commands(HEAD)[0].startswith("timeout 108 bash -lc")  # 3 x 0.01 h
+    # 3 x 0.01 h is 108 s, under the floor: Spark start-up alone is most of a short run.
+    assert shell.commands(HEAD)[0].startswith(f"timeout {chameleon.MIN_RUN_SECONDS:.0f} bash -lc")
     late = chameleon.run_batch(plan, cluster(FakeShell(), hosts=[HEAD]), commands, tmp_path,
                                deadline=time.time() + 60)
     assert late[0].returncode is None and "too soon" in late[0].note
+
+
+class SlowSetup(FakeShell):
+    """Setup runs out of time; records each ssh command's timeout."""
+
+    def __call__(self, argv, capture_output=True, text=True, check=False, timeout=None):
+        with self.lock:
+            self.calls.append(argv)
+            self.timeouts = getattr(self, "timeouts", []) + [(argv[-1], timeout)]
+        if argv[-1] == "SETUP":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def test_setup_has_its_own_time_and_teardown_always_runs(tmp_path):
+    plan = BatchPlan("gpu_v100", 1, 2.0, [slot("a", (0,), 0.0, 1.0)])
+
+    def with_setup(s, hosts):
+        return chameleon.RunCommand(f"run {s.run.run_id}", "/out", setup="SETUP",
+                                    teardown="TEARDOWN")
+
+    shell = SlowSetup()
+    (record,) = chameleon.run_batch(plan, cluster(shell, hosts=[HEAD]), with_setup, tmp_path)
+    timeouts = dict(shell.timeouts)
+    assert timeouts["SETUP"] == chameleon.SETUP_SECONDS  # not the run's 5 minutes
+    assert record.returncode is None and record.note.startswith("setup timed out after 600 s")
+    assert not any(c.startswith("timeout ") for c in shell.commands(HEAD))  # never started
+    assert shell.commands(HEAD)[-1] == "TEARDOWN"  # even so, the cluster is stopped
+
+    failing = FakeShell(lambda argv: (1, "") if argv[-1] == "TEARDOWN" else (0, ""))
+    (record,) = chameleon.run_batch(plan, cluster(failing, hosts=[HEAD]), with_setup, tmp_path)
+    assert record.ok and record.note == "teardown failed: returncode 1"  # the run still counts
+
+
+def test_teardown_stops_every_worker_then_the_master():
+    script = chameleon.spark_teardown_script(["a", "b"])
+    assert script.count("stop-worker.sh") == 2 and "ssh b " in script
+    assert script.index("stop-worker.sh") < script.index("stop-master.sh")
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
 
 def test_records_fill_the_runs_table(tmp_path):

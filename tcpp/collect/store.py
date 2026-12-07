@@ -7,6 +7,7 @@ peak memory and duration, which a per-stage row cannot hold, so tasks get a thir
 from __future__ import annotations
 
 import json
+import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,6 +94,31 @@ class Store:
         directory = Path(self.root) / table
         directory.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(directory / f"part-{uuid.uuid4().hex}.parquet", index=False)
+
+    def remove_runs(self, run_ids, backup: Path | None = None) -> dict[str, int]:
+        """Delete every row of these runs from every table; return rows removed per table.
+
+        Only the parts holding them are rewritten, and a part left empty is deleted. With
+        ``backup``, each affected part is first copied there as <table>/<part>, so the
+        removal can be undone by copying them back over.
+        """
+        run_ids = set(run_ids)
+        removed = {}
+        for table in TABLES:
+            for part in sorted((Path(self.root) / table).glob("*.parquet")):
+                frame = pd.read_parquet(part)
+                drop = frame["run_id"].isin(run_ids)
+                if not drop.any():
+                    continue
+                if backup is not None:
+                    (Path(backup) / table).mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(part, Path(backup) / table / part.name)
+                if drop.all():
+                    part.unlink()
+                else:
+                    frame[~drop].reset_index(drop=True).to_parquet(part, index=False)
+                removed[table] = removed.get(table, 0) + int(drop.sum())
+        return removed
 
     def load(self, table: str, job_id: str | None = None) -> pd.DataFrame:
         parts = sorted((Path(self.root) / table).glob("*.parquet"))

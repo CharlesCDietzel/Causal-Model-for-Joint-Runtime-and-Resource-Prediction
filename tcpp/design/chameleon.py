@@ -20,11 +20,14 @@ RC file). SSH and rsync run as local subprocesses through the head node's floati
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
+import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -59,6 +62,9 @@ SPARK_SHA512 = ("3d8e3f082c602027d540771e9eba9987f8ea955e978afc29e1349eb6e3f9fe3
                 "543e3d3de52dff048ebbd789730454c96447c86ff5b60a98d72620a0f082b355")
 SPARK_HOME = "/opt/spark"
 SPARK_TARBALL = "~/spark.tgz"
+# The tarball, fetched once here (`fetch_spark`) and uploaded to each lease: the head's
+# download from the Apache archive took 40 minutes on the smoke lease (about 150 KB/s).
+SPARK_CACHE = Path.home() / ".cache" / "tcpp" / f"spark-{SPARK_VERSION}-bin-hadoop3.tgz"
 SPARK_EVENTS_DIR = "/home/cc/tcpp-events"  # spark.tcpp.output: where the listener writes
 JAVA_PACKAGE = "openjdk-17-jre-headless"  # Spark 3.5 runs on Java 8, 11 or 17
 # What jobs/tpcds_data.py needs to compile the TPC-DS kit's dsdgen on a Spark node.
@@ -480,18 +486,16 @@ def node_setup_script(gpu: bool, spark: bool = False, dcgm: bool = False,
     return "\n".join(lines) + "\n"
 
 
-def spark_download_script(workers: Sequence[str]) -> str:
-    """Run on the head: fetch Spark once, check it, and copy it to the workers.
+def spark_distribute_script(workers: Sequence[str]) -> str:
+    """Run on the head: check the uploaded Spark tarball and copy it to the workers.
 
-    The Apache archive is slow and the tarball is 400 MB, so the head downloads it and the
-    workers get it over the private network (with the key `Cluster.connect_nodes` set up).
+    `prepare_nodes` uploads the tarball to the head alone; the workers get it over the
+    private network (with the key `Cluster.connect_nodes` set up), which is much faster.
     """
     tarball = SPARK_TARBALL.replace("~", "$HOME")
-    check = f'echo "{SPARK_SHA512}  {tarball}" | sha512sum -c --quiet'
     lines = [
         "set -euo pipefail",
-        f"{check} 2>/dev/null || curl -fsSL -o {tarball} {SPARK_URL}",
-        check,
+        f'echo "{SPARK_SHA512}  {tarball}" | sha512sum -c --quiet',
     ]
     lines += [f"scp -q {tarball} {host}:spark.tgz &" for host in workers]
     if workers:
@@ -503,6 +507,46 @@ def spark_download_script(workers: Sequence[str]) -> str:
 # start, and so every run fails, if one is missing.
 LISTENER_CLASSES = ("org/apache/spark/tcpp/TcppListener.class",
                     "org/apache/spark/tcpp/TcppPlugin.class")
+
+
+def _sha512(path: Path) -> str:
+    digest = hashlib.sha512()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch_spark(path: str | Path = SPARK_CACHE, url: str = SPARK_URL) -> Path:
+    """The Spark tarball at ``path``, downloaded first if it is not there; hash checked.
+
+    Run it before a lease starts: the download is slow, and a lease pays for every minute.
+    """
+    path = Path(path)
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(path.suffix + ".part")
+        request = urllib.request.Request(url, headers={"User-Agent": "tscm-fetch"})
+        with urllib.request.urlopen(request) as response, open(partial, "wb") as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+        partial.replace(path)
+    if _sha512(path) != SPARK_SHA512:
+        raise ValueError(f"{path} does not match Spark {SPARK_VERSION}'s SHA-512; delete it "
+                         "and fetch again")
+    return path
+
+
+def spark_inputs(repo: str | Path = ".", listener_jar: str | Path | None = None,
+                 tarball: str | Path | None = None, fetch: bool = True) -> tuple[Path, Path]:
+    """The listener jar and Spark tarball a Spark lease needs, checked before it starts.
+
+    With ``fetch``, a missing tarball is downloaded (`fetch_spark`); otherwise it raises.
+    """
+    jar = _listener_jar(repo, listener_jar)
+    path = Path(tarball) if tarball else SPARK_CACHE
+    if not path.is_file() and not fetch:
+        raise FileNotFoundError(f"Spark tarball {path} not found; run chameleon.fetch_spark()")
+    return jar, fetch_spark(path)
 
 
 def _listener_jar(repo: str | Path, listener_jar: str | Path | None) -> Path:
@@ -521,19 +565,24 @@ def _listener_jar(repo: str | Path, listener_jar: str | Path | None) -> Path:
 
 
 def prepare_nodes(cluster: Cluster, repo: str | Path, gpu: bool, *, spark: bool = False,
-                  dcgm: bool = False, listener_jar: str | Path | None = None) -> None:
+                  dcgm: bool = False, listener_jar: str | Path | None = None,
+                  spark_tarball: str | Path | None = None) -> None:
     """Copy the repository (and for Spark, Spark and the listener) to every node, then set up.
 
     With ``spark``, the listener jar must be built first (``sbt package`` in
-    tcpp/collect/listener); ``listener_jar`` defaults to where sbt puts it in ``repo``.
+    tcpp/collect/listener); ``listener_jar`` defaults to where sbt puts it in ``repo``. The
+    Spark tarball (``spark_tarball``, by default SPARK_CACHE) must be here already: check
+    both with `spark_inputs` before the lease starts, which also fetches the tarball.
     """
-    jar = _listener_jar(repo, listener_jar) if spark else None
+    if spark:
+        jar, tarball = spark_inputs(repo, listener_jar, spark_tarball, fetch=False)
     script = node_setup_script(gpu, spark, dcgm)  # validates the options before any copying
     cluster.push(repo, REMOTE_REPO, excludes=REPO_EXCLUDES)
     if spark:
         cluster.push_file(jar, REMOTE_LISTENER_JAR)
-        download = spark_download_script(cluster.hosts[1:])
-        cluster.run(cluster.head, f"bash -c {shlex.quote(download)}")
+        cluster.push_file(tarball, SPARK_TARBALL, hosts=[cluster.head])
+        distribute = spark_distribute_script(cluster.hosts[1:])
+        cluster.run(cluster.head, f"bash -c {shlex.quote(distribute)}")
     cluster.run_all(f"bash -c {shlex.quote(script)}")
 
 
@@ -546,12 +595,27 @@ class RunCommand:
 
     ``setup`` runs first, for example `spark_partition_script` for the slot's hosts, or
     `between_runs_script` when the hosts were used by an earlier slot. ``results`` is a
-    remote directory copied back afterwards.
+    remote directory copied back afterwards. ``teardown`` runs last, whatever happened,
+    for example `spark_teardown_script`, so no daemon outlives its run.
     """
 
     command: str
     results: str
     setup: str | None = None
+    teardown: str | None = None
+
+
+# A run's time limit is timeout_factor x its P75 duration, but never under MIN_RUN_SECONDS:
+# Spark start-up alone is most of a short run. Setup and teardown have their own limit: on
+# the smoke lease, setup (stopping daemons, flushing freshly written data, starting a
+# cluster) outlasted a 2-minute run limit, and the run never started.
+MIN_RUN_SECONDS = 300.0
+SETUP_SECONDS = 600.0
+
+
+def run_limit(hours_p75: float, timeout_factor: float) -> float:
+    """Seconds a run may take, before any cap from the lease's end."""
+    return max(hours_p75 * 3600.0 * timeout_factor, MIN_RUN_SECONDS)
 
 
 @dataclass
@@ -768,12 +832,22 @@ def run_batch(
     return [records[slot.run.run_id] for slot in order]
 
 
+class _SetupTimeout(Exception):
+    def __init__(self, seconds: float):
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
 def _execute_slot(slot, cluster, commands, results_dir, timeout_factor, deadline) -> RunRecord:
     hosts = [cluster.hosts[i] for i in slot.nodes]
     spec = commands(slot, hosts)
-    limit = max(slot.run.hours_p75 * 3600.0 * timeout_factor, 60.0)
-    if deadline is not None:
-        limit = min(limit, deadline - time.time() - 300.0)  # leave time to copy results back
+
+    def remaining(limit: float) -> float:
+        if deadline is None:
+            return limit
+        return min(limit, deadline - time.time() - 300.0)  # leave time to copy results back
+
+    limit = remaining(run_limit(slot.run.hours_p75, timeout_factor))
     record = dict(run_id=slot.run.run_id, job_id=slot.run.job_id, phase=slot.run.phase,
                   lease_id=cluster.lease_id, hosts=tuple(hosts), sharing_mode=slot.mode,
                   co_runners=tuple(slot.co_runners), results=str(results_dir / slot.run.run_id))
@@ -784,11 +858,21 @@ def _execute_slot(slot, cluster, commands, results_dir, timeout_factor, deadline
     returncode, note = None, ""
     try:
         if spec.setup:
-            cluster.run(hosts[0], spec.setup, timeout=limit)
-        remote = f"timeout {int(limit)} bash -lc {shlex.quote(spec.command)}"
-        returncode = cluster.run(hosts[0], remote, check=False, timeout=limit + 60).returncode
-        if returncode == 124:
-            returncode, note = None, f"timed out after {limit:.0f} s"
+            try:
+                cluster.run(hosts[0], spec.setup, timeout=remaining(SETUP_SECONDS))
+            except subprocess.TimeoutExpired as error:
+                raise _SetupTimeout(error.timeout) from error
+        limit = remaining(limit)
+        if limit <= 0:
+            note = "not run: the lease ends too soon after setup"
+        else:
+            remote = f"timeout {int(limit)} bash -lc {shlex.quote(spec.command)}"
+            returncode = cluster.run(hosts[0], remote, check=False,
+                                     timeout=limit + 60).returncode
+            if returncode == 124:
+                returncode, note = None, f"timed out after {limit:.0f} s"
+    except _SetupTimeout as error:
+        note = f"setup timed out after {error.seconds:.0f} s"
     except subprocess.TimeoutExpired:
         note = f"timed out after {limit:.0f} s"
     except subprocess.CalledProcessError as error:
@@ -798,6 +882,14 @@ def _execute_slot(slot, cluster, commands, results_dir, timeout_factor, deadline
         cluster.pull(hosts[0], spec.results, results_dir / slot.run.run_id)
     except subprocess.CalledProcessError as error:
         note = (note + "; " if note else "") + "results not copied: " + (error.stderr or "")[-300:]
+    if spec.teardown:
+        try:
+            done = cluster.run(hosts[0], spec.teardown, check=False, timeout=SETUP_SECONDS)
+            failed = f"returncode {done.returncode}" if done.returncode else ""
+        except subprocess.TimeoutExpired:
+            failed = f"timed out after {SETUP_SECONDS:.0f} s"
+        if failed:
+            note = (note + "; " if note else "") + f"teardown failed: {failed}"
     return RunRecord(**record, start_time=started, end_time=ended, returncode=returncode,
                      note=note)
 
@@ -872,6 +964,20 @@ def spark_partition_script(
         f"ssh {host} {spark_home}/sbin/start-worker.sh spark://{master}:7077{limits}"
         for host in hosts
     ]
+    return "\n".join(lines) + "\n"
+
+
+def spark_teardown_script(hosts: Sequence[str], spark_home: str = SPARK_HOME) -> str:
+    """Run on the first host after a run: stop the partition's workers, then its master.
+
+    A worker left running reconnects to any master later started at the same address. On
+    the smoke lease, one-machine runs on the 8-machine clusters' head got that cluster's
+    idle workers, so they ran on 3-4 machines alongside other runs.
+    """
+    lines = ["#!/usr/bin/env bash"]
+    lines += [f"ssh {host} {spark_home}/sbin/stop-worker.sh >/dev/null 2>&1 || true"
+              for host in hosts]
+    lines.append(f"{spark_home}/sbin/stop-master.sh >/dev/null 2>&1 || true")
     return "\n".join(lines) + "\n"
 
 
@@ -1151,7 +1257,7 @@ def execute_batch(
     with `packing.split_lease` first. With a ``budget``, the batch is refused if its
     planned SUs exceed what is available, and the SUs actually used are charged at release.
     ``spark``, ``dcgm`` and ``listener_jar`` go to `prepare_nodes`; a missing listener jar
-    is reported before the lease is created.
+    is reported, and the Spark tarball fetched, before the lease is created.
     """
     hours = plan.makespan + SETUP_HOURS
     rate = plan.rate
@@ -1160,7 +1266,7 @@ def execute_batch(
         raise ValueError(f"batch needs about {planned:.1f} SU, only {budget.available:.1f} left")
     node_setup_script(gpus > 0, spark, dcgm)  # reject bad options before spending SUs
     if spark:
-        _listener_jar(repo, listener_jar)
+        spark_inputs(repo, listener_jar)  # fetches Spark here, before the lease starts
     cluster = provision(name, plan.node_type, plan.lease_nodes, hours, key_name=key_name,
                         key_file=key_file, site=site, gpus=gpus, image=image,
                         floating_ip=floating_ip, rate=rate, runner=runner)

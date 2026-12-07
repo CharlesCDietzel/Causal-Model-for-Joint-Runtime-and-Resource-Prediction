@@ -686,3 +686,25 @@ def test_the_plugin_measures_m_base_on_a_local_cluster():
     peaks = [e["memory"] for e in events if e["event"] == "executor_peak"
              and e["executor_id"] != "driver"]
     assert min(peaks) > 1.5 * GiB
+
+
+def test_runs_can_be_removed_from_every_table(tmp_path):
+    target = store.Store(tmp_path / "store")
+    events = store.read_events(FIXTURES / "memory_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=4, shuffle_partitions=16)
+    for run_id in ("keep", "drop"):
+        runs, stages, tasks = store.ingest_listener(events, cfg, run_id, "sort", "simple")
+        for table, frame in (("runs", runs), ("stages", stages), ("tasks", tasks),
+                             ("memory", store.memory_rows(events, run_id))):
+            target.append(table, frame)
+    assert set(target.load("runs")["run_id"]) == {"keep", "drop"}  # a part per run and table
+    removed = target.remove_runs(["drop", "absent"], backup=tmp_path / "backup")
+    assert removed == {"runs": 1, "stages": len(stages), "tasks": len(tasks),
+                       "memory": len(store.memory_rows(events, "drop"))}
+    for table in ("runs", "stages", "tasks", "memory"):
+        assert set(target.load(table)["run_id"]) == {"keep"}
+        assert len(list((tmp_path / "backup" / table).glob("*.parquet"))) == 1
+    # A part holding both runs is rewritten without the removed one.
+    target.append("runs", pd.concat([runs.assign(run_id="a"), runs.assign(run_id="b")]))
+    assert target.remove_runs(["a"]) == {"runs": 1}
+    assert sorted(target.load("runs")["run_id"]) == ["b", "keep"]

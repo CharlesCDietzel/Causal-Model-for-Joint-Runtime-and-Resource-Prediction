@@ -1016,7 +1016,7 @@ The interpolation targets follow published accuracy: Ernest and C3O report 5–1
 
 ## Budget plan
 
-The project's Chameleon allocation is 20,000 SU shared by 16 people, and this work may spend at most 1,250 SU. An 8-node CPU lease costs 8 SU per hour, so the whole share buys about 156 hours of one 8-node cluster. The plan fits the evaluation into that share by sizing inputs to the budget, not the budget to the inputs. Its durations are estimates until the first Spark smoke batch measures real ones; re-cost the plan then.
+The project's Chameleon allocation is 20,000 SU shared by 16 people, and this work may spend at most 1,250 SU. An 8-node CPU lease costs 8 SU per hour, so the whole share buys about 156 hours of one 8-node cluster. The plan fits the evaluation into that share by sizing inputs to the budget, not the budget to the inputs. Its durations were estimates until the first Spark smoke batch measured real ones; the plan was re-costed from it on 2026-12-07.
 
 **Scope cuts relative to the sections above:**
 
@@ -1027,23 +1027,23 @@ The project's Chameleon allocation is 20,000 SU shared by 16 people, and this wo
 - Machine-type transfer uses 3 of the 5 jobs.
 - Constrained discovery (milestone 6) is funded only if the gate below passes. Its 25 TPC-DS queries also supply most of the stage instances that form discovery needs for join and aggregation stages; without them, more operator types fall back to reference forms. Spark RAPIDS (milestone 8) is not funded.
 
-**Sizing rule for s_target.** Choose each job's s_target so that a full-size run on 8 machines takes about 30 minutes, about 4 node-hours of work, measured in the smoke batch rather than fixed in bytes. Then cap executor memory M_e so that the job's cached or shuffled data stops fitting somewhere between 8% and 100% of s_target on 8 machines. Test runs then cross the regime boundary through M_e instead of through input sizes the budget cannot pay for. Since ρ is a ratio, the claim under test is the same.
+**Sizing rule for s_target.** Each job's s_target is the provisional one, fixed in bytes, because one node's disk binds long before run time does. The plan was to size s_target so that a full-size run on 8 machines takes about 30 minutes, about 4 node-hours of work. The smoke batch (lease 7f97c133, 2026-12-07) measured T = a + b·f on 8 machines instead. Full-size runs took 1.3–1.6 minutes for K-Means, logistic regression and Sort, 14 minutes for PageRank and 0.4 minutes for TPC-DS query 25. A 30-minute K-Means, logistic regression or Sort run would need about 25 times the provisional data, but each node holds a copy of every input (decision 5): 395 GiB free held the points (130 GiB), PageRank's graph (103 GiB) and TPC-DS (about 55 GiB with its fractions) together, and the points alone could grow only 2.5-fold. At that bound no other dataset fits beside them, and every lease rewrites its data (about 14 minutes for all three at the provisional size). The bound would double run times but not change the tests: the size split's 12.5× range is relative to s_target, and regimes are crossed through M_e. So s_target stays at 400 parts of 332 MiB for the points jobs (130 GiB), the provisional R-MAT graph for PageRank (103 GiB) and scale factor 100 for TPC-DS. Longer runs, if wanted, come from more work per byte (K-Means and logistic regression iterations), not more data. Then cap executor memory M_e so that the job's cached or shuffled data stops fitting somewhere between 8% and 100% of s_target on 8 machines. Test runs then cross the regime boundary through M_e instead of through input sizes the budget cannot pay for. Since ρ is a ratio, the claim under test is the same.
 
-**Cost of one Spark job.** CPU nodes cost 1 SU per node-hour. Assumptions: work grows in proportion to input; Spark start-up costs 1 minute per node per run; runs that spill take 1.5–2× longer; packing leaves 20% of reserved node time idle.
+**Cost of each Spark job.** CPU nodes cost 1 SU per node-hour. A run at input fraction f on m machines takes T = a + b·f·8/m minutes, with each job's a and b measured on 8 machines in the smoke batch (`results/smoke/7f97c133…/sizing.csv`). Spreading the per-byte work over m machines overstates small runs: logistic regression at 8% on one machine took 0.7 minutes against 1.1 predicted. Other assumptions: each run adds 1 minute per node of cluster start-up and log fetching (measured: median 0.7, 0.65–1.4 minutes; 5.4 for PageRank at full size); runs that spill take 1.75× longer; packing leaves 20% of reserved node time idle. The same method with the old 30-minute full-size run gives 83 SU per job, against the 86 first budgeted.
 
-| Runs | Count | SU |
-| --- | --- | --- |
-| Phase A: 3 input fractions, then 8 at reduced memory pressure settings | 11 | 0.8 |
-| Phase B, each configuration twice | 12 | 3.9 |
-| Phase C | 4 | 2.3 |
-| Interpolation test: held-out grid points | 4 | 1.1 |
-| Size-extrapolation test: 16%, 40% and 100% on 8 machines, 100% on 4 | 4 | 15.4 |
-| Memory sweep at full size on 8 machines | 5 | 38.3 |
-| Regime test: 40% with low M_e | 2 | 8.3 |
-| Replicates of three test configurations | 3 | 16.0 |
-| Total | 45 | 86 |
+| Runs | Count | K-Means | Logistic regression | Sort | PageRank | TPC-DS q25 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Phase A: 0.5, 1 and 2% on one machine, then 8 at reduced memory pressure | 11 | 0.6 | 0.5 | 0.5 | 1.3 | 0.5 |
+| Phase B, each configuration twice | 12 | 1.7 | 1.7 | 1.5 | 2.8 | 1.5 |
+| Phase C: 8% on 8 machines | 4 | 1.0 | 1.0 | 0.9 | 1.8 | 0.9 |
+| Interpolation test: held-out grid points | 4 | 0.6 | 0.6 | 0.5 | 0.9 | 0.5 |
+| Size-extrapolation test: 16%, 40% and 100% on 8 machines, 100% on 4 | 4 | 1.3 | 1.3 | 1.2 | 6.7 | 0.8 |
+| Memory sweep at full size on 8 machines | 5 | 3.7 | 3.7 | 3.4 | 22.2 | 2.0 |
+| Regime test: 40% with low M_e | 2 | 1.1 | 1.1 | 1.0 | 4.1 | 0.8 |
+| Replicates of three test configurations | 3 | 1.0 | 1.0 | 0.9 | 4.3 | 0.7 |
+| Total | 45 | 10.8 | 10.8 | 9.7 | 44.1 | 7.5 |
 
-Profiling is under a tenth of the cost; ground truth for the test splits is the rest. Profiling stays cheap because its inputs are at most 8% of s_target.
+The five jobs together cost about 83 SU, against 430 at 30-minute full-size runs. Runs are short, so start-up is most of the cost: profiling is now 29–38% of each job's total (13% for PageRank), and PageRank, the one long job, is more than half of all of it. Per-lease costs now matter as much as the runs: the smoke lease spent about 30 minutes provisioning 8 nodes, 40 downloading Spark from the Apache archive (avoidable by uploading the tarball) and 14 writing full-size data.
 
 **Allocation:**
 
@@ -1051,13 +1051,13 @@ Profiling is under a tenth of the cost; ground truth for the test splits is the 
 | --- | --- | --- |
 | Done | V100 telemetry and end-to-end tests, to 2026-12-05 | 10 |
 | 1 | Smoke batches, Phase A step 2 on a cluster and driver debugging (40); generating and staging data (10); profiling 5 jobs (35); interference calibration (10); lease start-up (15) | 110 |
-| 2–4 | Evaluation runs for 5 jobs (400); lease start-up (25) | 425 |
+| 2–4 | Evaluation runs for 5 jobs (85, re-costed from the smoke batch); lease start-up: about 4 8-node leases at 6–11 SU each (45) | 130 |
 | 5 | Machine-type transfer: 3 jobs profiled on a second CPU type and tested on a third (45); lease start-up (5) | 50 |
 | 7 | GPU: 4 models on one `gpu_v100` node with DDP and FSDP (25); 2-machine runs on `gpu_v100`, or on `gpu_rtx_6000` if two V100 nodes are not free together (20); debugging (20); lease start-up (5) | 70 |
 | | Reserve (10%) | 125 |
-| | **Committed** | **790** |
+| | **Committed** | **495** |
 | 6 (gated) | 25 more TPC-DS queries on data already staged: profiling for all, one full-size run for 10 | 225 |
-| | Contingency for underestimated durations | 235 |
+| | Contingency for underestimated durations, and 295 SU freed by the re-costing, not yet assigned | 530 |
 | | **Total** | **1,250** |
 
 **The smoke batch** (`experiments/smoke.py`, one 8-node lease, about 1.2 hours and 10 SU estimated, 24 SU cap):
@@ -1068,6 +1068,8 @@ Profiling is under a tenth of the cost; ground truth for the test splits is the 
 
 Each wave's data is generated just before it, so a failed gate writes no large input. The sizing analysis fits T = a + b f per job on 8 machines and reports the s_target at 30 minutes beside the bound from one node's free disk. Leases 2 and 3 suggest the disk binds first: K-Means at 16% took 66 s on 2 machines, which puts a 30-minute run at about 6 times the provisional s_target on 2 machines and more on 8, while each node holds a copy of every input (decision 5). If so, the choices are a smaller target time, more work per byte (iterations), or shared storage.
 
+It ran on 2026-12-07 (lease 7f97c133): 140 minutes and 18.66 SU. The gate passed, and 20 of 21 runs succeeded. The disk did bind first, and s_target keeps the provisional size (see Sizing rule). The failed run, query 25 at 2% on one machine, timed out before the job started: its limit, three times its planned time, also covers cluster setup. Three runs planned on one machine ran on 3–4. Their masters started on the host that had been the 8-machine clusters' master, and that cluster's idle workers reconnected to the new master at the same address. The idle-probe plugin paused executors for at most 0.8 s, at most 1.6% of a run's time. Since then: each run stops its partition's workers and master when it ends (`spark_teardown_script`), and ingest skips a run whose tasks ran on more hosts than planned; the three runs were removed from the store. Setup has its own 10-minute limit and a run's limit is at least 5 minutes (`chameleon.SETUP_SECONDS`, `MIN_RUN_SECONDS`). The Spark tarball is fetched here once, before any lease (`chameleon.fetch_spark`, into ~/.cache/tcpp), and uploaded to the head, which checks it and copies it to the workers.
+
 **Leases.**
 
 - Start-up took about 20 minutes on `gpu_v100` (0.71 SU for a whole one-node test lease). On an 8-node CPU lease that is about 3 SU, so the loop keeps a lease across batches whenever the refit is shorter than a new lease's start-up, instead of releasing and leasing again.
@@ -1076,7 +1078,7 @@ Each wave's data is generated just before it, so a failed gate writes no large i
 
 **Gates.** Compare spending with the allocation at the end of each milestone.
 
-- After the first smoke batch, replace the duration assumptions with measured ones. If a job would cost more than 100 SU, shrink its s_target.
+- After the first smoke batch, replace the duration assumptions with measured ones. If a job would cost more than 100 SU, shrink its s_target. Done 2026-12-07: no job exceeds 45 SU (see Cost of each Spark job).
 - Start milestone 6 only if at least 350 SU remain after milestone 7: its 225 plus the reserve.
 - If spending runs ahead of plan, cut in this order: test replicates (saves 80), transfer down to 2 jobs (15), memory sweeps at 50% of s_target on 4 machines (95), then logistic regression (85).
 

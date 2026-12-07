@@ -253,11 +253,17 @@ fact-table scans for fixed task counts. Jobs reading one input are unchanged: th
 rebuilt with the new columns, gives the same stage kinds and task counts (the old store is
 `results/store-v3`).
 
-**The 8-node smoke batch is written** (`experiments/smoke.py`; ARCHITECTURE.md, Budget
-plan): a gate on 8 machines, the five v1 jobs at 8% and 25% on 8 machines plus the new jobs
-on one, then each job at full size if wave 2 predicts it fits. `smoke.py plan` estimates
-1.2 hours and 10 SU, with a 3-hour cap. The lease code now takes a node count, writes each
-wave's data just before the wave, and can plan a wave from earlier ones. It has not run.
+**The 8-node smoke batch ran** (`experiments/smoke.py`, lease 7f97c133, 2026-12-07;
+ARCHITECTURE.md, Budget plan): 20 of 21 runs succeeded, in 140 minutes and 18.66 SU against
+10 SU planned (slow provisioning, and 40 minutes downloading Spark). Full-size runs on 8
+machines took 1.3–1.6 minutes for K-Means, logistic regression and Sort, 14 for PageRank
+and 0.4 for TPC-DS query 25. Disk, not run time, bounds s_target, so it stays at the
+provisional size, and the evaluation is re-costed at about 83 SU for all five jobs instead
+of 430. Three runs planned on one machine ran on 3–4: workers left from the 8-machine
+runs joined their masters. They were removed from the store, and the next lease is fixed
+three ways: each run stops its Spark cluster when it ends, setup no longer shares the run's
+time limit (which a short run's setup outlasted), and Spark is uploaded from a local copy
+(`chameleon.fetch_spark`) rather than downloaded on the head.
 
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
@@ -305,8 +311,8 @@ enforces this, and reports each milestone target as passed, failed or not measur
   still reads leases 1–3's single file size. This ran locally with the lease's own
   commands, one run of each new job, and the points data and skew came out identical to
   lease 3's. The smoke batch is the first plan to use them. TPC-DS needs one
-  dataset per scale factor (s_target is provisionally SF 100), about 1.7 × s_target per
-  node for fractions 1–100%.
+  dataset per scale factor (s_target is SF 100, kept after the smoke batch), about
+  1.7 × s_target per node for fractions 1–100%.
 - Multi-machine GPU training and `B_ic` across machines.
 - The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No

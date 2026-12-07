@@ -371,7 +371,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
     """The run, on the partition's first host; executor logs are fetched afterwards."""
     job = JOBS[p.job]
     results = f"{REMOTE_RESULTS}/{p.run_id}"
-    limit = int(max(p.hours_p75 * 3600.0 * TIMEOUT_FACTOR, 60.0)) - 30
+    limit = int(chameleon.run_limit(p.hours_p75, TIMEOUT_FACTOR)) - 30
     fraction = ["--conf", f"spark.memory.fraction={p.f_spark:.5f}"] if p.f_spark else []
     submit = shlex.join([
         "timeout", str(limit), f"{chameleon.SPARK_HOME}/bin/spark-submit",
@@ -469,9 +469,11 @@ def run_wave(cluster, wave: list[Planned], out: Path,
         p = by_id[slot.run.run_id]
         setup = chameleon.spark_partition_script(hosts, worker_cores=E * C_E,
                                                  worker_memory_mib=worker_mib)
+        teardown = chameleon.spark_teardown_script(hosts)
         return chameleon.RunCommand(submit_command(p, hosts, generous),
                                     f"{REMOTE_RESULTS}/{p.run_id}",
-                                    setup=f"bash -c {shlex.quote(setup)}")
+                                    setup=f"bash -c {shlex.quote(setup)}",
+                                    teardown=f"bash -c {shlex.quote(teardown)}")
 
     return chameleon.run_batch(plan, cluster, commands, out, timeout_factor=TIMEOUT_FACTOR)
 
@@ -659,6 +661,8 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
     wave_records)``, if given, runs after each wave and returns a reason to stop the
     remaining waves, or None to go on.
     """
+    # The listener jar and the Spark tarball, checked (and Spark fetched) before paying.
+    chameleon.spark_inputs(".")
     started = time.time()
     cluster = chameleon.provision(
         name, NODE_TYPE, nodes, hours, key_name=args.key_name,
@@ -975,7 +979,12 @@ def ingest_store(args) -> None:
         events = sorted((out / entry["run_id"] / "events").glob("*.jsonl"))
         cfg = config(p, machine, generous, skew, sizes)
         used = len(task_hosts(out / entry["run_id"]))
-        if 0 < used != p.m:
+        if used > p.m:
+            # Workers outside the partition joined it (the smoke lease's one-machine runs
+            # got an 8-machine cluster's idle workers), on hosts other runs may have used.
+            print(f"  {entry['run_id']}: planned on {p.m} machines, ran on {used}; skipped")
+            continue
+        if 0 < used < p.m:
             print(f"  {entry['run_id']}: planned on {p.m} machines, ran on {used}")
             cfg = cfg.with_(m=used)
         sources[entry["run_id"]] = chameleon.RunSource(
