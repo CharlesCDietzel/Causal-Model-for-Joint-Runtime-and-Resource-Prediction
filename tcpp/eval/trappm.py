@@ -73,6 +73,7 @@ EPOCHS = 100
 LEARNING_RATE = 1e-3
 BN_EPS = 1e-5
 SEED = 1337
+OPSET = 14  # PyTorch 2.0's default, which TraPPM's graphs were exported with
 # Outcome -> scale to TraPPM's units: step time in ms, memory in MiB (NVML's used memory).
 UNITS = {"T_step": 1e3, "G_peak": 1.0 / 2**20}
 
@@ -161,8 +162,13 @@ def _padded(shape) -> list[float]:
     return values + [0.0] * (6 - len(values))
 
 
-def onnx_graph(model) -> TraPPMGraph:
-    """Profile an ONNX model with onnx-tool and build TraPPM's graph (its onnx_to_nx)."""
+def onnx_graph(model, batch: int | None = None) -> TraPPMGraph:
+    """Profile an ONNX model with onnx-tool and build TraPPM's graph (its onnx_to_nx).
+
+    Its converter takes the batch size from the first node with a nonzero first input
+    dimension: the input convolution in its vision graphs, but a mask or shape operation
+    (giving 1) in Hugging Face transformers. Given ``batch``, the graph value is that.
+    """
     from onnx_tool.graph import Graph
 
     _prepare(model)
@@ -172,10 +178,10 @@ def onnx_graph(model) -> TraPPMGraph:
     graph.profile()
     if not graph.valid_profile:
         raise ValueError("onnx-tool could not profile the model")
-    order, edges, rows, batch = {}, set(), {}, None
+    order, edges, rows, first = {}, set(), {}, None
     for node in graph.nodemap.values():
-        if batch is None:
-            batch = node.inshape[0]
+        if not first:  # its converter skips nodes whose first dimension is 0
+            first = node.inshape[0]
         for other in node.nextnodes:
             edges.add((node.name, other.name))
             order.setdefault(node.name, len(order))
@@ -194,7 +200,8 @@ def onnx_graph(model) -> TraPPMGraph:
     x = np.array([rows[name] for name in names], float)
     index = {name: i for i, name in enumerate(names)}
     edge_array = np.array(sorted((index[a], index[b]) for a, b in edges), int).reshape(-1, 2)
-    static = [batch, len(names), len(edges), graph.macs, graph.params, graph.memory]
+    static = [first if batch is None else batch, len(names), len(edges), graph.macs,
+              graph.params, graph.memory]
     return TraPPMGraph(x, edge_array, np.array(static, float))
 
 
@@ -207,8 +214,45 @@ def export_onnx(model, inputs: tuple):
     with torch.no_grad(), warnings.catch_warnings():
         # The TorchScript exporter is deprecated; it is the one TraPPM's graphs came from.
         warnings.simplefilter("ignore", DeprecationWarning)
-        torch.onnx.export(model.eval(), inputs, buffer, export_params=False, dynamo=False)
+        torch.onnx.export(model.eval(), inputs, buffer, export_params=False, dynamo=False,
+                          opset_version=OPSET)
     return onnx.load_from_string(buffer.getvalue())
+
+
+def _Logits(model):  # noqa: N802 - builds a module
+    """The model returning its output tensor alone, as TraPPM's timm models did.
+
+    Hugging Face models return an output object, with a key-value cache for GPT-2 that the
+    exporter cannot trace; the cache is turned off and the logits kept. They are given an
+    attention mask of ones, as for inference: without one, transformers checks the
+    positions for packed sequences with torch.diff, which opset 14 cannot export. Their
+    attention is transformers' eager one, explicit matrix products as in the timm vision
+    transformers TraPPM was trained on: onnx-tool 0.6.4 infers a wrong shape for the Where
+    that scaled-dot-product attention exports to.
+    """
+    import torch
+
+    hugging_face = hasattr(model, "config")
+    if getattr(getattr(model, "config", None), "use_cache", None) is not None:
+        model.config.use_cache = False
+    if hugging_face and hasattr(model, "set_attn_implementation"):
+        model.set_attn_implementation("eager")
+
+    class Logits(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = model
+
+        def forward(self, x):
+            if hugging_face:
+                out = self.model(input_ids=x, attention_mask=torch.ones_like(x))
+            else:
+                out = self.model(x)
+            if isinstance(out, torch.Tensor):
+                return out
+            return out.logits if hasattr(out, "logits") else out[0]
+
+    return Logits()
 
 
 def model_graph(spec, b: int) -> TraPPMGraph:
@@ -222,7 +266,7 @@ def model_graph(spec, b: int) -> TraPPMGraph:
                                   "dnnperf_graph.BUILDERS")
     with torch.device("cpu"):
         model, inputs, _ = BUILDERS[spec.source](spec)
-        return onnx_graph(export_onnx(model, inputs(int(b))[:1]))
+        return onnx_graph(export_onnx(_Logits(model), inputs(int(b))[:1]), batch=int(b))
 
 
 def row_graph(row: Mapping, cache: str | Path | None = CACHE) -> TraPPMGraph:

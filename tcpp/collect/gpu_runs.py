@@ -36,8 +36,9 @@ class ModelSpec:
 
     ``name`` is the source's own identifier (torchvision's ``resnet50``, Hugging Face's
     ``gpt2``); ``revision`` pins it (the package version, or a hub commit); ``config``
-    holds overrides of the source's defaults (``num_labels``, ``n_layer``);
-    ``sample_shape`` is one sample's input shape without the batch dimension
+    holds overrides of the source's defaults (``num_labels``, ``n_layer``), or, with a
+    ``model_type`` and ``architectures``, a whole Hugging Face configuration, which builds
+    without the hub; ``sample_shape`` is one sample's input shape without the batch dimension
     ((3, 224, 224), or (1024,) tokens).
     """
 

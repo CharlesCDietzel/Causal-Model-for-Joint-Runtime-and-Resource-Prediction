@@ -936,6 +936,22 @@ Form discovery is part of training in every split: it is rerun per split on that
   - **Port check.** TraPPM's example graph (ResNet-101 at batch 32, exported with PyTorch 2.0) gives 6,633.54 MiB and 58.52 ms through the port with its released autoencoder and fold-1 regressors, the numbers its own report shows (`examples/resnet101_32.svg`).
   - **Export artifacts.** The exporter replaces weights that are identical at initialization (zero biases after folding batch normalization, zero-initialized layers) with Identity nodes, so their number depends on the model's initialization. torchvision's ResNet-101 exported with PyTorch 2.14 has 98 such nodes where TraPPM's timm export has 127, and nothing else differs (MACs equal, memory within 0.6%). Yet its A100 regressors predict 13% more memory and 37% more step time for it. Graphs for training and test are exported the same way here, so the retrained regressor is not affected; the released regressors are kept only for the port check.
   - **Scope.** The graph is the model's inference graph: no optimizer, precision or device. Exporting runs the forward pass on CPU at the run's batch size; 30 graphs of 6 torchvision models at batch sizes 4–64 took 58 seconds, and graphs are cached in results/graphs/trappm. A multi-GPU run is predicted as one GPU at its per-GPU batch. Trained on 22 of those graphs (33–617 operators) with synthetic outcomes, it missed the other 8 by 13% (step time) and 23% (memory), in about 30 seconds per outcome.
+- **Real models for the GPU baselines.** The `gpu` extra holds what building the four models needs: torchvision (ResNet-50, RetinaNet), transformers (BERT, GPT-2), onnx and onnx-tool. A Hugging Face model is built from the hub's config.json at the run's pinned revision (or offline, from a ModelSpec config with `model_type` and `architectures`), with its output layer tied to the input embedding as in training. All three baselines compute features for ResNet-50, BERT-base and GPT-2, checked against the models' known sizes:
+
+  | Model (batch) | DNNPerf: operators, FLOPs per step, gradient bytes | GPUMemNet: estimator, parameters | TraPPM: ONNX nodes, MACs |
+  | --- | --- | --- | --- |
+  | ResNet-50 (32) | 1,277; 7.8e11; 102 MB (25.6M parameters) | CNN; 25,557,032 | 169; 1.3e11 |
+  | BERT-base, 512 tokens (8) | 4,337; 2.9e12; 438 MB (109.5M) | transformer; 133.0M | 952; 5.0e11 |
+  | GPT-2, 1,024 tokens (8) | 3,582; 7.0e12; 498 MB (124.4M) | transformer; 163.0M | 1,079; 1.6e12 |
+
+  - GPUMemNet counts parameters per layer, as the model summaries behind its data did, so the tied output layer counts the embedding again. Its layer counts are BERT's 74 Linear, 26 LayerNorm and 37 Dropout layers and GPT-2's 49 Linear (Conv1D), 25 LayerNorm and 37 Dropout.
+  - TraPPM's export needed four changes for transformers, none for ResNet-50:
+    - opset 14, PyTorch 2.0's default, which TraPPM's graphs had;
+    - the logits alone, with the key-value cache off, since GPT-2's cache object cannot be traced;
+    - an attention mask of ones, as for inference, since without one transformers looks for packed sequences with torch.diff, which opset 14 cannot export;
+    - transformers' eager attention (explicit matrix products, like the timm vision transformers TraPPM was trained on), since onnx-tool 0.6.4 infers a wrong shape for the Where that scaled-dot-product attention exports to.
+
+    TraPPM's converter takes the batch size from the first node with a nonzero first input dimension. That is the input convolution in its vision graphs but a mask operation (giving 1) in transformers, so graphs we export record the batch they were exported at. With these changes, 2 of BERT's 952 nodes (in mask building) fall outside TraPPM's 98 operator types, and none of GPT-2's. RetinaNet is not covered yet: the MLPerf reference needs its own builder.
 - **Within a job, the parameters are fixed** (K-Means' k and iterations, logistic regression's classes). C3O's and Bellamy's reuse of runs across a job's contexts therefore goes untested here; Bellamy's cross-context pretraining needs C3O's public runs.
 
 **Metrics:** MAPE and median APE for T and M_peak; error of M_req against the measured minimum memory without slowdown (found by sweep); 90% interval coverage; profiling cost to reach 15% MAPE; regret of the deadline query (cost of chosen vs best configuration).

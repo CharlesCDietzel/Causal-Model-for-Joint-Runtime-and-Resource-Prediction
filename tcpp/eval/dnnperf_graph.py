@@ -325,10 +325,17 @@ def _huggingface(spec: ModelSpec):
     import torch
     import transformers
 
-    config = transformers.AutoConfig.from_pretrained(spec.name, revision=spec.revision,
-                                                     **dict(spec.config))
+    settings = dict(spec.config)
+    if "model_type" in settings:  # a whole configuration, built offline
+        config = transformers.AutoConfig.for_model(settings.pop("model_type"), **settings)
+    else:  # the hub's config.json at the pinned revision, with overrides
+        config = transformers.AutoConfig.from_pretrained(spec.name, revision=spec.revision,
+                                                         **settings)
     architecture = (config.architectures or ["AutoModelForCausalLM"])[0]
-    model = getattr(transformers, architecture).from_config(config)
+    cls = getattr(transformers, architecture)
+    # Auto classes build from a configuration; a model class takes it directly.
+    model = cls.from_config(config) if architecture.startswith("Auto") else cls(config)
+    model.tie_weights()  # the output layer shares the input embedding, as in training
     classify = "SequenceClassification" in architecture
 
     def inputs(b):
@@ -373,6 +380,8 @@ def model_graph(spec: ModelSpec, b: int, precision: str = "fp32", ckpt: bool = F
     with (FakeTensorMode(allow_non_fake_inputs=True) if fake else nullcontext(),
           torch.device(device)):
         model = model.to_empty(device=device).train()
+        if hasattr(model, "tie_weights"):  # to_empty gives shared weights a copy each
+            model.tie_weights()
         optimizer = _optimizer(spec.optimizer, model.parameters())
         return trace_step(model, make_inputs(int(b)), loss_fn, optimizer, precision, device,
                           keep_alive=fake)

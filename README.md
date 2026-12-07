@@ -10,7 +10,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.11 is pinned in `.python-ver
 
 ```bash
 uv sync                      # core package, including python-chi and the OpenStack CLI
-uv sync --extra gpu          # torch, torchvision, onnx: hooks and the GPU baselines' graphs
+uv sync --extra gpu          # torch, torchvision, transformers, onnx: GPU hooks and baselines
 uv sync --extra symbolic     # adds PySR; its first import downloads Julia (about 1.4 GB)
 uv sync --all-extras         # all of them (each uv sync removes the extras it is not given)
 uv run pytest -m "not slow"  # fast tests
@@ -366,7 +366,10 @@ enforces this, and reports each milestone target as passed, failed or not measur
   reports, and computes its features for our runs' models as its data cleaners did.
   TraPPM is ported to JAX (`tcpp/eval/trappm.py`): its graph autoencoder is reused and its
   regressor, whose training data is gone, is retrained on our runs; with its released
-  weights, the port reproduces its own example report exactly. C3O is ported from its
+  weights, the port reproduces its own example report exactly. All three compute their
+  features for ResNet-50, BERT-base and GPT-2 (`tests/test_gpu_models.py`); TraPPM's export
+  of transformers needed opset 14, eager attention and an attention mask, and RetinaNet
+  still needs a builder for the MLPerf reference. C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
   own modules on C3O's K-Means runs, it gave identical predictions for Ernest, both
   optimistic models and the selector; the GBM differed by at most 0.5%, because C3O sets no

@@ -30,6 +30,7 @@ gpu = [
     "onnx-tool==0.6.4",
     "torch>=2.2",
     "torchvision>=0.17",
+    "transformers>=4.44",
 ]
 spark = ["pyspark>=3.5,<3.6"]
 symbolic = [
