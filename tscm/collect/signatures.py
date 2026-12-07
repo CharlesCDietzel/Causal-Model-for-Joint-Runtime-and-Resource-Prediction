@@ -168,6 +168,109 @@ def assign_iterations(stages: list[tuple[int, str]]) -> dict[int, tuple[str, int
     return result
 
 
-def classify_stage(scopes: Iterable[str]) -> str:
-    """Operator type for form discovery and the hierarchical priors (see tscm.forms.optypes)."""
-    return optypes.classify(scopes)
+_DETAIL_HEADER = re.compile(r"^\((\d+)\) (.+?)(?: \[codegen id : (\d+)\])?\s*$")
+_TREE_NODE = re.compile(r"^(?P<prefix>[\s:+\-|]*)(?:\* )?(?P<name>.+?) \((?P<id>\d+)\)\s*$")
+_CODEGEN_SCOPE = re.compile(r"^WholeStageCodegen \((\d+)\)$")
+
+
+def _plan_tree(plan: str) -> dict[str, tuple[str, int | None, list[str]]]:
+    """Node id -> (operator name, codegen id or None, child ids), from a formatted plan."""
+    codegen = {}
+    for line in plan.splitlines():
+        header = _DETAIL_HEADER.match(line)
+        if header:
+            codegen[header.group(1)] = int(header.group(3)) if header.group(3) else None
+    nodes: dict[str, tuple[str, int | None, list[str]]] = {}
+    stack: list[tuple[int, str]] = []
+    tree = False
+    for line in plan.splitlines():
+        if line.startswith("== Physical Plan"):
+            tree = True
+            continue
+        if not tree:
+            continue
+        if not line.strip():
+            break
+        node = _TREE_NODE.match(line)
+        if not node:
+            continue
+        column, node_id = len(node.group("prefix")), node.group("id")
+        while stack and stack[-1][0] >= column:
+            stack.pop()
+        nodes[node_id] = (node.group("name").strip(), codegen.get(node_id), [])
+        if stack:
+            nodes[stack[-1][1]][2].append(node_id)
+        stack.append((column, node_id))
+    return nodes
+
+
+def _codegen_regions(nodes) -> list[tuple[int, list[str], list[str]]]:
+    """(codegen id, operator names, input node ids) of every compiled region of a plan.
+
+    A region is a connected group of nodes with one codegen id. Ids restart in every
+    cached relation's plan, so one id can name several regions.
+    """
+    parent = {child: node_id for node_id, (_, _, children) in nodes.items()
+              for child in children}
+    regions, seen = [], set()
+    for node_id, (_, region_id, _) in nodes.items():
+        if region_id is None or node_id in seen:
+            continue
+        members, todo = [], [node_id]
+        while todo:
+            current = todo.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            members.append(current)
+            neighbours = nodes[current][2] + ([parent[current]] if current in parent else [])
+            todo += [n for n in neighbours if nodes[n][1] == region_id]
+        members.sort(key=int)
+        inputs = [child for member in members for child in nodes[member][2]
+                  if child not in members]
+        regions.append((region_id, [nodes[m][0] for m in members], inputs))
+    return regions
+
+
+def stage_operators(scopes: Iterable[str], sql_plan: str | None = None) -> list[str]:
+    """The operator names a stage ran.
+
+    A SQL stage's RDD scopes name whole-stage-codegen regions ("WholeStageCodegen (5)"),
+    exchanges and scans, not the joins, aggregates and sorts compiled into the regions. The
+    formatted plan labels each operator with its region ("(11) SortMergeJoin [codegen id :
+    5]"), so each region scope is replaced by its operators. Region ids restart in every
+    cached relation's plan, so one id can name several regions; a region ran in this stage
+    only if its inputs did, so a candidate is kept when each input is a scope of the stage
+    (a scan, a cache read, an exchange) or a region whose id is. If no candidate passes,
+    all are kept.
+    """
+    scopes = list(scopes)
+    if not sql_plan:
+        return scopes
+    nodes = _plan_tree(sql_plan)
+    regions = _codegen_regions(nodes)
+    names_in_scope = {scope.strip() for scope in scopes}
+    ids_in_scope = {int(m.group(1)) for m in map(_CODEGEN_SCOPE.match, scopes) if m}
+
+    def ran_here(inputs: list[str]) -> bool:
+        return all(nodes[i][1] in ids_in_scope if nodes[i][1] is not None
+                   else nodes[i][0] in names_in_scope for i in inputs)
+
+    names: list[str] = []
+    for scope in scopes:
+        region = _CODEGEN_SCOPE.match(scope)
+        if not region:
+            names.append(scope)
+            continue
+        candidates = [r for r in regions if r[0] == int(region.group(1))]
+        chosen = [r for r in candidates if ran_here(r[2])] or candidates
+        names += [name for r in chosen for name in r[1]] or [scope]
+    return names
+
+
+def classify_stage(scopes: Iterable[str], sql_plan: str | None = None) -> str:
+    """Operator type for form discovery and the hierarchical priors (see tscm.forms.optypes).
+
+    SQL stages are typed by the operators inside their codegen regions (`stage_operators`).
+    """
+    return optypes.classify(stage_operators(scopes, sql_plan))

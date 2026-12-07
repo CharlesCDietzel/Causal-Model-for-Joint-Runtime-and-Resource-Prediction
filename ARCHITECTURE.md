@@ -289,7 +289,7 @@ Hardware never enters a search as a free variable. With only a few machine types
 
 A form is shared by every stage of one operator type, across all jobs and families. Constants stay per job and stage, under the hierarchical priors of the Cross-job transfer section.
 
-- **Spark stage types** are assigned by rule from the stage signature, taking the first match in this order: join, aggregation, sort, iteration body (a repeated signature), shuffle-map, input scan, output write.
+- **Spark stage types** are assigned by rule from the stage signature, taking the first match in this order: join, aggregation, sort, iteration body (a repeated signature), shuffle-map, input scan, output write. The rule reads the operators a stage ran. For RDD stages these are the RDD scopes. A SQL stage's scopes name whole-stage-codegen regions (`WholeStageCodegen (5)`), exchanges and scans, so each region is replaced by the operators the formatted plan places in it (`(11) SortMergeJoin [codegen id : 5]`). Region ids restart in every cached relation's plan, so one id can name several regions. A candidate region counts only if the stage also read its inputs: the scans, cache reads and exchanges among its scopes, or the regions they name. Until December 2026 the rule read the scopes alone and typed every SQL stage a shuffle-map stage. Form discovery pooled Sort's, the aggregations' and the join's stages into one unit, and the join, aggregation and sort units were empty.
 - **GPU phase types:** data loading, forward and backward, gradient communication, optimizer step.
 - **Job-level terms** (driver overhead θ_drv and the coordination terms in m) describe the cluster manager, not an operator. They are selected once, across all jobs.
 
@@ -711,6 +711,11 @@ profile:
   - **Discovery** kept the reference coordination and remote-shuffle forms by the three-machine-count rule. A first run under a two-count rule dropped both, which took Sort's two-machine held-out runs to 0.78–0.81.
   - **Spill selection became unstable** with the two-machine runs: the top form, a decaying function of ρ, won 25% of resamples (the step won all of them before).
   - **GC:** heap-only forms, as before; the top one won 62% of resamples.
+  - **Stage types (refit after the fix, results/fit/20261206-212931).** SQL stages had all been typed shuffle-map stages (see Unit of discovery). With them typed, the units change:
+    - The aggregation unit (both aggregations and both K-Means jobs, 600 stage instances) is now selected. Its forms are the ones the pooled shuffle-map unit had: no per-task term in stage runtime, and no skew term in W.
+    - Join, sort and shuffle-map fall back to the reference form, with fewer than 3 jobs each. TPC-DS query 25 and PageRank add join and aggregation stages.
+
+    The reference fits are unchanged. Held-out MAPE under the discovered forms went from 5.0% to 2.2% for the join and from 8.3% to 9.7% for Sort; K-Means and the aggregation are unchanged.
 - **SU rates.** Planning assumes 1 SU per node-hour for CPU nodes and 2 SU per node-hour for GPU nodes, confirmed per lease. Examples: 8 CPU nodes for 24 hours cost 192 SU; 4 GPU nodes for 24 hours cost 192 SU; 8 GPU nodes for a full 7-day lease cost 2,688 SU, more than twice this work's 1,250 SU share (see Budget plan).
 - **Lease length.** Leases last a few hours to a day at most (see Budget plan); the 7-day maximum is out of reach of the budget. The scheduler caps a planned lease at 7 days and splits longer plans into consecutive leases.
 - **Node types unknown in advance.** The scheduler reads available node types at lease time. On first use of a type, a short calibration run measures memory, disk and network bandwidth and fills that type's physical quantities (c_h, R_h, B_disk, B_net).
@@ -727,7 +732,6 @@ profile:
 - Slot waits before December 2026: the listener now records task launch and finish times, and ingest measures each stage's wait for earlier stages' slots from them. Events from the first two leases have no launch times, so their waits are still inferred from busy slot-time spread evenly over the earlier stage's window. Compare the two on the next two-machine lease.
 - Warm-up order: the first-wave warm-up belongs to whichever sibling runs first, which varies between runs of one join, so the per-stage θ_w averages it. A job-level warm-up paid by the first stage to run may fit better once more SQL jobs are profiled.
 - Recompute at scale, beyond these jobs: the recompute tail and the mean-unbiased task fit took K-Means' held-out recompute runs (8–16% of s_target) from 0.52–0.64× to 0.94–1.00×. Logistic regression cannot check it: MLlib caches its blocks at MEMORY_AND_DISK whatever the job asks, so evicted blocks are reread from disk, not recomputed. PageRank with `--storage MEMORY_ONLY` recomputes its links; run a few such runs before milestone 3 evaluates regime extrapolation.
-- SQL stage types: a SQL stage's RDD scopes are `WholeStageCodegen (n)`, `Exchange` and scans, which name no join or aggregate. So the type rule makes every SQL stage a shuffle-map stage: all of Sort's, the aggregations' and the join's stages in the store. Form discovery therefore pools them into one unit, and the join and aggregation units are empty. Typing them needs each stage's plan operators. The listener can map the SQL metrics a stage updates to plan nodes, as the Spark UI does. Fix before milestone 2's discovery run.
 
 ## Implementation plan
 

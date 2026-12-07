@@ -138,6 +138,50 @@ def test_iterations_that_cache_from_the_last_share_signatures():
             .map(lambda i: i == [0, 1, 2]).all())
 
 
+def test_sql_stages_are_typed_by_the_operators_in_their_codegen_regions():
+    # Spark names a SQL stage's RDDs after codegen regions ("WholeStageCodegen (5)"), not
+    # the joins and sorts inside them; the formatted plan says which region holds which.
+    events = store.read_events(FIXTURES / "join_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=2, shuffle_partitions=8)
+    _, stages, _ = store.ingest_listener(events, cfg, "r", "join", "sql")
+    assert sorted(stages["stage_type"]) == ["join", "other", "shuffle_map", "shuffle_map"]
+
+
+def test_reused_codegen_ids_resolve_to_the_region_whose_inputs_the_stage_read():
+    # PageRank's first job builds the links (edges scanned, joined with out-degrees) inside
+    # the ranks' cache; region id 1 names a filter over the edge scan there, and a partial
+    # count over a cache read in the main plan. The edge-scan stage reads no cache.
+    events = store.read_events(FIXTURES / "pagerank_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=4,
+                 shuffle_partitions=16)
+    _, stages, _ = store.ingest_listener(events, cfg, "r", "pagerank", "graph")
+    first = stages[stages["iteration"] == 0].reset_index(drop=True)  # 1-2 start together
+    assert sorted(first["stage_type"].iloc[1:4]) == ["aggregation", "join", "shuffle_map"]
+    repeated = stages[stages["iteration"] == 2]
+    assert sorted(repeated["stage_type"]) == ["aggregation", "aggregation", "join"]
+    plan = "\n".join([
+        "== Physical Plan ==",
+        "* HashAggregate (4)",
+        "+- InMemoryTableScan (1)",
+        "      +- InMemoryRelation (2)",
+        "            +- * Filter (5)",
+        "               +- Scan parquet  (3)",
+        "",
+        "(1) InMemoryTableScan",
+        "(2) InMemoryRelation",
+        "(3) Scan parquet ",
+        "(4) HashAggregate [codegen id : 1]",
+        "(5) Filter [codegen id : 1]",
+        "",
+    ])
+    scan_stage = ["Exchange", "Scan parquet ", "WholeStageCodegen (1)"]
+    cache_stage = ["Exchange", "InMemoryTableScan", "WholeStageCodegen (1)"]
+    assert signatures.stage_operators(scan_stage, plan) == ["Exchange", "Scan parquet ", "Filter"]
+    assert signatures.classify_stage(cache_stage, plan) == "aggregation"
+    assert signatures.classify_stage(scan_stage, plan) == "shuffle_map"
+    assert signatures.classify_stage(scan_stage) == "shuffle_map"  # no plan: scopes alone
+
+
 def test_ml_uids_do_not_split_signatures():
     names = ["MapPartitionsRDD", "LogisticRegression_4bfde0df7e08: training blocks"]
     other_run = ["MapPartitionsRDD", "LogisticRegression_0153aa1d8d00: training blocks"]

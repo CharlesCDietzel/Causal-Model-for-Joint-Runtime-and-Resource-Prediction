@@ -232,6 +232,17 @@ checked. The local runs show that the jobs, ingest and fit work, not how accurat
 is. They last 15–30 s, mostly Spark start-up, and query 25 took longer at SF 1 than at
 SF 2, twice.
 
+**SQL stages are typed by their operators (2026-12-07).** Every SQL stage had been typed a
+shuffle-map stage, because Spark names a SQL stage's RDDs after its codegen regions, not
+the joins and aggregates inside them. `signatures.stage_operators` now reads which operators
+each region holds from the formatted plan. Codegen ids repeat across cached plans, so it
+keeps the region whose inputs the stage also read. `results/store` was rebuilt from the
+raw events: the same 159 runs and signatures, new stage types; the old store is
+`results/store-v2`. In the refit (`results/fit/20261206-212931`), the aggregation unit
+(four jobs) is selected and join, sort and shuffle-map fall back to reference forms
+(fewer than 3 jobs each). Reference-form results are unchanged; with discovered forms,
+the join's held-out MAPE went from 5.0% to 2.2% and Sort's from 8.3% to 9.7%.
+
 **Thresholds and success targets are frozen** (`tscm/eval/frozen.py`; ARCHITECTURE.md,
 Evaluation plan, Freeze). A test fails if a discovery threshold changes without a logged
 entry. Only evaluation runs started after 2026-12-07 02:15 UTC count as test data, so the 37
@@ -259,11 +270,6 @@ enforces this, and reports each milestone target as passed, failed or not measur
 
 **Known gaps:**
 
-- Every SQL stage is typed as a shuffle-map stage: a SQL stage's RDD scopes are
-  `WholeStageCodegen (n)` and `Exchange`, which the type rule cannot read as a join or an
-  aggregation. Form discovery has pooled Sort's, the aggregations' and the join's stages into
-  one unit, and the join and aggregation units are empty. Typing them needs the listener to
-  map each stage's SQL metrics to plan nodes (ARCHITECTURE.md, Deferred to implementation).
 - Query 25's last six stages read under 2 KB at SF 1–4 (its three-fact join is selective),
   so their volume laws rest on near-empty stages.
 - Logistic regression's repeated stages run 12–14 times for 10 iterations (L-BFGS line

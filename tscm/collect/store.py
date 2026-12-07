@@ -272,7 +272,8 @@ def ingest_listener(
             "parent_signatures": [
                 indexed[p][0] for p in event.get("parent_ids", []) if p in indexed
             ],
-            "stage_type": signatures.classify_stage(event.get("rdd_scopes", [])),
+            "stage_type": signatures.classify_stage(
+                event.get("rdd_scopes", []), plans.get(sql_of_stage.get(stage_id))),
             "reads_cache": bool(event.get("reads_cache", False)),
             "submission_time": event["submission_time"] / 1000.0,
             "V_read": float(read),
