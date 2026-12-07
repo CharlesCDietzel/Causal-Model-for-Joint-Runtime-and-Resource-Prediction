@@ -1,14 +1,14 @@
-"""The GPU runs table (tscm.collect.gpu_runs)."""
+"""The GPU runs table (tcpp.collect.gpu_runs)."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.collect import gpu_metrics, gpu_runs, store
-from tscm.fit import gpu as gpu_fit
-from tscm.mechanisms import gpu
-from tscm.mechanisms.gpu import GpuConfig, Interconnect
-from tscm.model import GiB
+from tcpp.collect import gpu_metrics, gpu_runs, store
+from tcpp.fit import gpu as gpu_fit
+from tcpp.mechanisms import gpu
+from tcpp.mechanisms.gpu import GpuConfig, Interconnect
+from tcpp.model import GiB
 
 V100 = Interconnect.from_measurements({(2, 1): 40.4e9, (4, 1): 121e9})
 RESNET = gpu_runs.ModelSpec("resnet50", "torchvision", "0.20.1", (3, 224, 224), "sgd")

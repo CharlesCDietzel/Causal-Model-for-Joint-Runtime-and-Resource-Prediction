@@ -52,10 +52,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from tscm.collect import store
-from tscm.design import chameleon, profiling
-from tscm.design.packing import BatchPlan, RunRequest, pack
-from tscm.model import Config, GiB, Machine, MiB
+from tcpp.collect import store
+from tcpp.design import chameleon, profiling
+from tcpp.design.packing import BatchPlan, RunRequest, pack
+from tcpp.model import Config, GiB, Machine, MiB
 
 NODE_TYPE = "compute_cascadelake_r"
 NODES = 2
@@ -65,7 +65,7 @@ PART_ROWS, FEATURES = 2**20, 32
 PART_BYTES = PART_ROWS * (FEATURES + 2) * 8  # the features and two int64 keys
 ROW_GROUP_ROWS = 2**15  # 8.5 MiB row groups; the first lease used one 256 MiB group per part
 DATASET = "rg8"
-DATA_ROOT = "/home/cc/tscm-data"
+DATA_ROOT = "/home/cc/tcpp-data"
 KIT = "/home/cc/tpcds-kit"  # the TPC-DS kit, built on each node by jobs/tpcds_data.py
 GRAPH_PART_BYTES = 2**24 * 16  # jobs/graph.py's default part: 2^24 edges of two int64s
 GRAPH_SCALE = 26  # jobs/graph.py's default: 2^26 vertices
@@ -74,8 +74,8 @@ GRAPH_SCALE = 26  # jobs/graph.py's default: 2^26 vertices
 TPCDS_TARGET_SCALE = 100
 TPCDS_SCALE_BYTES = 330e6
 PARTS, SCALES = "parts", "scales"  # how a dataset grows with the input fraction
-REMOTE_RESULTS = "/home/cc/tscm-results"
-PYTHON = "/home/cc/tscm/.venv/bin/python"
+REMOTE_RESULTS = "/home/cc/tcpp-results"
+PYTHON = "/home/cc/tcpp/.venv/bin/python"
 E, C_E = 4, 8  # executors per machine and cores per executor: 32 of the node's cores
 GENEROUS_MIB = 32 * 1024  # at most; less if 4 executors, the driver and the OS would not fit
 SMALL_HEAP_MIB = 2 * 1024
@@ -370,7 +370,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "--conf", f"spark.buffer.pageSize={PAGE_SIZE}",
         "--conf", f"spark.sql.shuffle.partitions={SHUFFLE_PARTITIONS}",
         "--conf", f"spark.executor.extraJavaOptions={GC_LOG}",
-        "--conf", f"spark.tscm.output={results}/events",
+        "--conf", f"spark.tcpp.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
         "--conf", f"spark.pyspark.driver.python={PYTHON}", *fraction,
         f"jobs/{job.script}", *job.args, *input_args(p),
@@ -380,7 +380,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "2>/dev/null || true" for h in hosts)
     return "\n".join([
         "set -uo pipefail",
-        f"rm -rf {results} && mkdir -p {results}/events && cd ~/tscm",
+        f"rm -rf {results} && mkdir -p {results}/events && cd ~/tcpp",
         f"{submit} > {results}/driver.log 2>&1; rc=$?",
         f'app=$(basename "$(ls {results}/events/*.jsonl 2>/dev/null | head -1)" .jsonl)',
         f'if [ -n "$app" ]; then {fetch}; fi',
@@ -543,7 +543,7 @@ def measure_inputs(needs: dict[str, list[int]], queries: dict[str, list[str]],
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jobs"))
     import tpcds_data
 
-    from tscm.collect.data_profile import profile_parquet
+    from tcpp.collect.data_profile import profile_parquet
 
     skew, sizes = {}, {}
     for name, units in needs.items():
@@ -571,7 +571,7 @@ def measure_inputs(needs: dict[str, list[int]], queries: dict[str, list[str]],
 
 def measure_command(needs: dict[str, list[int]], queries: dict[str, list[str]]) -> str:
     """`measure_inputs` on a node, printing JSON."""
-    return ("cd ~/tscm && .venv/bin/python experiments/memory_regime.py measure "
+    return ("cd ~/tcpp && .venv/bin/python experiments/memory_regime.py measure "
             f"--needs {shlex.quote(json.dumps(needs))} "
             f"--queries {shlex.quote(json.dumps(queries))}")
 
@@ -620,7 +620,7 @@ def prepare_data(cluster, planned: list[Planned],
     if free < need:
         raise RuntimeError(f"only {free / GiB:.0f} GiB free, need {need / GiB:.0f}")
     for command in data_commands(needs, queries):
-        cluster.run_all(f"cd ~/tscm && {command}")
+        cluster.run_all(f"cd ~/tcpp && {command}")
     return json.loads(cluster.run(cluster.head, measure_command(needs, queries)).stdout)
 
 
@@ -636,7 +636,7 @@ class Progress:
     hours_left: float  # until the lease ends
 
 
-def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
+def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
         hours: float = LEASE_HOURS, gate=None, nodes: int = NODES) -> None:
     """Lease ``nodes`` nodes, run ``plan()``'s waves in order, release.
 

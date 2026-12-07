@@ -32,8 +32,8 @@ from pathlib import Path
 
 import memory_regime as mr
 
-from tscm.design import chameleon
-from tscm.design.packing import BatchPlan, RunRequest, pack
+from tcpp.design import chameleon
+from tcpp.design.packing import BatchPlan, RunRequest, pack
 
 RESULTS = Path("results/two-machines")
 LEASE_HOURS = 3.0  # a cap: the lease is released as soon as the runs finish
@@ -116,7 +116,7 @@ def main() -> None:
     if args.command == "plan":
         show(args)
     elif args.command == "run":
-        mr.run(args, plan=waves, name="tscm-twomachines", results=RESULTS,
+        mr.run(args, plan=waves, name="tcpp-twomachines", results=RESULTS,
                hours=LEASE_HOURS, gate=gate)
     else:
         mr.ingest_store(args)

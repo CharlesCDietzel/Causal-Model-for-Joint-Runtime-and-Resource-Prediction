@@ -4,9 +4,9 @@ import types
 import numpy as np
 import pytest
 
-from tscm.design import chameleon, packing, profiling
-from tscm.design.packing import RunRequest
-from tscm.model import SPARK_RESERVED, GiB, MiB
+from tcpp.design import chameleon, packing, profiling
+from tcpp.design.packing import RunRequest
+from tcpp.model import SPARK_RESERVED, GiB, MiB
 
 
 def run(run_id, nodes=1, hours=1.0, phase="B", gain=1.0, node_type="cpu", evaluation=False):
@@ -280,7 +280,7 @@ def test_partitions_are_disjoint():
 def test_spark_setup_disables_aqe_and_attaches_the_listener():
     script = chameleon.spark_partition_script(["a", "b"])
     assert "spark.sql.adaptive.enabled false" in script
-    assert "org.apache.spark.tscm.TscmListener" in script
+    assert "org.apache.spark.tcpp.TcppListener" in script
     assert "spark.executor.processTreeMetrics.enabled true" in script
     assert script.count("start-worker.sh") == 2
 
@@ -311,7 +311,7 @@ def test_calibration_parsing_fills_physical_quantities():
 
 
 def test_memory_fraction_reaches_the_target_pressure():
-    from tscm.model import SPARK_RESERVED, GiB, MiB
+    from tcpp.model import SPARK_RESERVED, GiB, MiB
     W, C, c_e, M_e = 64 * MiB, 2 * GiB, 8, 32 * GiB
     f = profiling.fraction_for_pressure(3.0, W, C, c_e, M_e)
     assert (c_e * W + C) / (f * (M_e - SPARK_RESERVED)) == pytest.approx(3.0)

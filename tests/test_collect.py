@@ -4,9 +4,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.collect import data_profile, gpu_metrics, signatures, spec, store
-from tscm.model import Config, GiB, MiB
-from tscm.simulate import DEFAULT_MACHINE
+from tcpp.collect import data_profile, gpu_metrics, signatures, spec, store
+from tcpp.model import Config, GiB, MiB
+from tcpp.simulate import DEFAULT_MACHINE
 
 FIXTURES = Path(__file__).parent / "fixtures"
 REAL_RUNS = ("spark_events_2000000.jsonl", "spark_events_4000000.jsonl")

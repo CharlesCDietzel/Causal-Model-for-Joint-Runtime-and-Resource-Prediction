@@ -1,12 +1,12 @@
-"""Bellamy (tscm.eval.bellamy), checked against the behavior of its published code."""
+"""Bellamy (tcpp.eval.bellamy), checked against the behavior of its published code."""
 
 import jax
 import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.eval import bellamy
-from tscm.model import GiB
+from tcpp.eval import bellamy
+from tcpp.model import GiB
 
 
 def our_runs(T=None, job="sort", m=(1, 2, 4, 8), sizes=(1.0, 2.0)):
@@ -94,7 +94,7 @@ def test_bellamy_pretrains_per_algorithm_and_tunes_per_context():
 
 
 def test_the_full_baseline_set_adds_bellamy_with_its_corpus():
-    from tscm.eval import harness
+    from tcpp.eval import harness
 
     corpus = our_runs(job="kmeans")
     baselines = harness.all_baselines(corpus)

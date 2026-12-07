@@ -87,8 +87,8 @@ def test_measure_inputs_reads_sizes_and_skew_from_generated_parts(tmp_path):
 
 import smoke  # noqa: E402
 
-from tscm.design.chameleon import RunRecord  # noqa: E402
-from tscm.model import GiB  # noqa: E402
+from tcpp.design.chameleon import RunRecord  # noqa: E402
+from tcpp.model import GiB  # noqa: E402
 
 
 def test_smoke_plan_gates_then_sizes_every_v1_job():
@@ -162,7 +162,7 @@ def test_inputs_of_two_waves_merge_per_scale_factor():
 def test_runs_record_what_their_data_is_beyond_its_size():
     import fit_store
 
-    from tscm.collect import store
+    from tcpp.collect import store
 
     machine = mr.Machine("x", 96, 2e11, 1.0, 1.0)
     small, large = (mr.config(mr.Planned("aggregate", f, 1), machine, 32768, {"key": 0.02})
@@ -192,7 +192,7 @@ C3O_SAMPLE = (b"instance_count\tmachine_type\tslots\tmemory\tdata_size_MB\tfeatu
 
 def opener_for(payload):
     def opener(request):
-        assert request.headers.get("User-agent") == "tscm-fetch"  # no personal details
+        assert request.headers.get("User-agent") == "tcpp-fetch"  # no personal details
         return io.BytesIO(payload)
     return opener
 

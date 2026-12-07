@@ -7,16 +7,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tscm.collect import signatures
-from tscm.eval import harness
-from tscm.fit import gpu as gpu_fit
-from tscm.fit import joint, modular
-from tscm.fit.data import build_fit_data
-from tscm.forms import gpu as gpu_forms
-from tscm.forms import library as lib
-from tscm.forms import optypes, rediscover, select, stacking, symbolic
-from tscm.forms.catalog import REFERENCE, Form, Forms, Unit
-from tscm.forms.expression import (
+from tcpp.collect import signatures
+from tcpp.eval import harness
+from tcpp.fit import gpu as gpu_fit
+from tcpp.fit import joint, modular
+from tcpp.fit.data import build_fit_data
+from tcpp.forms import gpu as gpu_forms
+from tcpp.forms import library as lib
+from tcpp.forms import optypes, rediscover, select, stacking, symbolic
+from tcpp.forms.catalog import REFERENCE, Form, Forms, Unit
+from tcpp.forms.expression import (
     GC_SEED,
     SPILL_SEED,
     RegimeExpression,
@@ -24,12 +24,12 @@ from tscm.forms.expression import (
     as_array,
     fit_constants,
 )
-from tscm.mechanisms import gpu, tier1, tier2, tier3
-from tscm.mechanisms.gpu import GpuConfig, Interconnect
-from tscm.model import SAT_OFF, Config, GiB, Hardware, MiB
-from tscm.query import forward as fwd
-from tscm.query import guards, queries
-from tscm.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
+from tcpp.mechanisms import gpu, tier1, tier2, tier3
+from tcpp.mechanisms.gpu import GpuConfig, Interconnect
+from tcpp.model import SAT_OFF, Config, GiB, Hardware, MiB
+from tcpp.query import forward as fwd
+from tcpp.query import guards, queries
+from tcpp.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
 
 # Libraries and operator types
 
@@ -473,7 +473,7 @@ def test_sequence_length_terms_enter_the_working_set():
 
 @pytest.mark.slow
 def test_nuts_samples_only_the_chosen_regime_constants(family, discovered):
-    from tscm.fit.bayes import fit_bayes
+    from tcpp.fit.bayes import fit_bayes
 
     fit = modular.fit_modular(family[0], discovered)
     post = fit_bayes(family[0], fit, num_warmup=100, num_samples=100, num_chains=1)
@@ -485,8 +485,8 @@ def test_nuts_samples_only_the_chosen_regime_constants(family, discovered):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(not os.environ.get("TSCM_PYSR"),
-                    reason="set TSCM_PYSR=1 to run PySR (installs Julia on first use)")
+@pytest.mark.skipif(not os.environ.get("TCPP_PYSR"),
+                    reason="set TCPP_PYSR=1 to run PySR (installs Julia on first use)")
 def test_pysr_search_returns_parsable_expressions(family):
     fits = {d.job.job_id: modular.fit_modular(d) for d in family}
     found = symbolic.search(lib.GC, family, fits, niterations=5, populations=4)

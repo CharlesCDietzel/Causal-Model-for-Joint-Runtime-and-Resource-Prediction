@@ -22,16 +22,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from tscm.collect import store
-from tscm.eval.harness import coverage, mape, median_ape, predict_runs
-from tscm.fit.data import FitData, build_fit_data, build_job
-from tscm.fit.modular import ModularFit, fit_modular
-from tscm.forms import library as lib
-from tscm.forms import symbolic
-from tscm.forms.catalog import REFERENCE, Forms
-from tscm.forms.rediscover import library_report
-from tscm.forms.select import BOOTSTRAP, discover
-from tscm.query.forward import Posterior, run
+from tcpp.collect import store
+from tcpp.eval.harness import coverage, mape, median_ape, predict_runs
+from tcpp.fit.data import FitData, build_fit_data, build_job
+from tcpp.fit.modular import ModularFit, fit_modular
+from tcpp.forms import library as lib
+from tcpp.forms import symbolic
+from tcpp.forms.catalog import REFERENCE, Forms
+from tcpp.forms.rediscover import library_report
+from tcpp.forms.select import BOOTSTRAP, discover
+from tcpp.query.forward import Posterior, run
 
 STORE = Path("results/store")
 OUT = Path("results/fit")

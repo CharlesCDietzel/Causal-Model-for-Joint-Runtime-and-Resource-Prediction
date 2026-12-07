@@ -1,6 +1,6 @@
-# Causal Model for Joint Runtime and Resource Prediction
+# Tiered Causal Performance Prediction (TCPP)
 
-A tiered structural causal model (TSCM) that predicts a job's runtime and resource use, per
+TCPP is a tiered structural causal model that predicts a job's runtime and resource use, per
 stage, for any input size, machine count, machine type and memory allocation. It covers batch
 Spark jobs and distributed PyTorch training. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -15,27 +15,27 @@ uv sync --extra symbolic     # adds PySR; its first import downloads Julia (abou
 uv sync --all-extras         # all of them (each uv sync removes the extras it is not given)
 uv run pytest -m "not slow"  # fast tests
 uv run pytest                # includes NUTS fits
-TSCM_PYSR=1 uv run pytest -m slow  # also runs a real PySR search
+TCPP_PYSR=1 uv run pytest -m slow  # also runs a real PySR search
 uv run python examples/quickstart.py
 ```
 
 The Scala listener builds separately; see
-[tscm/collect/listener/README.md](tscm/collect/listener/README.md).
+[tcpp/collect/listener/README.md](tcpp/collect/listener/README.md).
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `tscm/model.py` | Tier 0 config, stage DAG, and the parameter table every fitter shares |
-| `tscm/collect/` | Listener, stage signatures, data characteristics, GPU telemetry, Parquet store, job specs |
-| `tscm/graph/` | Tiers, required and forbidden edges, constrained discovery |
-| `tscm/mechanisms/` | Structural equations for each tier, GPU jobs and the residual learner |
-| `tscm/forms/` | Functional-form discovery: term libraries, selection, symbolic regression, stacking, rediscovery |
-| `tscm/fit/` | Modular fit, joint refinement, NumPyro model, cross-job transfer, GPU fitting |
-| `tscm/design/` | Profiling phases, lease packing and SU budget, Chameleon integration |
-| `tscm/query/` | Monte Carlo forward pass, the supported queries, extrapolation guards |
-| `tscm/eval/` | Splits, baselines, metrics and ablations |
-| `tscm/simulate.py` | Synthetic cluster with known parameters, for tests and the example |
+| `tcpp/model.py` | Tier 0 config, stage DAG, and the parameter table every fitter shares |
+| `tcpp/collect/` | Listener, stage signatures, data characteristics, GPU telemetry, Parquet store, job specs |
+| `tcpp/graph/` | Tiers, required and forbidden edges, constrained discovery |
+| `tcpp/mechanisms/` | Structural equations for each tier, GPU jobs and the residual learner |
+| `tcpp/forms/` | Functional-form discovery: term libraries, selection, symbolic regression, stacking, rediscovery |
+| `tcpp/fit/` | Modular fit, joint refinement, NumPyro model, cross-job transfer, GPU fitting |
+| `tcpp/design/` | Profiling phases, lease packing and SU budget, Chameleon integration |
+| `tcpp/query/` | Monte Carlo forward pass, the supported queries, extrapolation guards |
+| `tcpp/eval/` | Splits, baselines, metrics and ablations |
+| `tcpp/simulate.py` | Synthetic cluster with known parameters, for tests and the example |
 | `calibration/` | Measured Chameleon node types, one file per site; pass as `execute_batch(calibration_cache=...)` |
 | `jobs/` | Spark workloads (the v1 five: K-Means, logistic regression, TPC-DS query 25, PageRank, Sort; plus the development jobs: hash aggregation and sort-merge join) and their data generators (`points.py`, `graph.py`, `tpcds_data.py`) |
 | `experiments/` | Driver scripts for Chameleon experiments; results go to `results/`, which git ignores |
@@ -169,7 +169,7 @@ above `ρ = 1`, after one below-threshold spill inflated the spill noise to 254.
   `release_lease` now checks whether the lease is gone and retries otherwise.
 
 **Tested on simulated data only.** Fitting, queries and profiling design have only been checked
-against `tscm/simulate.py`. That simulator shares the model's equations, so these tests show the
+against `tcpp/simulate.py`. That simulator shares the model's equations, so these tests show the
 code recovers known parameters, not that the model describes real Spark jobs.
 
 Form discovery is in the same position. On four simulated K-Means-like jobs it recovers a true
@@ -277,18 +277,18 @@ Found on the way: the driver's heartbeats entered the stage peaks, so `M_peak` c
 driver's memory; locally the driver peaked at 2.3–2.5 times the largest executor. The listener now
 leaves the driver out. Leases 1–3's `M_peak` cannot be corrected (it is certainly an
 executor's above 8 GiB, the driver's size). Build the listener without sbt:
-`SPARK_HOME=... tscm/collect/listener/build.sh`, which uses the Scala compiler Spark ships.
+`SPARK_HOME=... tcpp/collect/listener/build.sh`, which uses the Scala compiler Spark ships.
 Tested on the local cluster; no lease has run it.
 
 **GPU runs table (audit finding 5).** The store has a `gpu_runs` table
-(`tscm/collect/gpu_runs.py`): the configuration, step time and memory, and a `ModelSpec`
+(`tcpp/collect/gpu_runs.py`): the configuration, step time and memory, and a `ModelSpec`
 naming the model exactly enough to rebuild its graph for DNNPerf, TraPPM and GPUMemNet,
 with the GPU and PyTorch versions. A training script writes `gpu_metrics.run_result`
 per run; `gpu_runs.ingest_result` stores it and `gpu_runs.load_runs` returns the `GpuRuns`
 the GPU fit takes. Tested on synthetic results only: no training script writes these
 files yet, and the result test that needs PyTorch is skipped without the `gpu` extra.
 
-**Thresholds and success targets are frozen** (`tscm/eval/frozen.py`; ARCHITECTURE.md,
+**Thresholds and success targets are frozen** (`tcpp/eval/frozen.py`; ARCHITECTURE.md,
 Evaluation plan, Freeze). A test fails if a discovery threshold changes without a logged
 entry. Only evaluation runs started after 2026-12-07 02:15 UTC count as test data, so the 37
 held-out runs of leases 2 and 3 are development data. `harness.evaluate(final=True)`
@@ -353,13 +353,13 @@ enforces this, and reports each milestone target as passed, failed or not measur
 - The residual learner corrects job runtime only, not each Tier 3 node.
 - Baselines from their authors' sources (checked December 2026; ARCHITECTURE.md, Evaluation
   plan): C3O's 4,650 runs and GPUMemNet's datasets are fetched by `experiments/external.py`.
-  Bellamy is reimplemented in JAX (`tscm/eval/bellamy.py`; added by
+  Bellamy is reimplemented in JAX (`tcpp/eval/bellamy.py`; added by
   `harness.all_baselines`, since pretraining takes minutes per algorithm). It misses the
   held-out runs of leases 2 and 3 by 30–63%: they are new contexts at larger inputs, where
   it falls back to its pretrained model. On an interpolation split it misses K-Means and the
   aggregations by 6–9% but Sort by 23% and the join by 38%. DNNPerf (never released) is
-  reimplemented in JAX (`tscm/eval/dnnperf.py`, `harness.gpu_baselines`) on training-step
-  graphs traced from each run's model on fake tensors (`tscm/eval/dnnperf_graph.py`); it is
+  reimplemented in JAX (`tcpp/eval/dnnperf.py`, `harness.gpu_baselines`) on training-step
+  graphs traced from each run's model on fake tensors (`tcpp/eval/dnnperf_graph.py`); it is
   checked on synthetic outcomes only, since no GPU runs exist yet. TraPPM's training data is
   gone (its weights predict an A100). C3O is ported from its
   code (`harness.C3O`: four models, chosen per job by leave-one-out error). Run beside C3O's
@@ -373,6 +373,6 @@ enforces this, and reports each milestone target as passed, failed or not measur
   counts).
 - The "free symbolic regression on every node" ablation is not implemented: Tier 1 and 3 nodes
   accept only library forms in the forward pass. The blind Tier 3 search in
-  `tscm/forms/rediscover.py` runs PySR but its equations are only reported, not used.
+  `tcpp/forms/rediscover.py` runs PySR but its equations are only reported, not used.
 - GPU stacking mixes point estimates; NUTS runs one form at a time (`fit_gpu_bayes(step_terms=...)`).
 - Selecting forms over all GPU step-time subsets takes about 3 s per model.

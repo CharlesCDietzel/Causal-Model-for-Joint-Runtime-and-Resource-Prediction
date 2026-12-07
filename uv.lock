@@ -2443,7 +2443,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tscm"
+name = "tcpp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -2500,7 +2500,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.4" },
     { name = "scipy", specifier = ">=1.12" },
     { name = "sympy", specifier = ">=1.12" },
-    { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "tscm", extra = "gpu" } },
+    { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.2", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "tcpp", extra = "gpu" } },
 ]
 provides-extras = ["gpu", "spark", "symbolic"]
 

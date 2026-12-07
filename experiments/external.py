@@ -24,7 +24,7 @@ Not fetched, and why (ARCHITECTURE.md, Evaluation plan):
   torch.load(weights_only=True).
 - DNNPerf: no code or data was released. It was trained on thousands of TensorFlow 1.13
   (P40) and PyTorch 1.5.1 (P100) configurations; the reimplementation
-  (`tscm/eval/dnnperf.py`) trains on our runs alone.
+  (`tcpp/eval/dnnperf.py`) trains on our runs alone.
 
     uv run python experiments/external.py fetch [--root results/external]
 """
@@ -111,7 +111,7 @@ def fetch(root: Path = ROOT, sources=SOURCES, opener=urllib.request.urlopen) -> 
         if not verified(source, root):
             path.parent.mkdir(parents=True, exist_ok=True)
             partial = path.with_suffix(path.suffix + ".part")
-            request = urllib.request.Request(source.url, headers={"User-Agent": "tscm-fetch"})
+            request = urllib.request.Request(source.url, headers={"User-Agent": "tcpp-fetch"})
             with opener(request) as response, open(partial, "wb") as out:
                 out.write(response.read())
             found = sha256(partial)

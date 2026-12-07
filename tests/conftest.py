@@ -1,7 +1,7 @@
 import pytest
 
-from tscm.model import Config, GiB
-from tscm.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
+from tcpp.model import Config, GiB
+from tcpp.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
 
 
 def profiling_configs(s_target=200 * GiB, c_e=4):

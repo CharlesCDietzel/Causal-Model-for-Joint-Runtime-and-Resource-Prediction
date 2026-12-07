@@ -5,14 +5,14 @@
 The simulator stands in for a cluster, so this shows the workflow, not real-world accuracy.
 """
 
-from tscm.design import profiling
-from tscm.fit.bayes import fit_bayes
-from tscm.fit.data import build_fit_data, build_job
-from tscm.fit.modular import fit_modular
-from tscm.model import DEFAULT_MEMORY_FRACTION, Config, GiB
-from tscm.query import guards, queries
-from tscm.query.forward import Posterior
-from tscm.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
+from tcpp.design import profiling
+from tcpp.fit.bayes import fit_bayes
+from tcpp.fit.data import build_fit_data, build_job
+from tcpp.fit.modular import fit_modular
+from tcpp.model import DEFAULT_MEMORY_FRACTION, Config, GiB
+from tcpp.query import guards, queries
+from tcpp.query.forward import Posterior
+from tcpp.simulate import DEFAULT_MACHINE, example_job, example_params, simulate_runs
 
 S_TARGET = 200 * GiB
 EXECUTOR = dict(machine=DEFAULT_MACHINE, e=2, c_e=4, p={"k": 8, "max_iter": 10}, d={"skew": 0.1})

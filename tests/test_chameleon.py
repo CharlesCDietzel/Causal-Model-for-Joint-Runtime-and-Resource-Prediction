@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tscm.design import chameleon
-from tscm.design.packing import BatchPlan, Budget, RunRequest, Slot
+from tcpp.design import chameleon
+from tcpp.design.packing import BatchPlan, Budget, RunRequest, Slot
 
 HEAD, WORKER, FIP = "10.0.0.1", "10.0.0.2", "192.5.86.166"
 
@@ -62,11 +62,11 @@ def test_head_is_reached_directly_and_workers_through_it():
 def test_files_are_copied_over_the_same_transport(tmp_path):
     shell = FakeShell()
     c = cluster(shell)
-    c.push(tmp_path, "~/tscm", excludes=[".venv"])
+    c.push(tmp_path, "~/tcpp", excludes=[".venv"])
     c.pull(WORKER, "/remote/out", tmp_path / "back")
     to_head, to_worker, back = shell.calls
     assert to_head[0] == "rsync" and "--exclude=.venv" in to_head
-    assert to_head[-1] == f"cc@{FIP}:~/tscm" and to_worker[-1] == f"cc@{WORKER}:~/tscm"
+    assert to_head[-1] == f"cc@{FIP}:~/tcpp" and to_worker[-1] == f"cc@{WORKER}:~/tcpp"
     assert "ProxyCommand" in back[back.index("-e") + 1]
     assert back[-2] == f"cc@{WORKER}:/remote/out/" and (tmp_path / "back").is_dir()
 
@@ -251,7 +251,7 @@ def test_spark_setup_checks_the_tarball_and_adds_the_listener():
     script = chameleon.node_setup_script(False, spark=True)
     assert chameleon.JAVA_PACKAGE in script and chameleon.SPARK_SHA512 in script
     assert script.index("sha512sum -c") < script.index("tar -xzf")
-    assert f"cp ~/tscm-listener.jar {chameleon.SPARK_HOME}/jars/" in script
+    assert f"cp ~/tcpp-listener.jar {chameleon.SPARK_HOME}/jars/" in script
     assert "openjdk" not in chameleon.node_setup_script(False)
     assert all(f" {package}" in script for package in chameleon.KIT_PACKAGES)
 
@@ -278,7 +278,7 @@ def test_spark_nodes_need_the_built_listener(tmp_path):
     shell = FakeShell()
     chameleon.prepare_nodes(cluster(shell), tmp_path, gpu=False, spark=True)
     copied = [argv[-1] for argv in shell.calls if argv[0] == "rsync" and str(jar) in argv]
-    assert copied == [f"cc@{FIP}:~/tscm-listener.jar", f"cc@{WORKER}:~/tscm-listener.jar"]
+    assert copied == [f"cc@{FIP}:~/tcpp-listener.jar", f"cc@{WORKER}:~/tcpp-listener.jar"]
     head = shell.commands(HEAD)
     assert chameleon.SPARK_URL in head[0]  # only the head downloads Spark
     assert all(chameleon.SPARK_URL not in c for c in shell.commands(WORKER))
@@ -286,7 +286,7 @@ def test_spark_nodes_need_the_built_listener(tmp_path):
 
 def test_spark_partitions_send_listener_events_to_a_known_place():
     script = chameleon.spark_partition_script(["a", "b"])
-    assert f"spark.tscm.output {chameleon.SPARK_EVENTS_DIR}" in script
+    assert f"spark.tcpp.output {chameleon.SPARK_EVENTS_DIR}" in script
 
 
 # The batch runner.
@@ -391,9 +391,9 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def test_a_batch_is_ingested_with_lease_and_interference_columns(tmp_path):
-    from tscm.collect import store
-    from tscm.model import Config, GiB
-    from tscm.simulate import DEFAULT_MACHINE
+    from tcpp.collect import store
+    from tcpp.model import Config, GiB
+    from tcpp.simulate import DEFAULT_MACHINE
 
     cfg = Config(s=1e8, m=1, machine=DEFAULT_MACHINE, M_e=2 * GiB, c_e=4)
     records = [record("a", ["n0"], 0.0, 100.0), record("b", ["n0"], 50.0, 150.0),
@@ -430,9 +430,9 @@ def test_a_batch_is_ingested_with_lease_and_interference_columns(tmp_path):
 
 
 def test_a_batch_brings_its_memory_samples(tmp_path):
-    from tscm.collect import store
-    from tscm.model import Config, GiB
-    from tscm.simulate import DEFAULT_MACHINE
+    from tcpp.collect import store
+    from tcpp.model import Config, GiB
+    from tcpp.simulate import DEFAULT_MACHINE
 
     cfg = Config(s=1e8, m=1, machine=DEFAULT_MACHINE, M_e=2 * GiB, e=2, c_e=4)
     records = [record("new", ["n0"], 0.0, 100.0), record("old", ["n1"], 0.0, 100.0)]
@@ -577,9 +577,9 @@ def test_remote_failures_show_the_host_and_remote_output():
     shell = FakeShell(lambda argv: (1, "partial output"))
     c = cluster(shell)
     with pytest.raises(chameleon.RemoteCommandError) as caught:
-        c.run(WORKER, "fio --name=tscm\nmore lines")
+        c.run(WORKER, "fio --name=tcpp\nmore lines")
     message = str(caught.value)
-    assert f"on {WORKER}" in message and "fio --name=tscm" in message
+    assert f"on {WORKER}" in message and "fio --name=tcpp" in message
     assert "partial output" in message and "more lines" not in message
     assert isinstance(caught.value, subprocess.CalledProcessError)
 
@@ -605,7 +605,7 @@ def test_a_failed_calibration_does_not_stop_the_runs(fake_cloud, tmp_path):
     log = {}
 
     def respond(argv):
-        if argv[0] == "ssh" and "tscm-fio.tmp" in argv[-1]:  # the benchmark, not apt
+        if argv[0] == "ssh" and "tcpp-fio.tmp" in argv[-1]:  # the benchmark, not apt
             return 1, ""
         if argv[0] == "ssh" and "nvidia-smi -L" in argv[-1]:
             return 0, "4\n"

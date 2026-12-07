@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.collect.store import EVALUATION, PROFILING
-from tscm.eval import frozen, harness
+from tcpp.collect.store import EVALUATION, PROFILING
+from tcpp.eval import frozen, harness
 
 
 def test_no_frozen_threshold_has_drifted():
@@ -39,7 +39,7 @@ def test_targets_name_known_splits_and_bounds():
 
 
 def test_derived_metrics_compare_against_the_best_baseline():
-    scores = {"tscm": {"mape": 0.12, "n": 40.0, "coverage": 0.9},
+    scores = {"tcpp": {"mape": 0.12, "n": 40.0, "coverage": 0.9},
               "ernest": {"mape": 0.30}, "black_box_gbm": {"mape": 0.20}}
     values = frozen.derived(scores)
     assert values["mape_over_best_baseline"] == pytest.approx(0.6)
@@ -48,7 +48,7 @@ def test_derived_metrics_compare_against_the_best_baseline():
 
 
 def test_check_reports_each_target_of_the_split():
-    scores = {"tscm": {"mape": 0.18, "worst_job_mape": 0.5, "n": 40.0, "coverage": 0.6},
+    scores = {"tcpp": {"mape": 0.18, "worst_job_mape": 0.5, "n": 40.0, "coverage": 0.6},
               "ernest": {"mape": 0.20}}
     verdicts = {v.target.metric: v for v in frozen.check(2, "size", scores)}
     assert set(verdicts) == {"mape", "mape_over_best_baseline", "worst_job_mape"}
@@ -61,6 +61,6 @@ def test_check_reports_each_target_of_the_split():
 
 
 def test_missing_metrics_are_unmeasured_not_passed():
-    verdict = frozen.check(3, "regime", {"tscm": {}})[0]
+    verdict = frozen.check(3, "regime", {"tcpp": {}})[0]
     assert not verdict.measured and not verdict.passed
     assert np.isnan(frozen.coverage_p(0.9, frozen.MIN_COVERAGE_RUNS - 1))

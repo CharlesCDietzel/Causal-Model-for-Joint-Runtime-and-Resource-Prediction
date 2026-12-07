@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from tscm.fit import gpu as gpu_fit
-from tscm.mechanisms import gpu
-from tscm.mechanisms.gpu import GpuConfig, Interconnect
-from tscm.model import GiB
-from tscm.query import guards
+from tcpp.fit import gpu as gpu_fit
+from tcpp.mechanisms import gpu
+from tcpp.mechanisms.gpu import GpuConfig, Interconnect
+from tcpp.model import GiB
+from tcpp.query import guards
 
 TWO_LEVEL = Interconnect.two_level(within=16e9, across=1.2e9)
 # Bus bandwidths measured on Chameleon gpu_v100 (4x V100 SXM2, NVLink), December 2026.

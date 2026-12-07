@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.graph import discovery
-from tscm.graph.skeleton import default_skeleton
+from tcpp.graph import discovery
+from tcpp.graph.skeleton import default_skeleton
 
 
 @pytest.fixture(scope="module")

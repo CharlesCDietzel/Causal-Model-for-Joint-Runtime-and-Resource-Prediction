@@ -2,12 +2,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.eval import harness
-from tscm.fit import modular
-from tscm.fit.data import build_fit_data
-from tscm.model import Config, GiB
-from tscm.query import forward as fwd
-from tscm.simulate import DEFAULT_MACHINE, simulate_runs
+from tcpp.eval import harness
+from tcpp.fit import modular
+from tcpp.fit.data import build_fit_data
+from tcpp.model import Config, GiB
+from tcpp.query import forward as fwd
+from tcpp.simulate import DEFAULT_MACHINE, simulate_runs
 
 
 def test_metrics():
@@ -232,9 +232,9 @@ def test_evaluate_scores_the_model_against_the_baselines(job, truth, grid):
     cfgs = [Config(s=row.s, m=row.m, machine=DEFAULT_MACHINE, M_e=row.M_e, e=2, c_e=4,
                    p={"k": 8, "max_iter": 4}, d={"skew": 0.1}) for row in test.itertuples()]
     report = harness.evaluate("size", train, test, lambda _: harness.predict_runs(post, cfgs))
-    assert set(report.scores) == {"tscm", *harness.default_baselines()}
-    assert report.scores["tscm"]["mape"] < 0.1  # the true parameters must score well
-    assert report.scores["tscm"]["mape"] < report.scores["c3o_gbm"]["mape"]
+    assert set(report.scores) == {"tcpp", *harness.default_baselines()}
+    assert report.scores["tcpp"]["mape"] < 0.1  # the true parameters must score well
+    assert report.scores["tcpp"]["mape"] < report.scores["c3o_gbm"]["mape"]
 
 
 def test_family_report():

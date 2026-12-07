@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 
-from tscm.mechanisms import tier1, tier2, tier3
-from tscm.mechanisms.residual import ResidualLearner
-from tscm.model import SPARK_RESERVED, Config, GiB, Job, MiB, Stage
-from tscm.simulate import DEFAULT_MACHINE
+from tcpp.mechanisms import tier1, tier2, tier3
+from tcpp.mechanisms.residual import ResidualLearner
+from tcpp.model import SPARK_RESERVED, Config, GiB, Job, MiB, Stage
+from tcpp.simulate import DEFAULT_MACHINE
 
 
 def test_h_is_never_negative_below_pressure_one():

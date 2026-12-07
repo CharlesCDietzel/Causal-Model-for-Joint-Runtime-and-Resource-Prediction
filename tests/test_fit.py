@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.fit import bayes, joint, modular, transfer
-from tscm.fit.data import (
+from tcpp.fit import bayes, joint, modular, transfer
+from tcpp.fit.data import (
     HISTORICAL_WEIGHT,
     build_fit_data,
     build_job,
@@ -13,9 +13,9 @@ from tscm.fit.data import (
     first_wave,
     free_stage_times,
 )
-from tscm.model import Config, GiB
-from tscm.query import forward as fwd
-from tscm.simulate import DEFAULT_MACHINE, simulate_runs
+from tcpp.model import Config, GiB
+from tcpp.query import forward as fwd
+from tcpp.simulate import DEFAULT_MACHINE, simulate_runs
 
 
 @pytest.fixture(scope="module")
@@ -94,8 +94,8 @@ def test_build_job_breaks_iteration_cycles(tables):
 def test_build_job_splits_each_scan_by_its_own_table():
     # A fact table in 4 or 16 files and a one-file dimension table, on 32 cores. The
     # whole input's split rule matches neither scan's task count.
-    from tscm.collect.store import run_row
-    from tscm.mechanisms import tier1
+    from tcpp.collect.store import run_row
+    from tcpp.mechanisms import tier1
 
     runs, rows = [], []
     for run_id, files in (("small", 4), ("large", 16)):

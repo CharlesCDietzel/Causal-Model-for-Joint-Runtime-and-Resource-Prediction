@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from tscm.mechanisms.tier3 import TERMS
-from tscm.model import Config, GiB, Hardware, Machine, MiB
-from tscm.query import forward as fwd
-from tscm.query import guards, queries
-from tscm.simulate import DEFAULT_MACHINE
+from tcpp.mechanisms.tier3 import TERMS
+from tcpp.model import Config, GiB, Hardware, Machine, MiB
+from tcpp.query import forward as fwd
+from tcpp.query import guards, queries
+from tcpp.simulate import DEFAULT_MACHINE
 
 
 @pytest.fixture(scope="module")

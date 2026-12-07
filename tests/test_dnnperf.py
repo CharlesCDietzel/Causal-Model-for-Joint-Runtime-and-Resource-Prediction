@@ -1,4 +1,4 @@
-"""DNNPerf (tscm.eval.dnnperf) and its training graphs (tscm.eval.dnnperf_graph)."""
+"""DNNPerf (tcpp.eval.dnnperf) and its training graphs (tcpp.eval.dnnperf_graph)."""
 
 import jax
 import jax.numpy as jnp
@@ -6,10 +6,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tscm.collect.gpu_runs import ModelSpec
-from tscm.eval import dnnperf
-from tscm.eval import dnnperf_graph as dg
-from tscm.eval.dnnperf_graph import OpGraph
+from tcpp.collect.gpu_runs import ModelSpec
+from tcpp.eval import dnnperf
+from tcpp.eval import dnnperf_graph as dg
+from tcpp.eval.dnnperf_graph import OpGraph
 
 MM, RELU = "aten.mm.default", "aten.relu.default"
 
@@ -187,7 +187,7 @@ def test_dnnperf_trains_on_single_gpu_runs_that_finished():
 
 
 def test_gpu_baselines_are_dnnperf_per_outcome():
-    from tscm.eval import harness
+    from tcpp.eval import harness
 
     baselines = harness.gpu_baselines(graphs=chain_graph)
     assert {name: b.target for name, b in baselines.items()} == {

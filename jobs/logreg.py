@@ -20,7 +20,7 @@ per iteration, so 10 iterations made 12-14 passes on the local cluster, and the 
 the passes, not max_iter (experiments/fit_store.py, ITERATION_PARAM).
 
 Spark's ML uid is in the cached blocks' RDD name; signatures strip it
-(tscm.collect.signatures).
+(tcpp.collect.signatures).
 """
 
 from __future__ import annotations

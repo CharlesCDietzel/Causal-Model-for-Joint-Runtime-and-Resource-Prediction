@@ -38,8 +38,8 @@ import memory_regime as mr
 import numpy as np
 import pandas as pd
 
-from tscm.design import chameleon
-from tscm.model import GiB
+from tcpp.design import chameleon
+from tcpp.model import GiB
 
 RESULTS = Path("results/smoke")
 NODES = 8
@@ -211,7 +211,7 @@ def main() -> None:
     if args.command == "plan":
         show(args)
     elif args.command == "run":
-        mr.run(args, plan=waves, name="tscm-smoke", results=RESULTS, hours=LEASE_HOURS,
+        mr.run(args, plan=waves, name="tcpp-smoke", results=RESULTS, hours=LEASE_HOURS,
                gate=gate, nodes=NODES)
     elif args.command == "size":
         size(args)
