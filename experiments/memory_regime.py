@@ -65,7 +65,14 @@ PART_ROWS, FEATURES = 2**20, 32
 PART_BYTES = PART_ROWS * (FEATURES + 2) * 8  # the features and two int64 keys
 ROW_GROUP_ROWS = 2**15  # 8.5 MiB row groups; the first lease used one 256 MiB group per part
 DATASET = "rg8"
-DATA = f"/home/cc/tscm-data/{DATASET}"
+DATA_ROOT = "/home/cc/tscm-data"
+KIT = "/home/cc/tpcds-kit"  # the TPC-DS kit, built on each node by jobs/tpcds_data.py
+GRAPH_PART_BYTES = 2**24 * 16  # jobs/graph.py's default part: 2^24 edges of two int64s
+# TPC-DS: s_target as a scale factor, until the smoke batch sizes it, and query 25's tables
+# per scale factor (about 330 MB at SF 1-4 on the local cluster).
+TPCDS_TARGET_SCALE = 100
+TPCDS_SCALE_BYTES = 330e6
+PARTS, SCALES = "parts", "scales"  # how a dataset grows with the input fraction
 REMOTE_RESULTS = "/home/cc/tscm-results"
 PYTHON = "/home/cc/tscm/.venv/bin/python"
 E, C_E = 4, 8  # executors per machine and cores per executor: 32 of the node's cores
@@ -86,6 +93,34 @@ STORE = Path("results/store")
 
 
 @dataclass(frozen=True)
+class Dataset:
+    """Input data, generated identically on every node (decision 5).
+
+    PARTS: a run at input fraction f reads the first f x TOTAL_FILES parts. SCALES (TPC-DS):
+    one dataset per scale factor, f x TPCDS_TARGET_SCALE, which must be a whole number.
+    ``unit_bytes`` is a part's or a scale factor's size until a lease measures it.
+    """
+
+    name: str
+    kind: str
+    generator: str | None  # points, graph or tpcds; None for data no longer generated
+    unit_bytes: float
+    keys: tuple[str, ...] = ()  # key columns whose skew is profiled
+
+    @property
+    def path(self) -> str:
+        return f"{DATA_ROOT}/{self.name}"
+
+
+DATASETS = {
+    DATASET: Dataset(DATASET, PARTS, "points", PART_BYTES, ("key", "zkey")),
+    "rg256": Dataset("rg256", PARTS, None, PART_BYTES, ("key", "zkey")),  # lease 1 only
+    "rmat": Dataset("rmat", PARTS, "graph", GRAPH_PART_BYTES, ("src",)),
+    "tpcds": Dataset("tpcds", SCALES, "tpcds", TPCDS_SCALE_BYTES),
+}
+
+
+@dataclass(frozen=True)
 class Job:
     script: str
     args: tuple[str, ...]
@@ -93,6 +128,8 @@ class Job:
     family: str
     key: str | None = None  # the key column, whose skew is the run's skew feature
     params: dict = field(default_factory=dict)
+    dataset: str = DATASET
+    query: str | None = None  # a TPC-DS job's query, whose tables are generated
 
 
 JOBS = {
@@ -107,8 +144,25 @@ JOBS = {
     "aggregate_zipf": Job("aggregate.py", ("--key", "zkey"), "aggregate_zipf", "shuffle_heavy",
                           "zkey"),
     "join": Job("join.py", (), "join", "shuffle_heavy", "key"),
+    # The rest of the v1 jobs (ARCHITECTURE.md, Evaluation plan).
+    "logreg": Job("logreg.py", (), "logreg", "iterative_ml",
+                  params={"max_iter": 10, "classes": 10}),
+    "pagerank": Job("pagerank.py", (), "pagerank", "shuffle_heavy", "src",
+                    params={"iterations": 10}, dataset="rmat"),
+    "tpcds_q25": Job("tpcds.py", ("--query", "q25"), "tpcds_q25", "shuffle_heavy",
+                     dataset="tpcds", query="q25"),
 }
+LEASE2_JOBS = ("kmeans", "kmeans_disk", "sort", "aggregate", "aggregate_zipf", "join")
 SCALE_JOBS = ("kmeans", "sort", "aggregate", "join")
+
+
+def scale_factor(fraction: float) -> int:
+    """The TPC-DS scale factor of an input fraction; dsdgen generates whole ones only."""
+    scale = fraction * TPCDS_TARGET_SCALE
+    if scale < 1 or abs(scale - round(scale)) > 1e-9:
+        raise ValueError(f"fraction {fraction:g} is scale factor {scale:g} of "
+                         f"{TPCDS_TARGET_SCALE}: TPC-DS needs a whole scale factor >= 1")
+    return round(scale)
 
 
 @dataclass
@@ -120,15 +174,22 @@ class Planned:
     shrink: str = FRACTION
     heap_mib: int | None = None  # executor memory of a fraction-shrunk run; None: generous
     evaluation: bool = False  # a test run: never used for fitting or form selection
-    dataset: str = DATASET
+    dataset: str | None = None  # None: the job's
     M_e_mib: int | None = None  # None: generous
     f_spark: float | None = None  # None: Spark's default, 0.6
     W: float | None = None
     C: float | None = None
     clamped: bool = False
 
+    def __post_init__(self) -> None:
+        if self.dataset is None:
+            self.dataset = JOBS[self.job].dataset
+
     @property
     def files(self) -> int:
+        """Input units: parts read, or the scale factor of a SCALES dataset."""
+        if DATASETS[self.dataset].kind == SCALES:
+            return scale_factor(self.fraction)
         return round(self.fraction * TOTAL_FILES)
 
     @property
@@ -163,7 +224,7 @@ def waves() -> list[list[Planned]]:
     with the one-machine Phase A runs, so if the lease runs short, grid runs are lost
     before the scale test.
     """
-    grid = [Planned(j, 0.02, 1, rho, FRACTION, heap) for j in JOBS
+    grid = [Planned(j, 0.02, 1, rho, FRACTION, heap) for j in LEASE2_JOBS
             for heap in (None, SMALL_HEAP_MIB) for rho in RHOS
             if not (heap and j == "aggregate_zipf")]
     scale = [Planned(j, 0.08, 1, rho, FRACTION, evaluation=True)
@@ -173,7 +234,7 @@ def waves() -> list[list[Planned]]:
     two_machines = [Planned(j, 0.16, 2, rho, FRACTION, evaluation=True)
                     for j in SCALE_JOBS for rho in (1.5, 3.0)]
     return [
-        [Planned(j, f, 1) for j in JOBS for f in TRAIN_FRACTIONS]
+        [Planned(j, f, 1) for j in LEASE2_JOBS for f in TRAIN_FRACTIONS]
         + [Planned(j, f, 2, evaluation=f > 0.08) for j in SCALE_JOBS for f in (0.04, 0.16)],
         two_machines + scale + executor + grid,
     ]
@@ -185,18 +246,58 @@ def generous_mib(machine: Machine) -> int:
     return int(min(GENEROUS_MIB, spare / E))
 
 
-def config(p: Planned, machine: Machine, generous: int, skew: dict,
-           file_bytes: float = PART_BYTES) -> Config:
-    """p's configuration. s is bytes on disk: p.files Parquet parts of ``file_bytes`` each.
+def as_sizes(value: dict | float | None) -> dict:
+    """Measured input sizes per dataset (`measure_inputs`).
 
-    The default, the parts' uncompressed size, stands in until a lease measures the file.
+    Leases 1-3 recorded one number, the points' file size, which this turns into the same
+    form. None: nothing measured, so every dataset falls back to its ``unit_bytes``.
+    """
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    return {name: {"file_bytes": float(value)} for name in (DATASET, "rg256")}
+
+
+def input_size(p: Planned, sizes: dict) -> tuple[float, float]:
+    """(s, file_bytes): the bytes on disk p reads, and the size of its largest input file.
+
+    Spark splits input by bytes on disk, so s and the task-count rule need the files'
+    measured size. A TPC-DS run reads several tables, so its file size is its largest
+    part's (store_sales'): the task-count rule fits its biggest scan.
+    """
+    data = DATASETS[p.dataset]
+    measured = sizes.get(p.dataset, {})
+    if data.kind == SCALES:
+        at = measured.get("scales", {}).get(str(p.files), {}).get(JOBS[p.job].query)
+        if at:
+            return float(at["bytes"]), float(at["largest"])
+        s = p.files * data.unit_bytes
+        return s, s / 2  # store_sales is about half of query 25's bytes
+    file_bytes = float(measured.get("file_bytes", data.unit_bytes))
+    return p.files * file_bytes, file_bytes
+
+
+def config(p: Planned, machine: Machine, generous: int, skew: dict,
+           sizes: dict | float | None = None) -> Config:
+    """p's configuration. s is the bytes on disk p reads (`input_size`).
+
+    Until a lease measures the files, each dataset's uncompressed estimate stands in.
     """
     job = JOBS[p.job]
     extra = {"f_spark": p.f_spark} if p.f_spark else {}
     d = {"skew": skew[job.key]} if job.key and job.key in skew else {}
-    return Config(s=p.files * file_bytes, file_bytes=file_bytes, m=p.m, machine=machine,
+    s, file_bytes = input_size(p, as_sizes(sizes))
+    return Config(s=s, file_bytes=file_bytes, m=p.m, machine=machine,
                   M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
                   shuffle_partitions=SHUFFLE_PARTITIONS, **extra)
+
+
+def input_args(p: Planned) -> list[str]:
+    """Where p's job reads its input: a prefix of parts, or one TPC-DS scale factor."""
+    data = DATASETS[p.dataset]
+    unit = "--scale" if data.kind == SCALES else "--files"
+    return ["--input", data.path, unit, str(p.files)]
 
 
 def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
@@ -217,7 +318,7 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "--conf", f"spark.tscm.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
         "--conf", f"spark.pyspark.driver.python={PYTHON}", *fraction,
-        f"jobs/{job.script}", *job.args, "--input", DATA, "--files", str(p.files),
+        f"jobs/{job.script}", *job.args, *input_args(p),
     ])
     fetch = "; ".join(
         f'ssh {h} "tar czf - -C {chameleon.SPARK_HOME}/work $app" > {results}/work-{h}.tgz '
@@ -238,13 +339,13 @@ def worker_memory_mib(planned: list[Planned], generous: int) -> int:
 
 
 def ingest(out: Path, p: Planned, machine: Machine, generous: int, skew: dict,
-           run_id: str | None = None, file_bytes: float = PART_BYTES):
+           run_id: str | None = None, sizes: dict | float | None = None):
     events = sorted((out / (run_id or p.run_id) / "events").glob("*.jsonl"))
     if not events:
         return None
     job = JOBS[p.job]
     return store.ingest_listener(store.read_events(events[0]),
-                                 config(p, machine, generous, skew, file_bytes),
+                                 config(p, machine, generous, skew, sizes),
                                  run_id or p.run_id, job.job_id, job.family)
 
 
@@ -260,10 +361,11 @@ def working_set(stages: pd.DataFrame) -> float:
 
 
 def set_memory(p: Planned, out: Path, machine: Machine, generous: int, skew: dict,
-               measured: dict) -> None:
+               measured: dict, sizes: dict | None = None) -> None:
     """M_e or f_spark for p's target rho, from the generous run of the same configuration."""
     if p.basis not in measured:
-        tables = ingest(out, Planned(p.job, p.fraction, p.m), machine, generous, skew)
+        tables = ingest(out, Planned(p.job, p.fraction, p.m), machine, generous, skew,
+                        sizes=sizes)
         if tables is None:
             raise RuntimeError(f"no events from {p.basis}, so no W and C for {p.run_id}")
         measured[p.basis] = working_set(tables[1]), float(tables[1]["C"].max())
@@ -315,12 +417,115 @@ def save(out: Path, planned: list[Planned], records: list, extra: dict) -> None:
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))
 
 
-def skew_script(path: str) -> str:
-    """Prints the skew feature of each key column, from one part."""
-    code = ("import json; from tscm.collect.data_profile import profile_parquet as p; "
-            f"print(json.dumps({{k: p({path!r}, key=k, sample_rate=1.0)['skew'] "
-            "for k in ('key', 'zkey')}))")
-    return f"cd ~/tscm && .venv/bin/python -c {shlex.quote(code)}"
+# Input data: what a plan reads, generated on every node before the first run.
+
+
+def data_needs(planned: list[Planned]) -> dict[str, list[int]]:
+    """Dataset -> input units to generate: the largest part count, or every scale factor."""
+    units: dict[str, set[int]] = {}
+    for p in planned:
+        units.setdefault(p.dataset, set()).add(p.files)
+    return {name: sorted(found) if DATASETS[name].kind == SCALES else [max(found)]
+            for name, found in units.items()}
+
+
+def data_queries(planned: list[Planned]) -> dict[str, list[str]]:
+    """SCALES dataset -> the queries whose tables it needs."""
+    queries: dict[str, set[str]] = {}
+    for p in planned:
+        if DATASETS[p.dataset].kind == SCALES:
+            queries.setdefault(p.dataset, set()).add(JOBS[p.job].query)
+    return {name: sorted(found) for name, found in queries.items()}
+
+
+def disk_needed(needs: dict[str, list[int]]) -> float:
+    """Bytes the generated data takes on each node, with 20% to spare."""
+    return 1.2 * sum(DATASETS[name].unit_bytes * (sum(units) if DATASETS[name].kind == SCALES
+                                                  else units[-1])
+                     for name, units in needs.items())
+
+
+def data_commands(needs: dict[str, list[int]], queries: dict[str, list[str]],
+                  root: str = DATA_ROOT, kit: str = KIT,
+                  python: str = ".venv/bin/python") -> list[str]:
+    """Shell commands, run from the repository on every node, that write the data.
+
+    Each generator skips parts that already exist, so a node keeps data across leases
+    only if the node does, and rerunning a command costs little.
+    """
+    commands = []
+    for name, units in needs.items():
+        data = DATASETS[name]
+        path = f"{root}/{name}"
+        if data.generator == "points":
+            commands.append(f"{python} jobs/points.py {path} --files {units[-1]} "
+                            f"--rows {PART_ROWS} --features {FEATURES} "
+                            f"--row-group-rows {ROW_GROUP_ROWS}")
+        elif data.generator == "graph":
+            commands.append(f"{python} jobs/graph.py {path} --files {units[-1]}")
+        elif data.generator == "tpcds":
+            build = f"{python} jobs/tpcds_data.py build {kit} >/dev/null"
+            commands.append(" && ".join(
+                [build] + [f"{python} jobs/tpcds_data.py generate {path} --kit {kit} "
+                           f"--scale {scale} --query {query} >/dev/null"
+                           for scale in units for query in queries.get(name, [])]))
+        else:
+            raise ValueError(f"dataset {name} has no generator")
+    return commands
+
+
+def measure_inputs(needs: dict[str, list[int]], queries: dict[str, list[str]],
+                   root: str = DATA_ROOT) -> dict:
+    """The skew of each key column and the input sizes the runs table needs.
+
+    PARTS: the first part's size and its key columns' skew. SCALES: per scale factor and
+    query, the bytes of the query's tables and their largest part.
+    """
+    import sys  # jobs/ is not a package
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jobs"))
+    import tpcds_data
+
+    from tscm.collect.data_profile import profile_parquet
+
+    skew, sizes = {}, {}
+    for name, units in needs.items():
+        data, path = DATASETS[name], Path(root) / name
+        if data.kind == PARTS:
+            part = path / "part-00000.parquet"
+            sizes[name] = {"file_bytes": part.stat().st_size}
+            for key in data.keys:
+                skew[key] = profile_parquet(str(part), key=key, sample_rate=1.0)["skew"]
+            continue
+        scales = {}
+        for scale in units:
+            dataset = tpcds_data.dataset(path, scale)
+            scales[str(scale)] = {}
+            for query in queries.get(name, []):
+                bytes_ = [part.stat().st_size for table in tpcds_data.query_tables(query)
+                          for part in tpcds_data.parts(dataset, table)]
+                scales[str(scale)][query] = {"bytes": sum(bytes_), "largest": max(bytes_)}
+        sizes[name] = {"scales": scales}
+    return {"skew": skew, "inputs": sizes}
+
+
+def measure_command(needs: dict[str, list[int]], queries: dict[str, list[str]]) -> str:
+    """`measure_inputs` on a node, printing JSON."""
+    return ("cd ~/tscm && .venv/bin/python experiments/memory_regime.py measure "
+            f"--needs {shlex.quote(json.dumps(needs))} "
+            f"--queries {shlex.quote(json.dumps(queries))}")
+
+
+def prepare_data(cluster, planned: list[Planned]) -> dict:
+    """Generate the data ``planned`` reads on every node; return what `measure_inputs` finds."""
+    needs, queries = data_needs(planned), data_queries(planned)
+    need = disk_needed(needs)
+    for result in cluster.run_all("df --output=avail -B1 $HOME | tail -1"):
+        if int(result.stdout) < need:
+            raise RuntimeError(f"only {int(result.stdout) / GiB:.0f} GiB free, "
+                               f"need {need / GiB:.0f}")
+    for command in data_commands(needs, queries):
+        cluster.run_all(f"cd ~/tscm && {command}")
+    return json.loads(cluster.run(cluster.head, measure_command(needs, queries)).stdout)
 
 
 def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
@@ -359,27 +564,18 @@ def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
         generous = extra["generous_mib"] = generous_mib(machine)
         if generous < 4 * 1024:
             raise RuntimeError(f"{machine.memory / GiB:.0f} GiB per node is too little")
-        largest = max(p.files for wave in plan() for p in wave)
-        need = largest * PART_BYTES * 1.2
-        for result in cluster.run_all("df --output=avail -B1 $HOME | tail -1"):
-            if int(result.stdout) < need:
-                raise RuntimeError(f"only {int(result.stdout) / GiB:.0f} GiB free, "
-                                   f"need {need / GiB:.0f}")
-        cluster.run_all(f"cd ~/tscm && .venv/bin/python jobs/points.py {DATA} "
-                        f"--files {largest} --rows {PART_ROWS} --features {FEATURES} "
-                        f"--row-group-rows {ROW_GROUP_ROWS}")
-        skew = extra["skew"] = json.loads(
-            cluster.run(cluster.head, skew_script(f"{DATA}/part-00000.parquet")).stdout)
-        # Spark splits input by bytes on disk, so s and the task-count rule need the file size.
-        extra["file_bytes"] = int(
-            cluster.run(cluster.head, f"stat -c %s {DATA}/part-00000.parquet").stdout)
+        measured_inputs = prepare_data(cluster, [p for wave in plan() for p in wave])
+        skew = extra["skew"] = measured_inputs["skew"]
+        sizes = extra["inputs"] = measured_inputs["inputs"]
+        # Leases 1-3 recorded the points' file size alone; ingest still reads it from here.
+        extra["file_bytes"] = sizes.get(DATASET, {}).get("file_bytes")
         print(f"data ready after {(time.time() - started) / 60:.0f} min; skew {skew}",
               flush=True)
         measured: dict = {}
         for number, wave in enumerate(plan(), 1):
             for p in [p for p in wave if p.rho is not None]:
                 try:
-                    set_memory(p, out, machine, generous, skew, measured)
+                    set_memory(p, out, machine, generous, skew, measured, sizes)
                 except (RuntimeError, ValueError, KeyError) as error:
                     print(f"skipping {p.run_id}: {error}", flush=True)
                     extra["skipped"].append({"run_id": p.run_id, "reason": str(error)})
@@ -460,7 +656,7 @@ def summarize(out: Path) -> pd.DataFrame:
     machine = Machine(manifest["node_type"], 0, 0.0, 0.0, 0.0)
     generous = manifest.get("generous_mib", GENEROUS_MIB)
     skew = manifest.get("skew", {})
-    part_bytes = manifest.get("part_bytes", PART_BYTES)
+    sizes = as_sizes(manifest.get("inputs") or manifest.get("part_bytes", PART_BYTES))
     rows = []
     for entry in manifest["runs"]:
         p, run_id = planned_from(entry), entry["run_id"]
@@ -468,7 +664,7 @@ def summarize(out: Path) -> pd.DataFrame:
         record = entry.get("record") or {}
         row = {"run_id": run_id, **fields, "phase": p.phase, "ok": record.get("ok"),
                "note": record.get("note", ""), **_log_counts(out / run_id / "driver.log")}
-        tables = (ingest(out, p, machine, generous, skew, run_id, part_bytes)
+        tables = (ingest(out, p, machine, generous, skew, run_id, sizes)
                   if record else None)
         if tables is not None:
             runs, stages, tasks = tables
@@ -480,7 +676,7 @@ def summarize(out: Path) -> pd.DataFrame:
                 spill_memory=float(stages["S_memory"].sum()),
                 spilled_stages=int((stages["S"] > 0).sum()),
                 gc=float(tasks["gc_time"].sum() / max(tasks["duration"].sum(), 1e-9)),
-                input_bytes=p.files * part_bytes,
+                input_bytes=input_size(p, sizes)[0],
                 executors=len({e["executor_id"] for e in events}),
                 failed_tasks=sum(not e.get("successful", True) for e in events),
                 live_heap_max_mib=max(live) if live else np.nan,
@@ -579,8 +775,12 @@ def ingest_store(args) -> None:
         rate=chameleon.CPU_RATE)
     generous = manifest.get("generous_mib", GENEROUS_MIB)
     skew = manifest.get("skew", {})
-    file_bytes = manifest.get("file_bytes") or file_bytes_from_reads(out, manifest, machine)
-    print(f"input files of {file_bytes / MiB:.2f} MiB on disk")
+    sizes = as_sizes(manifest.get("inputs")
+                     or manifest.get("file_bytes") or file_bytes_from_reads(out, manifest, machine))
+    used = {planned_from(entry).dataset for entry in manifest["runs"]}
+    for name, measured in sizes.items():
+        if name in used and "file_bytes" in measured:
+            print(f"{name}: input files of {measured['file_bytes'] / MiB:.2f} MiB on disk")
     records, sources = [], {}
     for entry in manifest["runs"]:
         record = entry.get("record")
@@ -592,7 +792,7 @@ def ingest_store(args) -> None:
             **record, "hosts": tuple(record["hosts"]), "co_runners": tuple(record["co_runners"])}))
         job = JOBS[p.job]
         events = sorted((out / entry["run_id"] / "events").glob("*.jsonl"))
-        cfg = config(p, machine, generous, skew, file_bytes)
+        cfg = config(p, machine, generous, skew, sizes)
         used = len(task_hosts(out / entry["run_id"]))
         if 0 < used != p.m:
             print(f"  {entry['run_id']}: planned on {p.m} machines, ran on {used}")
@@ -621,7 +821,15 @@ def main() -> None:
     load = sub.add_parser("ingest")
     load.add_argument("out")
     load.add_argument("--store", default=str(STORE))
+    gauge = sub.add_parser("measure", help="run on a node by `prepare_data`")
+    gauge.add_argument("--needs", required=True)
+    gauge.add_argument("--queries", default="{}")
+    gauge.add_argument("--root", default=DATA_ROOT)
     args = parser.parse_args()
+    if args.command == "measure":
+        print(json.dumps(measure_inputs(json.loads(args.needs), json.loads(args.queries),
+                                        args.root)))
+        return
     {"run": run, "analyze": analyze, "ingest": ingest_store}[args.command](args)
 
 

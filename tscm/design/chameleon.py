@@ -60,6 +60,8 @@ SPARK_HOME = "/opt/spark"
 SPARK_TARBALL = "~/spark.tgz"
 SPARK_EVENTS_DIR = "/home/cc/tscm-events"  # spark.tscm.output: where the listener writes
 JAVA_PACKAGE = "openjdk-17-jre-headless"  # Spark 3.5 runs on Java 8, 11 or 17
+# What jobs/tpcds_data.py needs to compile the TPC-DS kit's dsdgen on a Spark node.
+KIT_PACKAGES = ("gcc", "make", "flex", "bison")
 LISTENER_JAR = Path("tscm/collect/listener/target/scala-2.12/tscm-listener_2.12-0.1.0.jar")
 REMOTE_LISTENER_JAR = "~/tscm-listener.jar"
 
@@ -433,7 +435,8 @@ def node_setup_script(gpu: bool, spark: bool = False, dcgm: bool = False,
     supports the V100.
 
     ``spark`` installs Java and Spark into SPARK_HOME from the tarball `prepare_nodes` puts
-    at SPARK_TARBALL, checking its hash, and adds the listener jar to Spark's classpath.
+    at SPARK_TARBALL, checking its hash, and adds the listener jar to Spark's classpath. It
+    also installs the TPC-DS kit's build tools (KIT_PACKAGES).
 
     ``dcgm`` installs DCGM with its profiling module (a separate package in DCGM 4), for SM
     activity and PCIe and NVLink traffic. No model term reads those, so it is for diagnostic
@@ -443,7 +446,7 @@ def node_setup_script(gpu: bool, spark: bool = False, dcgm: bool = False,
         raise ValueError("DCGM needs a GPU node")
     packages = ["fio", "iperf3"]
     if spark:
-        packages.append(JAVA_PACKAGE)
+        packages += [JAVA_PACKAGE, *KIT_PACKAGES]
     if dcgm:
         packages += ["datacenter-gpu-manager-4-cuda12",
                      "datacenter-gpu-manager-4-proprietary-cuda12"]

@@ -252,6 +252,7 @@ def test_spark_setup_checks_the_tarball_and_adds_the_listener():
     assert script.index("sha512sum -c") < script.index("tar -xzf")
     assert f"cp ~/tscm-listener.jar {chameleon.SPARK_HOME}/jars/" in script
     assert "openjdk" not in chameleon.node_setup_script(False)
+    assert all(f" {package}" in script for package in chameleon.KIT_PACKAGES)
 
 
 def test_setup_scripts_are_valid_bash():

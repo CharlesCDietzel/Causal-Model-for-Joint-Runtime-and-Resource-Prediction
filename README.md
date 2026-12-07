@@ -253,11 +253,15 @@ enforces this, and reports each milestone target as passed, failed or not measur
 
 - Spark on more than two machines: the coordination terms have data at `m ∈ {1, 2}` only,
   not from Phase B's `m ∈ {2, 4, 8}` grid.
-- Logistic regression, PageRank and TPC-DS query 25 on Chameleon. The lease scripts
-  (`experiments/memory_regime.py`) know one dataset, the points: running the new jobs needs
-  their data generation and per-job input paths added, and the TPC-DS kit's build tools (gcc,
-  make, flex, bison) in the node setup. TPC-DS needs one dataset per scale factor, about
-  1.7 × s_target per node for fractions 1–100%.
+- Logistic regression, PageRank and TPC-DS query 25 on Chameleon. The lease scripts can
+  now prepare their data: `memory_regime.prepare_data` generates every dataset a plan reads
+  on each node, building the TPC-DS kit first; node setup installs the kit's build tools.
+  It then measures input sizes and key skew into the manifest's `inputs` and `skew`. Ingest
+  still reads leases 1–3's single file size. This ran locally with the lease's own
+  commands, one run of each new job, and the points data and skew came out identical to
+  lease 3's. No plan uses the new jobs yet: that is the 8-node smoke batch. TPC-DS needs one
+  dataset per scale factor (s_target is provisionally SF 100), about 1.7 × s_target per
+  node for fractions 1–100%.
 - Multi-machine GPU training and `B_ic` across machines.
 - The `dcgm=True` node setup through `execute_batch`.
 - GPU training of real models: the V100 runs trained a small synthetic network with DDP. No
