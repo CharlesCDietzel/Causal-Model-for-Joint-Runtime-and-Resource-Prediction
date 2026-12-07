@@ -229,3 +229,6 @@ app-cred-*
 
 # Experiment outputs (event logs, driver logs, manifests)
 results/
+
+# Project LaTeX Report Files
+report/
