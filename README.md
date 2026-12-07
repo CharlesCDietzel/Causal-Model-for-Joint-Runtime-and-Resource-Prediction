@@ -258,6 +258,35 @@ on one, then each job at full size if wave 2 predicts it fits. `smoke.py plan` e
 1.2 hours and 10 SU, with a 3-hour cap. The lease code now takes a node count, writes each
 wave's data just before the wave, and can plan a wave from earlier ones. It has not run.
 
+**Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
+generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
+they saw five settings and missed `f_spark`, which leases 2 and 3 shrank in 94 of 159 runs.
+On interpolation over those runs the black box's MAPE fell from 6–17% to 5–12% per job.
+`C3OGbm` had been identical to the black box (trees ignore a log of the features); it now
+fits runtime rather than its log. Runs record their dataset's name (`dataset`) and fixed
+generator settings (`d_*`; ARCHITECTURE.md, Evaluation plan); the store was rebuilt with
+them, the old one is `results/store-v4`, and no other column changed.
+
+**Memory over time (audit finding 4).** The listener now emits each executor's memory at
+every heartbeat (2 s on leases) and each executor's peak at the end. The store keeps them
+in a `memory` table and adds `M_total` (the executors' peaks summed) and `M_driver` to
+runs. `harness.KsPlusSegments` is KS+ proper, with segment peaks predicted from input share
+and placed in time, and `RuyaMemory(total=True)` models the total need, as Ruya does.
+Found on the way: the driver's heartbeats entered the stage peaks, so `M_peak` could be the
+driver's memory; locally the driver peaked at 2.3–2.5 times the largest executor. The listener now
+leaves the driver out. Leases 1–3's `M_peak` cannot be corrected (it is certainly an
+executor's above 8 GiB, the driver's size). Build the listener without sbt:
+`SPARK_HOME=... tscm/collect/listener/build.sh`, which uses the Scala compiler Spark ships.
+Tested on the local cluster; no lease has run it.
+
+**GPU runs table (audit finding 5).** The store has a `gpu_runs` table
+(`tscm/collect/gpu_runs.py`): the configuration, step time and memory, and a `ModelSpec`
+naming the model exactly enough to rebuild its graph for DNNPerf, TraPPM and GPUMemNet,
+with the GPU and PyTorch versions. A training script writes `gpu_metrics.run_result`
+per run; `gpu_runs.ingest_result` stores it and `gpu_runs.load_runs` returns the `GpuRuns`
+the GPU fit takes. Tested on synthetic results only: no training script writes these
+files yet, and the result test that needs PyTorch is skipped without the `gpu` extra.
+
 **Thresholds and success targets are frozen** (`tscm/eval/frozen.py`; ARCHITECTURE.md,
 Evaluation plan, Freeze). A test fails if a discovery threshold changes without a logged
 entry. Only evaluation runs started after 2026-12-07 02:15 UTC count as test data, so the 37
@@ -321,9 +350,12 @@ enforces this, and reports each milestone target as passed, failed or not measur
 - Edges found by discovery are reported and logged, but not yet added to the structural
   equations. Discovery is skipped below 30 jobs, the expected v1 setting.
 - The residual learner corrects job runtime only, not each Tier 3 node.
-- Baselines needing their authors' models or data are not included: Bellamy, DNNPerf, TraPPM,
-  GPUMemNet and QualX. `eval/harness.py` accepts them through its `Baseline` protocol. Bell, C3O,
-  KS+ and Ruya are simplified reimplementations.
+- Baselines from their authors' sources (checked December 2026; ARCHITECTURE.md, Evaluation
+  plan): C3O's 4,650 runs and GPUMemNet's datasets are fetched by `experiments/external.py`.
+  Bellamy (GPL, 2021 dependencies) and DNNPerf (never released) need reimplementing, and
+  TraPPM's training data is gone (its weights predict an A100). Our C3O models differ from
+  C3O's code: tree settings, the optimistic model's speedup curve, and C3O's selection among
+  its models by leave-one-out error. Bell, KS+ and Ruya are reimplementations.
 - The Spark RAPIDS extension has its transfer term only, as planned for after v1.
 - Form discovery needs several jobs per operator type; with the five v1 Spark jobs most units
   will fall back to reference forms. On the design's `m ∈ {2, 4, 8}` grid, the coordination terms

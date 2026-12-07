@@ -84,10 +84,26 @@ def test_ernest_gpu_extrapolates_a_scaling_curve():
     assert fitted.predict([16])[0] == pytest.approx(1.0 + 10.0 / 16, rel=0.05)
 
 
-def test_c3o_gbm_uses_raw_features_and_black_box_uses_log(grid):
-    runs = grid[0]
-    assert harness.C3OGbm().features(runs)[0, 0] == runs["s"].iloc[0]
-    assert harness.BlackBoxGbm().features(runs)[0, 0] == pytest.approx(np.log(runs["s"].iloc[0]))
+def test_black_box_sees_every_tier0_column():
+    # Two runs alike in size, machines and M_e, one with spark.memory.fraction shrunk and
+    # twice as slow: without f_spark the model could not tell them apart.
+    runs = pd.DataFrame({"s": [1e9, 1e9, 2e9, 2e9] * 3, "m": 1, "M_e": 2 * GiB, "c_e": 8,
+                         "e": 4, "f_spark": [0.6, 0.1] * 6, "p_k": 8.0,
+                         "T": [10.0, 20.0, 15.0, 30.0] * 3})
+    columns = harness.tier0_columns(runs)
+    assert columns == ["s", "m", "M_e", "c_e", "e", "f_spark", "p_k"]
+    fitted = harness.BlackBoxGbm().fit(runs)
+    np.testing.assert_allclose(fitted.predict(runs.iloc[:4]), [10.0, 20.0, 15.0, 30.0], rtol=0.1)
+    other = runs.drop(columns="p_k").assign(d_skew=0.5)  # another job's columns: NaN
+    assert np.isnan(fitted.features(other)[:, -1]).all()
+    assert "m" not in harness.BlackBoxGbm(exclude=("m",)).fit(runs).columns
+
+
+def test_c3o_gbm_fits_runtime_and_black_box_its_log(grid):
+    train, test = harness.interpolation_split(grid[0])
+    c3o = harness.C3OGbm().fit(train).predict(test)
+    black_box = harness.BlackBoxGbm().fit(train).predict(test)
+    assert not np.allclose(c3o, black_box)
 
 
 def test_every_baseline_runs_on_a_split(grid):
@@ -102,6 +118,45 @@ def test_memory_baselines(grid):
     plain = harness.KsPlusMemory().fit(train)
     safe = harness.RuyaMemory().fit(train)
     assert (safe.predict(test) >= plain.predict(test)).all()
+
+
+def memory_series(run_id, share, executors=2, peak_per_gib=2e8, base=3e8):
+    """An executor's memory: a base, then a step to a peak that grows with its input share."""
+    rows = []
+    for executor in range(executors):
+        for t in range(20):
+            used = base + (peak_per_gib * share if 5 <= t < 15 else 0.0)
+            rows.append({"run_id": run_id, "executor_id": str(executor), "time": float(t),
+                         "used": used})
+        rows.append({"run_id": run_id, "executor_id": "driver", "time": 0.0, "used": 9e9})
+    return rows
+
+
+def test_ks_plus_predicts_memory_over_time_in_segments():
+    runs = pd.DataFrame({"run_id": [f"r{i}" for i in range(4)],
+                         "s": np.array([1.0, 2.0, 4.0, 8.0]) * GiB, "m": 1, "e": 2,
+                         "T": [20.0, 30.0, 50.0, 90.0]})
+    shares = runs["s"] / GiB / 2
+    memory = pd.DataFrame([row for run, share in zip(runs["run_id"], shares, strict=True)
+                           for row in memory_series(run, share)])
+    model = harness.KsPlusSegments(memory, k=4).fit(runs)
+    test = pd.DataFrame({"run_id": ["new"], "s": [16 * GiB], "m": [1], "e": [2]})
+    ends, steps = model.predict_steps(test)
+    # Segments 2 and 3 hold the step (t = 5-14 of 0-19); 1 and 4 the base. The driver's
+    # 9 GB is not an executor's.
+    np.testing.assert_allclose(steps[0], [3e8, 3e8 + 2e8 * 8, 3e8 + 2e8 * 8, 3e8], rtol=1e-6)
+    assert model.predict(test)[0] == pytest.approx(3e8 + 2e8 * 8)
+    assert ends[0, -1] == pytest.approx(10.0 + 20.0 * 8)  # T = 10 + 20 x share
+
+
+def test_ruya_can_model_the_total_need_and_split_it_per_executor():
+    runs = pd.DataFrame({"s": np.array([1.0, 2.0, 4.0]) * GiB, "m": 1, "e": 4,
+                         "M_peak": 1.0, "M_total": [4e9, 8e9, 16e9]})
+    total = harness.RuyaMemory(total=True).fit(runs)
+    test = pd.DataFrame({"s": [8 * GiB], "m": [2], "e": [4]})
+    assert total.predict(test)[0] == pytest.approx(32e9 / 8)
+    with_gaps = runs.assign(M_total=[4e9, np.nan, 16e9])  # leases 1-3 recorded none
+    assert harness.RuyaMemory(total=True).fit(with_gaps).predict(test)[0] == pytest.approx(4e9)
 
 
 def test_evaluate_scores_the_model_against_the_baselines(job, truth, grid):

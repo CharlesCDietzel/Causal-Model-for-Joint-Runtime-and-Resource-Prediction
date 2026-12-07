@@ -8,6 +8,7 @@ import time
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tscm.design import chameleon
@@ -426,6 +427,25 @@ def test_a_batch_is_ingested_with_lease_and_interference_columns(tmp_path):
     assert again == [] and skipped["a"] == "already in the store"
     assert len(target.load("runs")) == 2 and len(target.load("tasks")) == len(
         target.load("tasks").drop_duplicates(["run_id", "task_id"]))
+
+
+def test_a_batch_brings_its_memory_samples(tmp_path):
+    from tscm.collect import store
+    from tscm.model import Config, GiB
+    from tscm.simulate import DEFAULT_MACHINE
+
+    cfg = Config(s=1e8, m=1, machine=DEFAULT_MACHINE, M_e=2 * GiB, e=2, c_e=4)
+    records = [record("new", ["n0"], 0.0, 100.0), record("old", ["n1"], 0.0, 100.0)]
+    sources = {"new": chameleon.RunSource(cfg, "sort", "f",
+                                          FIXTURES / "memory_local_cluster.jsonl"),
+               "old": chameleon.RunSource(cfg, "sort", "f",
+                                          FIXTURES / "spark_events_2000000.jsonl")}
+    target = store.Store(tmp_path)
+    chameleon.ingest_batch(records, sources, target, id_prefix="L-")
+    memory = target.load("memory")
+    assert set(memory["run_id"]) == {"L-new"}  # the old listener wrote no samples
+    runs = target.load("runs").set_index("run_id")
+    assert runs.loc["L-new", "M_total"] > 0 and np.isnan(runs.loc["L-old", "M_total"])
 
 
 def test_a_plan_larger_than_the_cluster_is_refused(tmp_path):

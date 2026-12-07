@@ -504,13 +504,17 @@ All model variables come from a Spark listener plus node-level monitoring; nothi
 | T_k | Stage submission to completion time | Wall clock |
 | Slot wait of T_k | Task launchTime and finishTime of earlier-submitted stages overlapping the stage | Busy slot-seconds inside the window, over N |
 | Hosts, lost executors | Task host; executor added and removed events | Distinct hosts per run; executors removed before the application ends |
-| M_peak | Executor metrics JVMHeapMemory, OnHeapExecutionMemory, OnHeapStorageMemory, ProcessTreeJVMRSSMemory | Max per executor, then max |
+| M_peak | Executor metrics JVMHeapMemory, OnHeapExecutionMemory, OnHeapStorageMemory, ProcessTreeJVMRSSMemory | Max per executor, then max; the driver excluded |
+| Memory over time | The same metrics, each one's peak since the executor's last heartbeat | One sample per executor and heartbeat (memory table) |
+| M_total, M_driver | The same metrics | Sum of the executors' peaks; the driver's peak |
 | C | Storage memory used by cached RDDs | Max per executor |
 | M_base | Old-generation heap in use after collection (MemoryPoolMXBean collection usage); not yet collected | Max per executor, then max |
 | CPU utilization (check) | Node exporter or cgroup CPU counters | Mean over stage window |
 | G_peak (GPU jobs) | DCGM or nvidia-smi memory.used | Max |
 
 ProcessTreeJVMRSSMemory needs spark.executor.processTreeMetrics.enabled=true; executor metric polling should be set to about 1 second (spark.executor.metrics.pollingInterval).
+
+Memory samples arrive with executor heartbeats, so leases set spark.executor.heartbeatInterval to 2 s (the default, 10 s, gives a one-minute run 6 samples per executor). KS+ cuts each executor's series into segments, and Ruya models the total across executors, M_total. The driver's heartbeats carry stage keys too. Until December 2026 the listener let them into the stage peaks, so a run's M_peak could be the driver's memory, not an executor's. On the local cluster the driver's peak was 2.3–2.5 times the largest executor's. Leases 1–3 cannot be corrected: their M_peak above 8 GiB (the driver's memory) is an executor's, and below it, it may be either.
 
 peakExecutionMemory counts whole memory pages, and Spark sizes pages from the pool unless spark.buffer.pageSize is set. With 32 GiB executors a page was 64 MiB, so a sort task holding 10 MiB reported 66 MiB, and the W fitted from it would track M_e and f_spark rather than the data. Every run therefore fixes the page size (1 MiB). The one page each sorter holds is then a real minimum of W, not an artifact.
 
@@ -526,6 +530,8 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 - runs: run_id, job_id, all Tier 0 fields, d features, start and end time, cluster load indicator, lease id, node partition, sharing mode, co-runner run ids and their measured shuffle and disk rates, attributed node-seconds, source (profiling, historical, or evaluation: a held-out run, stored for scoring but never used for fitting or form selection). Tier 0 includes the input file size s_file, which the task-count rule needs, and for jobs reading several tables each table's bytes and file count; experiments read them from the files with stat.
 - stages: run_id, stage_signature, iteration, parent signatures, the table a scan stage reads, and every per-stage metric above.
+- memory: run_id, executor id and host, time, and the memory metrics above per heartbeat; the runs table adds M_total and M_driver.
+- gpu_runs (`tscm/collect/gpu_runs.py`): one row per step-limited GPU training run. It holds the GpuConfig (the all-reduce bandwidth table included, so the configuration rebuilds exactly), the measured step time and its phases, per-GPU memory peaks (sampler, allocated, reserved), whether the run ran out of memory, and the communication terms. It also names the model exactly enough to rebuild its training graph offline at any batch size: source (torchvision, Hugging Face, MLperf), name, revision, configuration overrides, per-sample input shape and optimizer. The GPU (name, memory, SM count, compute capability) and the PyTorch and CUDA versions are recorded too, since DNNPerf and TraPPM read the computation graph and GPUMemNet the layers, and an exported graph depends on the PyTorch version. A training script saves one result file per run (`gpu_metrics.run_result`), and `gpu_runs.load_runs` gives the GPU fit a job's training runs.
 
 ## Fitting procedure
 
@@ -876,6 +882,21 @@ Implications for the evaluation design:
 Form discovery is part of training in every split: it is rerun per split on that split's training runs. In the cold-start and machine-type transfer splits it also excludes the test job, so the forms are tested on a job they were not selected on.
 
 **Baselines:** Ernest (NNLS), Bell, C3O's GBM and optimistic models, Bellamy for runtime; Ruya-style memory model and a peak-memory regression (KS+ style) for memory; DNNPerf, TraPPM and GPUMemNet for per-GPU memory and step time, using their public datasets (TraPPM, GPUMemNet) plus our runs; Ernest-style NNLS on GPU count as the multi-GPU scaling baseline, since the GPU baselines predict single-GPU behavior only; for the RAPIDS extension, NVIDIA's QualX model as an industry reference (it is trained on NDS, so NDS results favor it); a black-box multi-output GBM on Tier 0 features as the correlational control.
+
+- **What the baselines see.** Ernest and Bell take input size and machine count, as published. The black-box GBM, C3O's two models and the generic-functions ablation take every Tier 0 column of the runs table: the memory settings (M_e and f_spark), shuffle partitions, file sizes, machine specs, interference load, job parameters and data characteristics. C3O's scale-out correction takes all of these except the machine count. Without f_spark, which Phase A step 2 shrinks, runs of equal size, machines and M_e differed in runtime by up to 2×, and the black box's interpolation MAPE on leases 2 and 3 was 6–17% per job instead of 5–12%. C3O's GBM fits runtime itself and the black box its log, the only difference between them, since trees are unaffected by monotone transforms of features.
+- **Data characteristics.** Each run records its dataset's name and the generator's fixed settings as d_* columns: the points' feature columns, record bytes, key domain and Zipf exponent; the graph's vertex count, record bytes and R-MAT probabilities; and the tables and fact tables a TPC-DS query reads. Counts that grow with input (rows, edges, scale factor) are left out, because s carries them. The settings are constant within a job, so the TSCM's fit, which uses the d_* columns that vary, ignores them. They describe runs across jobs for C3O, Bellamy and the cold-start split.
+- **External sources** (checked December 2026; `experiments/external.py` fetches the usable ones, pinned by commit and SHA-256, to results/external):
+
+  | Baseline | Code | Data | Usable here |
+  | --- | --- | --- | --- |
+  | C3O | dos-group/c3o, no license | 4,650 Spark 2.4 runs on Amazon EMR (930 configurations × 5) of Grep, K-Means, PageRank, SGD and Sort, 3 machine types, 2–12 nodes | Data as historical runs (`c3o_runs`); the code read, not copied |
+  | Bellamy | dos-group/bellamy-runtime-prediction, GPL-3.0, PyTorch 1.8 and PyTorch Geometric 1.7 | Pretrains on C3O's runs; also Bell's (Grep, PageRank, SGD against node count) | Reimplement: the code is GPL and its dependencies are from 2021 |
+  | TraPPM | karthickai/trappm, MIT, archived | The training data link is dead (HTTP 404); weights pretrained on A100 runs of torchvision and timm vision models | Weights only, for vision models on an A100. They take no hardware features, so on our V100s only the regressor retrained on our runs is meaningful |
+  | GPUMemNet | itu-rad/GPUMemNet, Apache-2.0 | 3,000 MLP, 9,000 CNN and 5,011 Transformer configurations on one A100 (40 GB), with peak memory and OOM status (also on Hugging Face, CC-BY-4.0) | Yes, retrained on its data. Its transformer features cover linear-layer models only, so not GPT-2, whose Hugging Face layers are Conv1D |
+  | DNNPerf | Not released | Not released (TensorFlow 1.13 on P40, PyTorch 1.5.1 on P100) | Reimplement from the paper; it needs per-operator FLOPs, tensor sizes and device FLOPS, memory and bandwidth, and trains on our runs alone |
+
+- **Our C3O models differ from C3O's code.** C3O fits scikit-learn's GBM (1,000 trees) on standardized features and raw runtime; ours uses LightGBM's 100 small trees. Its optimistic model is a cubic speedup curve in node count, fitted on the largest group of otherwise identical runs, times a linear or GBM model of the runtime projected to the smallest scale-out; ours is Ernest times a GBM. C3O also picks among these and Ernest by leave-one-out error, where the harness scores each alone.
+- **Within a job, the parameters are fixed** (K-Means' k and iterations, logistic regression's classes). C3O's and Bellamy's reuse of runs across a job's contexts therefore goes untested here; Bellamy's cross-context pretraining needs C3O's public runs.
 
 **Metrics:** MAPE and median APE for T and M_peak; error of M_req against the measured minimum memory without slowdown (found by sweep); 90% interval coverage; profiling cost to reach 15% MAPE; regret of the deadline query (cost of chosen vs best configuration).
 

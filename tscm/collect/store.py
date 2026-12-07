@@ -24,6 +24,7 @@ RUN_COLUMNS = (
     "start_time", "end_time", "T", "M_peak", "cluster_load", "lease_id", "node_partition",
     "sharing_mode", "co_runners", "co_runner_shuffle_rate", "co_runner_disk_rate",
     "L_node", "L_net", "L_disk", "node_seconds", "source", "phase", "hosts", "executors_lost",
+    "dataset", "M_total", "M_driver",
 )
 STAGE_COLUMNS = (
     "run_id", "stage_signature", "iteration", "parent_signatures", "stage_type", "reads_cache",
@@ -35,7 +36,35 @@ TASK_COLUMNS = (
     "run_id", "stage_signature", "iteration", "task_id", "duration", "gc_time", "cpu_time",
     "peak_execution_memory", "v_in", "v_sh", "spill", "launch_time", "finish_time", "host",
 )
-TABLES = {"runs": RUN_COLUMNS, "stages": STAGE_COLUMNS, "tasks": TASK_COLUMNS}
+GPU_RUN_COLUMNS = (
+    "run_id", "job_id", "family",
+    # The configuration (`GpuConfig`); R_gpu is the memory the run could use, after any cap.
+    "dataset_size", "epochs", "b", "P", "phi", "n_g", "m", "R_gpu", "F_gpu", "B_mem",
+    "precision", "shard", "ckpt", "n_load", "seq_len", "interconnect", "interconnect_uniform",
+    "B_ic", "memory_fraction",
+    # The model, for rebuilding its graph (`ModelSpec`).
+    "model_name", "model_source", "model_revision", "model_config", "sample_shape",
+    "optimizer",
+    # The GPU and software.
+    "node_type", "rate", "gpu_name", "gpu_memory", "sm_count", "compute_capability",
+    "torch_version", "cuda_version",
+    # Outcomes: per-step means over the measured steps, per-GPU memory peaks.
+    "T_step", "t_data_loading", "t_forward_backward", "t_optimizer", "steps_measured",
+    "G_peak", "G_allocated", "G_reserved", "oom", "utilization_peak",
+    "compute", "communication_exposed", "communication_total", "omega",
+    # Bookkeeping, as in the Spark runs table.
+    "start_time", "end_time", "T", "node_seconds", "lease_id", "node_partition",
+    "sharing_mode", "co_runners", "source", "phase",
+)
+# Memory over time, one row per executor heartbeat (`memory_rows`): each metric's peak since
+# the executor's last heartbeat. The driver's rows have executor_id "driver".
+MEMORY_COLUMNS = (
+    "run_id", "executor_id", "host", "time", "used", "heap", "rss", "execution", "storage",
+    "off_heap_execution", "off_heap_storage",
+)
+# GPU training runs (`tscm.collect.gpu_runs`): no stages, and a model instead of an input.
+TABLES = {"runs": RUN_COLUMNS, "stages": STAGE_COLUMNS, "tasks": TASK_COLUMNS,
+          "memory": MEMORY_COLUMNS, "gpu_runs": GPU_RUN_COLUMNS}
 # Values of the runs table's source column. Evaluation runs are held-out tests: they are
 # stored with the rest so the harness can score against them, but are never used for
 # fitting or form selection.
@@ -63,7 +92,7 @@ class Store:
         frame = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
         if job_id is None:
             return frame
-        if table == "runs":
+        if table in ("runs", "gpu_runs"):
             return frame[frame["job_id"] == job_id].reset_index(drop=True)
         runs = self.load("runs", job_id)["run_id"]
         return frame[frame["run_id"].isin(runs)].reset_index(drop=True)
@@ -161,6 +190,11 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "phase": "",
         "hosts": np.nan,  # hosts whose executors ran tasks, when the events say
         "executors_lost": np.nan,
+        "dataset": "",  # the input's name, e.g. rg8 or tpcds; empty when not recorded
+        # The sum of the executors' peaks (Ruya's memory need) and the driver's peak, from
+        # the listener's executor_peak events; NaN in runs recorded before them.
+        "M_total": np.nan,
+        "M_driver": np.nan,
         **{f"p_{k}": v for k, v in cfg.p.items()},
         **{f"d_{k}": v for k, v in cfg.d.items()},
     }
@@ -183,6 +217,33 @@ def executor_fields(events: list[dict], end: float) -> dict:
         return {}
     lost = [e for e in events if e["event"] == "executor_removed" and e["time"] / 1000.0 < end]
     return {"hosts": float(len(hosts)), "executors_lost": float(len(lost))}
+
+
+_SAMPLED = {"used": "used", "heap": "JVMHeapMemory", "rss": "ProcessTreeJVMRSSMemory",
+            "execution": "OnHeapExecutionMemory", "storage": "OnHeapStorageMemory",
+            "off_heap_execution": "OffHeapExecutionMemory",
+            "off_heap_storage": "OffHeapStorageMemory"}
+
+
+def memory_rows(events: list[dict], run_id: str) -> pd.DataFrame:
+    """The listener's executor_memory samples as memory-table rows; times in seconds."""
+    hosts = {e["executor_id"]: e["host"] for e in events if e["event"] == "executor_added"}
+    rows = [{"run_id": run_id, "executor_id": e["executor_id"],
+             "host": hosts.get(e["executor_id"], ""), "time": e["time"] / 1000.0,
+             **{column: float(e.get(name, np.nan)) for column, name in _SAMPLED.items()}}
+            for e in events if e["event"] == "executor_memory"]
+    return pd.DataFrame(rows, columns=list(MEMORY_COLUMNS))
+
+
+def memory_fields(events: list[dict]) -> dict:
+    """M_total and M_driver from the executor_peak events, when the listener wrote them."""
+    peaks = {e["executor_id"]: float(e["memory"]) for e in events
+             if e["event"] == "executor_peak"}
+    if not peaks:
+        return {}
+    executors = [v for k, v in peaks.items() if k != "driver"]
+    return {"M_total": float(sum(executors)) if executors else np.nan,
+            "M_driver": peaks.get("driver", np.nan)}
 
 
 def slot_waits(stages: list[dict], tasks: dict, slots: int) -> dict[int, float]:
@@ -332,7 +393,8 @@ def ingest_listener(
     start = min((e["time"] for e in span), default=float("nan")) / 1000.0
     end = max((e["time"] for e in span), default=float("nan")) / 1000.0
     measured = dict(start_time=start, end_time=end, T=end - start, M_peak=peak_memory,
-                    node_seconds=(end - start) * cfg.m, **executor_fields(events, end))
+                    node_seconds=(end - start) * cfg.m, **executor_fields(events, end),
+                    **memory_fields(events))
     run = run_row(cfg, run_id, job_id, family, **{**measured, **run_fields})
     return (
         pd.DataFrame([run]),

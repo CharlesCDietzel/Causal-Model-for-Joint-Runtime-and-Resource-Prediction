@@ -27,7 +27,29 @@ from tscm.query import queries
 # Split names, as `evaluate` and the frozen success targets use them.
 SPLITS = ("interpolation", "size", "regime", "machine_type", "cold_start_0", "cold_start_2",
           "cold_start_4", "cold_start_8", "memory_sweep", "gpu_one_machine", "gpu_two_machines")
-FEATURES = ("s", "m", "M_e", "c_e", "e")
+# Tier 0 columns of the runs table: what a run's configuration fixes before it starts. The
+# job parameters (p_*) and data characteristics (d_*) are added per frame (`tier0_columns`).
+# Shrinking spark.memory.fraction raised memory pressure in most Phase A step 2 runs, so a
+# model without f_spark sees runs of equal size, machines and M_e whose times differ 2x.
+CONFIG_FEATURES = (
+    "s", "m", "M_e", "c_e", "e", "f_spark", "shuffle_partitions", "partition_bytes",
+    "file_bytes", "c_h", "R_h", "B_disk", "B_net", "L_node", "L_net", "L_disk",
+)
+
+
+def tier0_columns(frame: pd.DataFrame, exclude: tuple[str, ...] = ()) -> list[str]:
+    """The Tier 0 columns ``frame`` has, job parameters and data characteristics included."""
+    columns = [c for c in CONFIG_FEATURES if c in frame]
+    columns += sorted(c for c in frame if c.startswith(("p_", "d_")))
+    return [c for c in columns if c not in exclude]
+
+
+def tier0_matrix(frame: pd.DataFrame, columns: list[str]) -> np.ndarray:
+    """Those columns as floats; a run without one (another job's parameter) gets NaN.
+
+    Gradient-boosted trees split on order alone, so no transform is applied.
+    """
+    return frame.reindex(columns=columns).to_numpy(float)
 
 
 # Metrics
@@ -181,34 +203,46 @@ def _train_gbm(features: np.ndarray, target: np.ndarray) -> lgb.Booster:
 
 @dataclass
 class BlackBoxGbm:
-    """The correlational control: one GBM per outcome on Tier 0 features, in log space."""
+    """The correlational control: one GBM per outcome on every Tier 0 column, in log space."""
 
     target: str = "T"
+    exclude: tuple[str, ...] = ()  # Tier 0 columns left out
+    log_target: bool = True
+    columns: list[str] | None = None
     model: lgb.Booster | None = None
 
     def features(self, frame: pd.DataFrame) -> np.ndarray:
-        return np.log(frame[list(FEATURES)].to_numpy(float))
+        return tier0_matrix(frame, self.columns or tier0_columns(frame, self.exclude))
 
     def fit(self, train):
+        self.columns = tier0_columns(train, self.exclude)
+        target = train[self.target].to_numpy(float)
         self.model = _train_gbm(self.features(train),
-                                np.log(train[self.target].to_numpy(float)))
+                                np.log(target) if self.log_target else target)
         return self
 
     def predict(self, test):
-        return np.exp(self.model.predict(self.features(test)))
+        predicted = self.model.predict(self.features(test))
+        return np.exp(predicted) if self.log_target else predicted
 
 
 @dataclass
 class C3OGbm(BlackBoxGbm):
-    """C3O's GBM variant: the same model on raw features, so it cannot extrapolate a trend."""
+    """C3O's GBM: the same features, fitted to runtime itself rather than its log.
 
-    def features(self, frame: pd.DataFrame) -> np.ndarray:
-        return frame[list(FEATURES)].to_numpy(float)
+    Trees ignore monotone transforms of features, so an earlier version that differed from
+    the black box only in taking no log of the features made the same predictions.
+    """
+
+    log_target: bool = False
 
 
 @dataclass
 class C3OOptimistic:
-    """C3O's optimistic model: a scale-out curve times an inputs-only correction."""
+    """C3O's optimistic model: a scale-out curve times a correction from everything else.
+
+    The correction sees every Tier 0 column but the machine count, which the curve models.
+    """
 
     scale_out: Ernest | None = None
     correction: BlackBoxGbm | None = None
@@ -217,7 +251,7 @@ class C3OOptimistic:
         self.scale_out = Ernest().fit(train)
         ratio = train.assign(ratio=train["T"].to_numpy(float)
                              / np.maximum(self.scale_out.predict(train), 1e-9))
-        self.correction = BlackBoxGbm(target="ratio").fit(ratio)
+        self.correction = BlackBoxGbm(target="ratio", exclude=("m",)).fit(ratio)
         return self
 
     def predict(self, test):
@@ -279,18 +313,109 @@ class KsPlusMemory:
 
 @dataclass
 class RuyaMemory:
-    """Ruya-style: the linear memory model, raised by its worst under-prediction."""
+    """Ruya-style: the linear memory model, raised by its worst under-prediction.
 
+    Ruya models a job's total memory need across the cluster from its input size. With
+    ``total`` it fits M_total, the sum of the executors' peaks (recorded from December
+    2026), and predicts each executor's share, total / (m e), comparable with M_peak.
+    Without it, it fits M_peak itself, the only memory leases 1-3 recorded.
+    """
+
+    total: bool = False
     model: KsPlusMemory | None = None
     margin: float = 0.0
 
+    def _frame(self, frame: pd.DataFrame) -> pd.DataFrame:
+        if not self.total:
+            return frame
+        return frame[frame["M_total"].notna()].assign(M_peak=lambda f: f["M_total"])
+
     def fit(self, train):
+        train = self._frame(train)
         self.model = KsPlusMemory().fit(train)
         self.margin = float(np.max(train["M_peak"].to_numpy(float) - self.model.predict(train)))
         return self
 
     def predict(self, test):
-        return self.model.predict(test) + max(self.margin, 0.0)
+        need = self.model.predict(test) + max(self.margin, 0.0)
+        if self.total:
+            return need / (test["m"].to_numpy(float) * test["e"].to_numpy(float))
+        return need
+
+
+def _segment_peaks(times: np.ndarray, used: np.ndarray, k: int) -> np.ndarray:
+    """Peak memory in each of k equal-time segments; an empty one keeps the last peak."""
+    edges = np.linspace(times.min(), times.max(), k + 1)
+    index = np.clip(np.searchsorted(edges, times, side="right") - 1, 0, k - 1)
+    peaks = np.full(k, np.nan)
+    for j in range(k):
+        if (index == j).any():
+            peaks[j] = used[index == j].max()
+    for j in range(k):  # carry forward, then back for leading gaps
+        if np.isnan(peaks[j]) and j > 0:
+            peaks[j] = peaks[j - 1]
+    for j in range(k - 2, -1, -1):
+        if np.isnan(peaks[j]):
+            peaks[j] = peaks[j + 1]
+    return peaks
+
+
+@dataclass
+class KsPlusSegments:
+    """KS+ (Bader et al., 2022): memory over time as k segments, each predicted from input.
+
+    Each executor's memory series (the memory table, driver excluded) is cut into k
+    segments of equal length. Per segment, a linear model of the peak on the executor's
+    share of the input, s / (m e), is raised by its largest under-prediction in training,
+    so the allocation is a step function over the run; the run's time is predicted the same
+    way, which places the steps. ``predict`` gives the largest step, comparable with M_peak;
+    `predict_steps` gives the whole function. Runs without samples are left out of fitting.
+    """
+
+    memory: pd.DataFrame
+    k: int = 4
+    peaks: list[np.ndarray] | None = None  # per segment: (intercept, slope, offset)
+    runtime: np.ndarray | None = None
+
+    @staticmethod
+    def _share(frame: pd.DataFrame) -> np.ndarray:
+        return frame["s"].to_numpy(float) / GiB / (frame["m"].to_numpy(float)
+                                                   * frame["e"].to_numpy(float))
+
+    def fit(self, train):
+        samples = self.memory[self.memory["run_id"].isin(train["run_id"])
+                              & (self.memory["executor_id"] != "driver")]
+        share = dict(zip(train["run_id"], self._share(train), strict=True))
+        rows, targets = [], []
+        for (run_id, _), series in samples.groupby(["run_id", "executor_id"]):
+            if len(series) < 2:
+                continue
+            rows.append(share[run_id])
+            targets.append(_segment_peaks(series["time"].to_numpy(float),
+                                          series["used"].to_numpy(float), self.k))
+        if not rows:
+            raise ValueError("no executor has two or more memory samples to fit")
+        x, y = np.asarray(rows), np.vstack(targets)
+        design = np.column_stack([np.ones_like(x), x])
+        self.peaks = []
+        for j in range(self.k):
+            coefficients = nnls(design, y[:, j])[0]
+            offset = max(float(np.max(y[:, j] - design @ coefficients)), 0.0)
+            self.peaks.append(np.array([*coefficients, offset]))
+        timed = np.column_stack([np.ones(len(train)), self._share(train)])
+        self.runtime = nnls(timed, train["T"].to_numpy(float))[0]
+        return self
+
+    def predict_steps(self, test) -> tuple[np.ndarray, np.ndarray]:
+        """(segment ends in seconds from the start, memory per segment), each (runs, k)."""
+        x = self._share(test)
+        memory = np.column_stack([a + b * x + offset for a, b, offset in self.peaks])
+        T = self.runtime[0] + self.runtime[1] * x
+        ends = T[:, None] * np.arange(1, self.k + 1)[None] / self.k
+        return ends, memory
+
+    def predict(self, test):
+        return self.predict_steps(test)[1].max(axis=1)
 
 
 # The model under test
@@ -507,12 +632,13 @@ class GenericNodes:
 
     mediators: dict[str, lgb.Booster] | None = None
     outcome: lgb.Booster | None = None
+    columns: list[str] | None = None
 
-    @staticmethod
-    def _tier0(frame):
-        return np.log(frame[list(FEATURES)].to_numpy(float))
+    def _tier0(self, frame):
+        return tier0_matrix(frame, self.columns)
 
     def fit(self, train):
+        self.columns = tier0_columns(train)
         tier0 = self._tier0(train)
         self.mediators = {
             name: _train_gbm(tier0, np.log1p(train[name].to_numpy(float))) for name in MEDIATORS

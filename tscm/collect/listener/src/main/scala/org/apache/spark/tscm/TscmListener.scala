@@ -24,6 +24,8 @@ class TscmListener(conf: SparkConf) extends SparkListener {
 
   // Per-stage state, keyed by (stage id, attempt).
   private val peakMemory = mutable.Map.empty[(Int, Int), Long].withDefaultValue(0L)
+  // Each executor's peak over the application, the driver's included.
+  private val executorPeak = mutable.Map.empty[String, Long].withDefaultValue(0L)
   // Bytes of cached RDD blocks in memory, per executor and per block.
   private val cached = mutable.Map.empty[String, mutable.Map[String, Long]]
   private var maxExecutorCache = 0L
@@ -51,6 +53,9 @@ class TscmListener(conf: SparkConf) extends SparkListener {
   }
 
   override def onApplicationEnd(event: SparkListenerApplicationEnd): Unit = synchronized {
+    executorPeak.toSeq.sortBy(_._1).foreach { case (executor, peak) =>
+      emit(Json.obj("event" -> "executor_peak", "executor_id" -> executor, "memory" -> peak))
+    }
     emit(Json.obj("event" -> "app_end", "time" -> event.time))
     writer.foreach(_.close())
     writer = None
@@ -93,18 +98,48 @@ class TscmListener(conf: SparkConf) extends SparkListener {
     case _ =>
   }
 
-  private def recordPeak(key: (Int, Int), metrics: ExecutorMetrics): Unit = synchronized {
+  /** Memory in use: the larger of the JVM's heap and the process's RSS, or Spark's pools. */
+  private def used(metrics: ExecutorMetrics): Long = {
+    val process = Seq("JVMHeapMemory", "ProcessTreeJVMRSSMemory").map(metrics.getMetricValue).max
+    val onHeap = metrics.getMetricValue("OnHeapExecutionMemory") +
+      metrics.getMetricValue("OnHeapStorageMemory")
+    math.max(process, onHeap)
+  }
+
+  /**
+   * Stage peaks count executors only. The driver's heartbeats carry stage keys too, and
+   * before December 2026 they entered the stage peak, so a run's M_peak could be the
+   * driver's memory (8 GiB on the leases) rather than an executor's.
+   */
+  private def recordPeak(key: (Int, Int), executor: String,
+                         metrics: ExecutorMetrics): Unit = synchronized {
     if (metrics != null) {
-      val used = Seq("JVMHeapMemory", "ProcessTreeJVMRSSMemory")
-        .map(metrics.getMetricValue).max
-      val onHeap = metrics.getMetricValue("OnHeapExecutionMemory") +
-        metrics.getMetricValue("OnHeapStorageMemory")
-      peakMemory(key) = math.max(peakMemory(key), math.max(used, onHeap))
+      val value = used(metrics)
+      if (executor != "driver") peakMemory(key) = math.max(peakMemory(key), value)
+      executorPeak(executor) = math.max(executorPeak(executor), value)
     }
   }
 
+  private val sampled = Seq("JVMHeapMemory", "ProcessTreeJVMRSSMemory", "OnHeapExecutionMemory",
+    "OnHeapStorageMemory", "OffHeapExecutionMemory", "OffHeapStorageMemory")
+
+  /**
+   * One memory sample per executor heartbeat (spark.executor.heartbeatInterval): each
+   * metric's peak since the last heartbeat, over the stages the executor ran. Executors
+   * poll every spark.executor.metrics.pollingInterval, so a peak between polls is missed.
+   * Heartbeats with no running stage carry no metrics and give no sample.
+   */
   override def onExecutorMetricsUpdate(event: SparkListenerExecutorMetricsUpdate): Unit = {
-    event.executorUpdates.foreach { case (key, metrics) => recordPeak(key, metrics) }
+    event.executorUpdates.foreach { case (key, metrics) => recordPeak(key, event.execId, metrics) }
+    val updates = event.executorUpdates.values.filter(_ != null).toSeq
+    if (updates.nonEmpty) {
+      val peaks = sampled.map(name => name -> updates.map(_.getMetricValue(name)).max)
+      emit(Json.obj(Seq(
+        "event" -> "executor_memory",
+        "time" -> System.currentTimeMillis(),
+        "executor_id" -> event.execId,
+        "used" -> updates.map(used).max) ++ peaks: _*))
+    }
   }
 
   override def onBlockUpdated(event: SparkListenerBlockUpdated): Unit = {
@@ -120,7 +155,8 @@ class TscmListener(conf: SparkConf) extends SparkListener {
   }
 
   override def onTaskEnd(event: SparkListenerTaskEnd): Unit = {
-    recordPeak((event.stageId, event.stageAttemptId), event.taskExecutorMetrics)
+    recordPeak((event.stageId, event.stageAttemptId), event.taskInfo.executorId,
+      event.taskExecutorMetrics)
     val metrics: TaskMetrics = event.taskMetrics
     if (metrics != null) {
       emit(Json.obj(

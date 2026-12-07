@@ -235,6 +235,24 @@ def test_runs_keep_their_tables_through_the_store():
     assert store.config_from_row({**row, "inputs": np.nan}).inputs == {}  # older rows
 
 
+def test_memory_is_sampled_per_executor_and_the_driver_kept_apart():
+    # jobs/sort.py on two local-cluster executors, heartbeats every second.
+    events = store.read_events(FIXTURES / "memory_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=4, shuffle_partitions=16)
+    runs, _, _ = store.ingest_listener(events, cfg, "r", "sort", "simple")
+    memory = store.memory_rows(events, "r")
+    assert set(memory["executor_id"]) == {"0", "1", "driver"}
+    executors = memory[memory["executor_id"] != "driver"]
+    assert (executors["host"] != "").all() and memory["time"].is_monotonic_increasing
+    assert (memory["used"] >= memory[["heap", "rss"]].max(axis=1)).all()
+    peaks = {e["executor_id"]: e["memory"] for e in events if e["event"] == "executor_peak"}
+    run = runs.iloc[0]
+    assert run["M_total"] == peaks["0"] + peaks["1"] and run["M_driver"] == peaks["driver"]
+    # The driver peaked above every executor; M_peak, a stage peak, is an executor's.
+    assert run["M_driver"] > run["M_peak"] == max(peaks["0"], peaks["1"])
+    assert store.memory_rows(store.read_events(FIXTURES / REAL_RUNS[0]), "r").empty
+
+
 def test_ml_uids_do_not_split_signatures():
     names = ["MapPartitionsRDD", "LogisticRegression_4bfde0df7e08: training blocks"]
     other_run = ["MapPartitionsRDD", "LogisticRegression_0153aa1d8d00: training blocks"]

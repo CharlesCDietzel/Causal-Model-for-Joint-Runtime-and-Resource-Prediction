@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,3 +157,66 @@ def test_inputs_of_two_waves_merge_per_scale_factor():
     assert merged["inputs"]["rg8"] == {"file_bytes": 5}
     assert mr.merge_needs({"tpcds": [2, 8], "rg8": [32]}, {"tpcds": [8, 25], "rg8": [100]}) == {
         "tpcds": [2, 8, 25], "rg8": [100]}
+
+
+def test_runs_record_what_their_data_is_beyond_its_size():
+    import fit_store
+
+    from tscm.collect import store
+
+    machine = mr.Machine("x", 96, 2e11, 1.0, 1.0)
+    small, large = (mr.config(mr.Planned("aggregate", f, 1), machine, 32768, {"key": 0.02})
+                    for f in (0.02, 0.08))
+    assert small.d == large.d == {"columns": 32.0, "record_bytes": 272.0,
+                                  "key_domain": 2.0**26, "zipf": 1.1, "skew": 0.02}
+    graph = mr.characteristics(mr.Planned("pagerank", 0.02, 1))
+    assert graph["vertices"] == 2.0**26 and graph["rmat_a"] == 0.57
+    assert mr.characteristics(mr.Planned("tpcds_q25", 0.02, 1)) == {"tables": 6.0,
+                                                                     "fact_tables": 3.0}
+    rows = pd.DataFrame([store.run_row(cfg, f"r{i}", "aggregate", "f", dataset="rg8")
+                         for i, cfg in enumerate((small, large))])
+    assert (rows["dataset"] == "rg8").all()
+    assert fit_store.job_features(rows) == ()  # constant within a job: not model features
+
+
+# External data for the baselines (experiments/external.py).
+
+import hashlib  # noqa: E402
+import io  # noqa: E402
+
+import external  # noqa: E402
+
+C3O_SAMPLE = (b"instance_count\tmachine_type\tslots\tmemory\tdata_size_MB\tfeatures\tk\t"
+              b"gross_runtime\n2\tm4.2xlarge\t16\t64000\t8000\t5\t3\t1126\n")
+
+
+def opener_for(payload):
+    def opener(request):
+        assert request.headers.get("User-agent") == "tscm-fetch"  # no personal details
+        return io.BytesIO(payload)
+    return opener
+
+
+def test_fetch_keeps_only_files_with_the_pinned_hash(tmp_path):
+    good = external.Source("o/r", "c", "kmeans.tsv", hashlib.sha256(C3O_SAMPLE).hexdigest(),
+                           "none")
+    [path] = external.fetch(tmp_path, [good], opener_for(C3O_SAMPLE))
+    assert path.read_bytes() == C3O_SAMPLE and external.verified(good, tmp_path)
+    external.fetch(tmp_path, [good], opener=None)  # already there: nothing downloaded
+    bad = external.Source("o/r", "c", "sort.tsv", "0" * 64, "none")
+    with pytest.raises(ValueError, match="pinned"):
+        external.fetch(tmp_path, [bad], opener_for(b"altered"))
+    assert not list((tmp_path / "o" / "r").glob("sort.tsv*"))
+
+
+def test_c3o_runs_take_the_runs_table_columns(tmp_path, monkeypatch):
+    source = external.Source(external.C3O[0], "c", "kmeans.tsv",
+                             hashlib.sha256(C3O_SAMPLE).hexdigest(), "none")
+    monkeypatch.setattr(external, "SOURCES", (source,))
+    with pytest.raises(FileNotFoundError, match="fetch"):
+        external.c3o_runs("kmeans", tmp_path)
+    external.fetch(tmp_path, [source], opener_for(C3O_SAMPLE))
+    run = external.c3o_runs("kmeans", tmp_path).iloc[0]
+    assert run["m"] == 2 and run["c_h"] == 8 and run["R_h"] == 32e9  # totals per node
+    assert run["s"] == 8e9 and run["T"] == 1126 and run["p_k"] == 3 and run["p_features"] == 5
+    assert run["source"] == "historical" and run["job_id"] == "c3o_kmeans"

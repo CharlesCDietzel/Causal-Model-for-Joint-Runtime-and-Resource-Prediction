@@ -68,6 +68,7 @@ DATASET = "rg8"
 DATA_ROOT = "/home/cc/tscm-data"
 KIT = "/home/cc/tpcds-kit"  # the TPC-DS kit, built on each node by jobs/tpcds_data.py
 GRAPH_PART_BYTES = 2**24 * 16  # jobs/graph.py's default part: 2^24 edges of two int64s
+GRAPH_SCALE = 26  # jobs/graph.py's default: 2^26 vertices
 # TPC-DS: s_target as a scale factor, until the smoke batch sizes it, and query 25's tables
 # per scale factor (about 330 MB at SF 1-4 on the local cluster).
 TPCDS_TARGET_SCALE = 100
@@ -293,6 +294,43 @@ def input_size(p: Planned, sizes: dict) -> tuple[float, float, dict]:
     return p.files * file_bytes, file_bytes, {}
 
 
+def _jobs_module(name: str):
+    """A module of jobs/, which is not a package."""
+    import importlib
+    import sys
+
+    jobs = str(Path(__file__).resolve().parents[1] / "jobs")
+    if jobs not in sys.path:
+        sys.path.insert(0, jobs)
+    return importlib.import_module(name)
+
+
+def characteristics(p: Planned) -> dict[str, float]:
+    """What p's input is, beyond its size: the generator's fixed settings.
+
+    Recorded as d_* columns for the baselines that describe a run by its data (C3O,
+    Bellamy, the black box). Each is constant within a job, so the model's own fit, which
+    takes only the d_* columns that vary (experiments/fit_store.py), leaves them out. Counts
+    that grow with the input (rows, edges, scale factor) are left out too: s carries them.
+    The names avoid distinct_keys and mean_record_size, which together would switch on the
+    model's saturating aggregation candidate.
+    """
+    data = DATASETS[p.dataset]
+    if data.generator in ("points", None):  # rg256: lease 1's points, larger row groups
+        points = _jobs_module("points")
+        return {"columns": float(FEATURES), "record_bytes": float((FEATURES + 2) * 8),
+                "key_domain": float(points.KEY_DOMAIN), "zipf": float(points.ZIPF)}
+    if data.generator == "graph":
+        graph = _jobs_module("graph")
+        a, b, c = graph.QUADRANTS
+        return {"vertices": float(2**GRAPH_SCALE), "record_bytes": 16.0,
+                "rmat_a": a, "rmat_b": b, "rmat_c": c}
+    tpcds = _jobs_module("tpcds_data")
+    tables = tpcds.query_tables(JOBS[p.job].query)
+    return {"tables": float(len(tables)),
+            "fact_tables": float(sum(t in tpcds.FACT_TABLES for t in tables))}
+
+
 def config(p: Planned, machine: Machine, generous: int, skew: dict,
            sizes: dict | float | None = None) -> Config:
     """p's configuration. s is the bytes on disk p reads (`input_size`).
@@ -301,7 +339,9 @@ def config(p: Planned, machine: Machine, generous: int, skew: dict,
     """
     job = JOBS[p.job]
     extra = {"f_spark": p.f_spark} if p.f_spark else {}
-    d = {"skew": skew[job.key]} if job.key and job.key in skew else {}
+    d = characteristics(p)
+    if job.key and job.key in skew:
+        d["skew"] = skew[job.key]
     s, file_bytes, inputs = input_size(p, as_sizes(sizes))
     return Config(s=s, file_bytes=file_bytes, inputs=inputs, m=p.m, machine=machine,
                   M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
@@ -361,7 +401,7 @@ def ingest(out: Path, p: Planned, machine: Machine, generous: int, skew: dict,
     job = JOBS[p.job]
     return store.ingest_listener(store.read_events(events[0]),
                                  config(p, machine, generous, skew, sizes),
-                                 run_id or p.run_id, job.job_id, job.family)
+                                 run_id or p.run_id, job.job_id, job.family, dataset=p.dataset)
 
 
 def working_set(stages: pd.DataFrame) -> float:
@@ -478,7 +518,8 @@ def data_commands(needs: dict[str, list[int]], queries: dict[str, list[str]],
                             f"--rows {PART_ROWS} --features {FEATURES} "
                             f"--row-group-rows {ROW_GROUP_ROWS}")
         elif data.generator == "graph":
-            commands.append(f"{python} jobs/graph.py {path} --files {units[-1]}")
+            commands.append(f"{python} jobs/graph.py {path} --files {units[-1]} "
+                            f"--scale {GRAPH_SCALE}")
         elif data.generator == "tpcds":
             build = f"{python} jobs/tpcds_data.py build {kit} >/dev/null"
             commands.append(" && ".join(
@@ -902,7 +943,7 @@ def ingest_store(args) -> None:
             cfg, job.job_id, job.family,
             events[0] if events else out / entry["run_id"] / "events" / "missing.jsonl",
             {"source": store.EVALUATION if p.evaluation else store.PROFILING,
-             "phase": store_phase(p)})
+             "phase": store_phase(p), "dataset": p.dataset})
     ingested, skipped = chameleon.ingest_batch(
         records, sources, store.Store(Path(args.store)), id_prefix=manifest["lease_id"][:8] + "-")
     print(f"ingested {len(ingested)} runs into {args.store}")

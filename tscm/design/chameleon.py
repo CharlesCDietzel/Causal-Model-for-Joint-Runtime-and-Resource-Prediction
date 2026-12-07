@@ -501,8 +501,8 @@ def spark_download_script(workers: Sequence[str]) -> str:
 def _listener_jar(repo: str | Path, listener_jar: str | Path | None) -> Path:
     jar = Path(listener_jar) if listener_jar else Path(repo) / LISTENER_JAR
     if not jar.is_file():
-        raise FileNotFoundError(f"listener jar {jar} not found; run `sbt package` in "
-                                "tscm/collect/listener first")
+        raise FileNotFoundError(f"listener jar {jar} not found; run `sbt package` or "
+                                "build.sh in tscm/collect/listener first")
     return jar
 
 
@@ -663,14 +663,16 @@ def ingest_batch(
             # driver machine's) only orders runs against each other for interference.
             fields = {k: v for k, v in record.row_fields().items()
                       if k not in ("start_time", "end_time")}
-            tables[record.run_id] = store.ingest_listener(
-                store.read_events(Path(source.events)), source.cfg, id_prefix + record.run_id,
-                source.job_id, source.family, **{**fields, **source.fields})
+            events = store.read_events(Path(source.events))
+            run_id = id_prefix + record.run_id
+            tables[record.run_id] = (*store.ingest_listener(
+                events, source.cfg, run_id, source.job_id, source.family,
+                **{**fields, **source.fields}), store.memory_rows(events, run_id))
     if not tables:
         return [], skipped
 
-    runs, stages, tasks = (pd.concat([t[i] for t in tables.values()], ignore_index=True)
-                           for i in range(3))
+    runs, stages, tasks, memory = (pd.concat([t[i] for t in tables.values()], ignore_index=True)
+                                   for i in range(4))
     rates = {run_id[len(id_prefix):]: rate for run_id, rate in store.io_rates(runs, stages).items()}
     prefixed = lambda ids: {id_prefix + i: v for i, v in ids.items()}  # noqa: E731
     for run_id, columns in interference_fields(records, rates).items():
@@ -692,6 +694,9 @@ def ingest_batch(
         target.append("runs", runs[new].reset_index(drop=True))
         target.append("stages", stages[stages["run_id"].isin(keep)].reset_index(drop=True))
         target.append("tasks", tasks[tasks["run_id"].isin(keep)].reset_index(drop=True))
+        sampled = memory[memory["run_id"].isin(keep)].reset_index(drop=True)
+        if len(sampled):  # listeners before December 2026 wrote no samples
+            target.append("memory", sampled)
     return sorted(keep), skipped
 
 
@@ -820,6 +825,8 @@ def spark_partition_script(
         "spark.sql.adaptive.enabled": "false",
         "spark.executor.processTreeMetrics.enabled": "true",
         "spark.executor.metrics.pollingInterval": "1s",
+        # The listener's memory samples come with heartbeats, every 10 s by default.
+        "spark.executor.heartbeatInterval": "2s",
         "spark.extraListeners": "org.apache.spark.tscm.TscmListener",
         "spark.tscm.output": SPARK_EVENTS_DIR,
         **(extra_conf or {}),

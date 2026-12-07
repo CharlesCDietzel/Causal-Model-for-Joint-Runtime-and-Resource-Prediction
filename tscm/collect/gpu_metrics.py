@@ -273,3 +273,46 @@ def cap_gpu_memory(fraction: float, device: int = 0) -> None:
     import torch
 
     torch.cuda.set_per_process_memory_fraction(fraction, device)
+
+
+def describe_device(index: int = 0) -> dict:
+    """The GPU a run used, as the GPU baselines describe hardware: empty without CUDA."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return {}
+    properties = torch.cuda.get_device_properties(index)
+    return {"name": properties.name, "memory": float(properties.total_memory),
+            "sm_count": int(properties.multi_processor_count),
+            "compute_capability": f"{properties.major}.{properties.minor}"}
+
+
+def software() -> dict:
+    """Versions an exported model graph depends on."""
+    import torch
+
+    return {"torch": torch.__version__, "cuda": torch.version.cuda or ""}
+
+
+def run_result(recorder: StepRecorder | None, *, start_time: float, end_time: float,
+               sampler: GpuSampler | None = None, oom: bool = False,
+               communication: dict | None = None, memory_fraction: float = 1.0,
+               device: int = 0) -> dict:
+    """What a training script saves per run, for `tscm.collect.gpu_runs.ingest_result`.
+
+    Write it with json.dump on rank 0 once the measured steps are done, or when the run
+    fails with torch.cuda.OutOfMemoryError (``oom=True``). ``communication`` is
+    `communication_terms`' result, for runs on more than one GPU.
+    """
+    return {
+        "step": recorder.summary() if recorder else {},
+        "steps_measured": len(recorder.records) if recorder else 0,
+        "sampler": sampler.peaks() if sampler else {},
+        "oom": oom,
+        "communication": communication or {},
+        "memory_fraction": memory_fraction,
+        "device": describe_device(device),
+        "software": software(),
+        "start_time": start_time,
+        "end_time": end_time,
+    }
