@@ -52,6 +52,15 @@ def test_input_tasks_follow_spark_split_rule(files, expected):
     assert tier1.input_tasks(files * size, size, 32.0, 128 * MiB) == expected
 
 
+def test_a_table_of_f_files_has_f_files_despite_rounding():
+    # 1000000006 / (1000000006 / 7) is just above 7 in floating point; read as 8 files,
+    # 64 cores would get 64 tasks instead of 63.
+    cfg = Config(s=1e10, m=1, machine=DEFAULT_MACHINE, M_e=GiB, inputs={"t": (1000000006.0, 7)})
+    size, file_bytes = cfg.scan("t")
+    assert tier1.input_tasks(size, file_bytes, 64.0, 128 * MiB) == 63.0
+    assert cfg.scan("other") == (1e10, cfg.file_bytes)
+
+
 def test_small_files_are_packed_into_partitions():
     # 100 files of 1 MiB on 8 cores: splits of (100 + 100 x 4) / 8 MiB, each file plus
     # its open cost taking 5 MiB of one, so 13 files per partition.

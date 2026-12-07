@@ -47,8 +47,8 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
     V_sh = st["writes_shuffle"] * jnp.exp(volume("sh") + eps("V_sh"))
     V_out = st["writes_output"] * jnp.exp(volume("out") + eps("V_out"))
     n = tasks if tasks is not None else tier1.tasks(
-        x["s"], x["file_bytes"], x["N"], x["partition_bytes"], x["shuffle_partitions"],
-        st["is_input"], st["is_shuffle"], st["fixed_tasks"])
+        x["scan_bytes"], x["scan_file_bytes"], x["N"], x["partition_bytes"],
+        x["shuffle_partitions"], st["is_input"], st["is_shuffle"], st["fixed_tasks"])
     C_total = float(job.cached) * jnp.exp(
         tier1.log_volume(th["a_c"], th["b_c"], th["phi_c"], x["log_s"], x["z"]))
 

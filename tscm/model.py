@@ -77,6 +77,9 @@ class Config:
     d: Mapping[str, float] = field(default_factory=dict)
     partition_bytes: float = 128 * MiB  # spark.sql.files.maxPartitionBytes
     file_bytes: float = 128 * MiB  # size of each input file on disk; s is bytes on disk
+    # Jobs reading several tables (TPC-DS): table -> (bytes on disk, files). A scan of a
+    # table listed here splits that table's files; any other scan splits the whole input.
+    inputs: Mapping[str, tuple[float, int]] = field(default_factory=dict)
     shuffle_partitions: int = 200
     f_spark: float = DEFAULT_MEMORY_FRACTION
     L_node: float = 0.0
@@ -90,6 +93,13 @@ class Config:
     @property
     def U_e(self) -> float:
         return self.f_spark * max(self.M_e - SPARK_RESERVED, 1.0)
+
+    def scan(self, table: str | None) -> tuple[float, float]:
+        """(bytes on disk, file size) of the files a scan of ``table`` reads (Tier 1)."""
+        if table in self.inputs:
+            size, files = self.inputs[table]
+            return float(size), float(size) / max(int(files), 1)
+        return float(self.s), float(self.file_bytes)
 
     def with_(self, **changes) -> Config:
         return replace(self, **changes)
@@ -126,6 +136,7 @@ class Stage:
     repeat_param: str | None = None  # job parameter holding the iteration count
     repeat: float = 1.0
     fixed_tasks: int = 1
+    input_table: str | None = None  # the table an input stage scans (Config.inputs)
 
 
 @dataclass(frozen=True)
@@ -340,12 +351,16 @@ def default_params(job: Job) -> dict[str, np.ndarray]:
 def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> dict[str, np.ndarray]:
     """A Config as floats, the form the jitted forward pass and the fitters take."""
     hardware = hardware or Hardware()
+    scans = [cfg.scan(stage.input_table) for stage in job.stages]
     distinct, record = cfg.d.get("distinct_keys"), cfg.d.get("mean_record_size")
     dr = float(distinct) * float(record) if distinct and record else 0.0
     return {
         "log_s": np.log(cfg.s / MAX_LOG_S_REF),
         "s": float(cfg.s),
         "file_bytes": float(cfg.file_bytes),
+        # Per stage: the bytes and file size its scan splits (`Config.scan`).
+        "scan_bytes": np.array([size for size, _ in scans]),
+        "scan_file_bytes": np.array([file for _, file in scans]),
         "m": float(cfg.m),
         "e": float(cfg.e),
         "c_e": float(cfg.c_e),

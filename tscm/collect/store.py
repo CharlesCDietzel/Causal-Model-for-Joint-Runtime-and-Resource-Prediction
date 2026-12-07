@@ -19,7 +19,8 @@ from tscm.model import Config, GiB, Machine
 
 RUN_COLUMNS = (
     "run_id", "job_id", "family", "s", "m", "machine_type", "c_h", "R_h", "B_disk", "B_net",
-    "rate", "e", "c_e", "M_e", "f_spark", "partition_bytes", "file_bytes", "shuffle_partitions",
+    "rate", "e", "c_e", "M_e", "f_spark", "partition_bytes", "file_bytes", "inputs",
+    "shuffle_partitions",
     "start_time", "end_time", "T", "M_peak", "cluster_load", "lease_id", "node_partition",
     "sharing_mode", "co_runners", "co_runner_shuffle_rate", "co_runner_disk_rate",
     "L_node", "L_net", "L_disk", "node_seconds", "source", "phase", "hosts", "executors_lost",
@@ -28,6 +29,7 @@ STAGE_COLUMNS = (
     "run_id", "stage_signature", "iteration", "parent_signatures", "stage_type", "reads_cache",
     "submission_time", "V_read", "V_shuffle_read", "V_in", "V_sh", "V_out", "remote_shuffle_bytes",
     "n", "S_memory", "S", "g", "compute_time", "W_p95", "T_k", "C", "cpu_util", "wait",
+    "scan_table",
 )
 TASK_COLUMNS = (
     "run_id", "stage_signature", "iteration", "task_id", "duration", "gc_time", "cpu_time",
@@ -83,6 +85,13 @@ def machine_from_row(row) -> Machine:
     )
 
 
+def _inputs_from(value) -> dict[str, tuple[float, int]]:
+    """The inputs column: JSON of table -> [bytes on disk, files]; empty in older rows."""
+    if not isinstance(value, str) or not value:
+        return {}
+    return {table: (float(size), int(files)) for table, (size, files) in json.loads(value).items()}
+
+
 def config_from_row(row) -> Config:
     """Rebuild the Config of a run. Job parameters and d features live in p_* and d_* columns."""
     prefixed = lambda prefix: {  # noqa: E731
@@ -102,6 +111,7 @@ def config_from_row(row) -> Config:
         # Rows written before file_bytes was a column keep the Config default.
         **({"file_bytes": float(row["file_bytes"])}
            if pd.notna(row.get("file_bytes", np.nan)) else {}),
+        inputs=_inputs_from(row.get("inputs")),
         shuffle_partitions=int(row["shuffle_partitions"]),
         f_spark=float(row["f_spark"]),
         L_node=float(row.get("L_node", 0.0)),
@@ -130,6 +140,7 @@ def run_row(cfg: Config, run_id: str, job_id: str, family: str, **fields) -> dic
         "f_spark": cfg.f_spark,
         "partition_bytes": cfg.partition_bytes,
         "file_bytes": cfg.file_bytes,
+        "inputs": json.dumps({t: [float(b), int(f)] for t, (b, f) in sorted(cfg.inputs.items())}),
         "shuffle_partitions": cfg.shuffle_partitions,
         "start_time": np.nan,
         "end_time": np.nan,
@@ -294,6 +305,8 @@ def ingest_listener(
             "C": float(event.get("storage_memory_max", 0.0)),
             "cpu_util": min(cpu_seconds / (window * cfg.N), 1.0),
             "wait": waits[stage_id],
+            "scan_table": signatures.scan_table(
+                event.get("rdd_scopes", []), plans.get(sql_of_stage.get(stage_id))),
         })
         peak_memory = max(peak_memory, float(event.get("executor_peak_memory", 0.0)))
         for task in tasks:

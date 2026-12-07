@@ -243,6 +243,21 @@ raw events: the same 159 runs and signatures, new stage types; the old store is
 (fewer than 3 jobs each). Reference-form results are unchanged; with discovered forms,
 the join's held-out MAPE went from 5.0% to 2.2% and Sort's from 8.3% to 9.7%.
 
+**Task counts per table.** Spark splits each scan's files separately, so a TPC-DS run
+records each table's bytes and file count (`Config.inputs`, the runs table's `inputs`), and
+each scan stage records the table it reads (`scan_table`, from its scan's Location in the
+plan). On the local q25 runs at SF 1–5, the split rule now predicts all 88 stage
+executions; with one size for all tables it mispredicted 5 of 66 at SF 1–4 and took the
+fact-table scans for fixed task counts. Jobs reading one input are unchanged: the store,
+rebuilt with the new columns, gives the same stage kinds and task counts (the old store is
+`results/store-v3`).
+
+**The 8-node smoke batch is written** (`experiments/smoke.py`; ARCHITECTURE.md, Budget
+plan): a gate on 8 machines, the five v1 jobs at 8% and 25% on 8 machines plus the new jobs
+on one, then each job at full size if wave 2 predicts it fits. `smoke.py plan` estimates
+1.2 hours and 10 SU, with a 3-hour cap. The lease code now takes a node count, writes each
+wave's data just before the wave, and can plan a wave from earlier ones. It has not run.
+
 **Thresholds and success targets are frozen** (`tscm/eval/frozen.py`; ARCHITECTURE.md,
 Evaluation plan, Freeze). A test fails if a discovery threshold changes without a logged
 entry. Only evaluation runs started after 2026-12-07 02:15 UTC count as test data, so the 37
@@ -259,7 +274,7 @@ enforces this, and reports each milestone target as passed, failed or not measur
   It then measures input sizes and key skew into the manifest's `inputs` and `skew`. Ingest
   still reads leases 1–3's single file size. This ran locally with the lease's own
   commands, one run of each new job, and the points data and skew came out identical to
-  lease 3's. No plan uses the new jobs yet: that is the 8-node smoke batch. TPC-DS needs one
+  lease 3's. The smoke batch is the first plan to use them. TPC-DS needs one
   dataset per scale factor (s_target is provisionally SF 100), about 1.7 × s_target per
   node for fractions 1–100%.
 - Multi-machine GPU training and `B_ic` across machines.

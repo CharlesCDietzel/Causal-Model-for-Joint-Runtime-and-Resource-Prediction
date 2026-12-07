@@ -62,18 +62,7 @@ def gate(out: Path, records: list[chameleon.RunRecord]) -> str | None:
     record = next((r for r in records if r.run_id == GATE.run_id), None)
     if record is None:
         return None
-    if not record.ok:
-        return f"the gate run failed (rc={record.returncode}) {record.note}"
-    hosts = mr.task_hosts(out / GATE.run_id)
-    if len(hosts) < 2:
-        return f"tasks ran on {len(hosts)} host(s): {sorted(hosts)}"
-    tasks = mr._task_events(out / GATE.run_id)
-    remote = sum(t["shuffle_remote_bytes"] for t in tasks)
-    if remote <= 0:
-        return "no shuffle bytes were read from the other machine"
-    print(f"gate passed: tasks on {sorted(hosts)}, {remote / 2**30:.2f} GiB read remotely",
-          flush=True)
-    return None
+    return mr.spread(out, record, 2)
 
 
 def estimate(plan: list[list[mr.Planned]]) -> dict:

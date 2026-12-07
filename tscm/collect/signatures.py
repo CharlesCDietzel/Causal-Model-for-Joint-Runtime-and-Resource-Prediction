@@ -232,22 +232,14 @@ def _codegen_regions(nodes) -> list[tuple[int, list[str], list[str]]]:
     return regions
 
 
-def stage_operators(scopes: Iterable[str], sql_plan: str | None = None) -> list[str]:
-    """The operator names a stage ran.
+def _stage_regions(scopes: list[str], nodes) -> list[tuple[str, list]]:
+    """Each scope of a stage with the codegen regions it names (none for other scopes).
 
-    A SQL stage's RDD scopes name whole-stage-codegen regions ("WholeStageCodegen (5)"),
-    exchanges and scans, not the joins, aggregates and sorts compiled into the regions. The
-    formatted plan labels each operator with its region ("(11) SortMergeJoin [codegen id :
-    5]"), so each region scope is replaced by its operators. Region ids restart in every
-    cached relation's plan, so one id can name several regions; a region ran in this stage
-    only if its inputs did, so a candidate is kept when each input is a scope of the stage
-    (a scan, a cache read, an exchange) or a region whose id is. If no candidate passes,
-    all are kept.
+    Region ids restart in every cached relation's plan, so one id can name several regions;
+    a region ran in this stage only if its inputs did, so a candidate is kept when each
+    input is a scope of the stage (a scan, a cache read, an exchange) or a region whose id
+    is. If no candidate passes, all are kept.
     """
-    scopes = list(scopes)
-    if not sql_plan:
-        return scopes
-    nodes = _plan_tree(sql_plan)
     regions = _codegen_regions(nodes)
     names_in_scope = {scope.strip() for scope in scopes}
     ids_in_scope = {int(m.group(1)) for m in map(_CODEGEN_SCOPE.match, scopes) if m}
@@ -256,16 +248,78 @@ def stage_operators(scopes: Iterable[str], sql_plan: str | None = None) -> list[
         return all(nodes[i][1] in ids_in_scope if nodes[i][1] is not None
                    else nodes[i][0] in names_in_scope for i in inputs)
 
-    names: list[str] = []
+    result = []
     for scope in scopes:
         region = _CODEGEN_SCOPE.match(scope)
         if not region:
-            names.append(scope)
+            result.append((scope, []))
             continue
         candidates = [r for r in regions if r[0] == int(region.group(1))]
-        chosen = [r for r in candidates if ran_here(r[2])] or candidates
+        result.append((scope, [r for r in candidates if ran_here(r[2])] or candidates))
+    return result
+
+
+def stage_operators(scopes: Iterable[str], sql_plan: str | None = None) -> list[str]:
+    """The operator names a stage ran.
+
+    A SQL stage's RDD scopes name whole-stage-codegen regions ("WholeStageCodegen (5)"),
+    exchanges and scans, not the joins, aggregates and sorts compiled into the regions. The
+    formatted plan labels each operator with its region ("(11) SortMergeJoin [codegen id :
+    5]"), so each region scope is replaced by its operators (`_stage_regions`).
+    """
+    scopes = list(scopes)
+    if not sql_plan:
+        return scopes
+    names: list[str] = []
+    for scope, chosen in _stage_regions(scopes, _plan_tree(sql_plan)):
         names += [name for r in chosen for name in r[1]] or [scope]
     return names
+
+
+_LOCATION = re.compile(r"^Location: \w+.*?\[([^,\]]+)")
+
+
+def _table_of(path: str) -> str:
+    """The table a scan's first path belongs to: the directory of a part file, or the path."""
+    last, _, rest = path.strip().rstrip("/").rpartition("/")[::-1]
+    if "." in last or last.startswith("part-"):
+        return rest.rpartition("/")[2]
+    return last
+
+
+def _scan_locations(plan: str) -> dict[str, str]:
+    """Node id -> table, for every file scan in a formatted plan's details."""
+    tables, block = {}, None
+    for line in plan.splitlines():
+        header = _DETAIL_HEADER.match(line)
+        if header:
+            block = header.group(1)
+            continue
+        location = _LOCATION.match(line)
+        if location and block is not None:
+            tables[block] = _table_of(location.group(1))
+    return tables
+
+
+def scan_table(scopes: Iterable[str], sql_plan: str | None = None) -> str | None:
+    """The table whose files a SQL stage scans, or None if it scans none or several.
+
+    A file scan is not compiled into a codegen region: it is the input of the region that
+    reads its batches, so a stage's scans are the scan nodes feeding the regions it ran
+    (`_stage_regions`). The table is the directory holding the scan's files (TPC-DS's
+    store_sales, the points' rg8). A stage with a scan scope but no region falls back to
+    the plan's only scanned table, if there is one.
+    """
+    scopes = list(scopes)
+    if not sql_plan or not any(s.strip().startswith("Scan ") for s in scopes):
+        return None
+    locations = _scan_locations(sql_plan)
+    nodes = _plan_tree(sql_plan)
+    found = {locations[i] for _, chosen in _stage_regions(scopes, nodes)
+             for region in chosen for i in region[2] if i in locations}
+    if not found and len(set(locations.values())) == 1:
+        found = set(locations.values())
+    return found.pop() if len(found) == 1 else None
 
 
 def classify_stage(scopes: Iterable[str], sql_plan: str | None = None) -> str:

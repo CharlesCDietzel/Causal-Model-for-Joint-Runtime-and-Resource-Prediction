@@ -91,6 +91,36 @@ def test_build_job_breaks_iteration_cycles(tables):
     assert job.topological
 
 
+def test_build_job_splits_each_scan_by_its_own_table():
+    # A fact table in 4 or 16 files and a one-file dimension table, on 32 cores. The
+    # whole input's split rule matches neither scan's task count.
+    from tscm.collect.store import run_row
+    from tscm.mechanisms import tier1
+
+    runs, rows = [], []
+    for run_id, files in (("small", 4), ("large", 16)):
+        inputs = {"fact": (files * 300e6, files), "dim": (5e6, 1)}
+        cfg = Config(s=files * 300e6 + 5e6, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=4,
+                     c_e=8, file_bytes=300e6, inputs=inputs, shuffle_partitions=64)
+        runs.append(run_row(cfg, run_id, "q", "sql"))
+        for signature, table, start in (("fact", "fact", 0.0), ("dim", "dim", 0.0)):
+            n = tier1.input_tasks(*cfg.scan(table), cfg.N, cfg.partition_bytes)
+            rows.append({"run_id": run_id, "stage_signature": signature, "iteration": 0,
+                         "parent_signatures": [], "stage_type": "shuffle_map",
+                         "reads_cache": False, "submission_time": start, "T_k": 1.0,
+                         "V_shuffle_read": 0.0, "V_sh": 1.0, "V_out": 0.0, "C": 0.0,
+                         "n": float(n), "scan_table": table})
+    runs, stages = pd.DataFrame(runs), pd.DataFrame(rows)
+    assert stages["n"].tolist() == [32.0, 2.0, 38.0, 2.0]
+    job = build_job("q", "sql", runs, stages)
+    kinds = {s.signature: (s.kind, s.input_table) for s in job.stages}
+    assert kinds == {"fact": ("input", "fact"), "dim": ("input", "dim")}
+    # Without tables, the dimension scan's constant 2 tasks looked fixed, and would stay 2
+    # at any scale factor.
+    old = build_job("q", "sql", runs, stages.drop(columns="scan_table"))
+    assert {s.signature: (s.kind, s.input_table) for s in old.stages}["dim"] == ("fixed", None)
+
+
 @pytest.mark.parametrize("name, tolerance", [
     ("a_in", 0.02), ("b_in", 0.02), ("omega1", 0.1), ("theta1", 0.03), ("theta_r", 0.05),
 ])

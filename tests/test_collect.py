@@ -182,6 +182,59 @@ def test_reused_codegen_ids_resolve_to_the_region_whose_inputs_the_stage_read():
     assert signatures.classify_stage(scan_stage) == "shuffle_map"  # no plan: scopes alone
 
 
+def test_scan_stages_name_the_table_whose_files_they_read():
+    # The self-join's two scans read one table; PageRank's edge scans read the graph and
+    # its iterations read caches, which are no table.
+    events = store.read_events(FIXTURES / "join_local_cluster.jsonl")
+    cfg = Config(s=1e7, m=1, machine=DEFAULT_MACHINE, M_e=GiB, e=2, c_e=2, shuffle_partitions=8)
+    _, stages, _ = store.ingest_listener(events, cfg, "r", "join", "sql")
+    assert stages["scan_table"].tolist().count("data") == 2
+    events = store.read_events(FIXTURES / "pagerank_local_cluster.jsonl")
+    cfg = cfg.with_(c_e=4, shuffle_partitions=16)
+    _, stages, _ = store.ingest_listener(events, cfg, "r", "pagerank", "graph")
+    assert set(stages["scan_table"].dropna()) == {"graph"}
+    assert stages.loc[stages["iteration"] == 2, "scan_table"].isna().all()
+
+
+def test_each_scan_maps_to_its_own_table():
+    # Two tables, scanned in two stages, one of them listing several files the way Spark
+    # abbreviates them.
+    plan = "\n".join([
+        "== Physical Plan ==",
+        "* SortMergeJoin Inner (7)",
+        ":- Exchange (3)",
+        ":  +- * Filter (2)",
+        ":     +- Scan parquet  (1)",
+        "+- Exchange (6)",
+        "   +- * Filter (5)",
+        "      +- Scan parquet  (4)",
+        "",
+        "(1) Scan parquet ",
+        "Location: InMemoryFileIndex [file:/d/sf8/store_sales/part-00000.parquet, ... 31 entries]",
+        "(2) Filter [codegen id : 1]",
+        "(3) Exchange",
+        "(4) Scan parquet ",
+        "Location: InMemoryFileIndex [file:/d/sf8/date_dim/part-00000.parquet]",
+        "(5) Filter [codegen id : 2]",
+        "(6) Exchange",
+        "(7) SortMergeJoin [codegen id : 3]",
+        "",
+    ])
+    assert signatures.scan_table(["Exchange", "Scan parquet ", "WholeStageCodegen (1)"],
+                                 plan) == "store_sales"
+    assert signatures.scan_table(["Exchange", "WholeStageCodegen (2)", "Scan parquet "],
+                                 plan) == "date_dim"
+    assert signatures.scan_table(["WholeStageCodegen (3)"], plan) is None  # reads shuffles
+    assert signatures.scan_table(["Scan parquet "]) is None  # no plan
+
+
+def test_runs_keep_their_tables_through_the_store():
+    cfg = config().with_(inputs={"store_sales": (3e8, 20), "date_dim": (2e6, 1)})
+    row = store.run_row(cfg, "r", "j", "f")
+    assert store.config_from_row(row).inputs == cfg.inputs
+    assert store.config_from_row({**row, "inputs": np.nan}).inputs == {}  # older rows
+
+
 def test_ml_uids_do_not_split_signatures():
     names = ["MapPartitionsRDD", "LogisticRegression_4bfde0df7e08: training blocks"]
     other_run = ["MapPartitionsRDD", "LogisticRegression_0153aa1d8d00: training blocks"]

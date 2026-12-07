@@ -32,7 +32,8 @@ def input_tasks(s, file_bytes, N, partition_bytes, open_cost=OPEN_COST):
     stage reads: a scan reading 2 of 34 columns gets as many tasks as one reading all.
     """
     xp = array_namespace(s, file_bytes, N, partition_bytes)
-    files = xp.maximum(xp.ceil(s / file_bytes), 1.0)
+    # The tolerance keeps s / (s / F) from rounding up to F + 1.
+    files = xp.maximum(xp.ceil(s / file_bytes * (1.0 - 1e-9)), 1.0)
     size = s / files
     split = xp.minimum(partition_bytes, xp.maximum(open_cost, (s + files * open_cost) / N))
     full = xp.floor(size / split * (1.0 + 1e-9))

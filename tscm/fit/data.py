@@ -128,9 +128,10 @@ def build_job(
     by_run = runs.set_index("run_id")
     shuffle_partitions = by_run["shuffle_partitions"]
     cfgs = {row["run_id"]: config_from_row(row) for row in runs.to_dict("records")}
-    split_tasks = {run_id: float(tier1.input_tasks(cfg.s, cfg.file_bytes, cfg.N,
-                                                   cfg.partition_bytes))
-                   for run_id, cfg in cfgs.items()}
+
+    def split_tasks(run_id: str, table: str | None) -> float:
+        cfg = cfgs[run_id]
+        return float(tier1.input_tasks(*cfg.scan(table), cfg.N, cfg.partition_bytes))
 
     result = []
     for signature in signatures:
@@ -141,7 +142,10 @@ def build_job(
         iterations = rows.groupby("run_id")["iteration"].max() + 1
         repeated = bool((iterations > 1).any())
 
-        size_tasks = rows["run_id"].map(split_tasks).to_numpy()
+        tables = (rows["scan_table"].dropna() if "scan_table" in rows
+                  else pd.Series(dtype=object))
+        table = str(tables.mode().iloc[0]) if len(tables) else None
+        size_tasks = np.array([split_tasks(run_id, table) for run_id in rows["run_id"]])
         n = rows["n"].to_numpy()
         if (rows["V_shuffle_read"] > 0).all() and np.array_equal(
                 n, rows["run_id"].map(shuffle_partitions).to_numpy()):
@@ -165,6 +169,7 @@ def build_job(
             repeat_param=iteration_param if repeated else None,
             repeat=float(iterations.mean()),
             fixed_tasks=int(n[0]),
+            input_table=table if kind == "input" else None,
         ))
     return Job(job_id, family, tuple(result), features, cached=bool((stages["C"] > 0).any()))
 

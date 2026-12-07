@@ -130,6 +130,8 @@ class Job:
     params: dict = field(default_factory=dict)
     dataset: str = DATASET
     query: str | None = None  # a TPC-DS job's query, whose tables are generated
+    # Run time per unit of input fraction, relative to K-Means' (`Planned.hours_p75`).
+    work: float = 1.0
 
 
 JOBS = {
@@ -144,14 +146,19 @@ JOBS = {
     "aggregate_zipf": Job("aggregate.py", ("--key", "zkey"), "aggregate_zipf", "shuffle_heavy",
                           "zkey"),
     "join": Job("join.py", (), "join", "shuffle_heavy", "key"),
-    # The rest of the v1 jobs (ARCHITECTURE.md, Evaluation plan).
+    # The rest of the v1 jobs (ARCHITECTURE.md, Evaluation plan). Their work factors are
+    # busy task-seconds per input byte on the local cluster, relative to K-Means', times
+    # their full input over the points', rounded up: logistic regression 0.75 per byte;
+    # PageRank 2.1 per byte over 0.8 of the bytes; query 25 at most 0.25 per byte over a
+    # quarter of the bytes. Until a Chameleon run measures them.
     "logreg": Job("logreg.py", (), "logreg", "iterative_ml",
                   params={"max_iter": 10, "classes": 10}),
     "pagerank": Job("pagerank.py", (), "pagerank", "shuffle_heavy", "src",
-                    params={"iterations": 10}, dataset="rmat"),
+                    params={"iterations": 10}, dataset="rmat", work=2.0),
     "tpcds_q25": Job("tpcds.py", ("--query", "q25"), "tpcds_q25", "shuffle_heavy",
-                     dataset="tpcds", query="q25"),
+                     dataset="tpcds", query="q25", work=0.25),
 }
+V1_JOBS = ("kmeans", "logreg", "tpcds_q25", "pagerank", "sort")
 LEASE2_JOBS = ("kmeans", "kmeans_disk", "sort", "aggregate", "aggregate_zipf", "join")
 SCALE_JOBS = ("kmeans", "sort", "aggregate", "join")
 
@@ -180,6 +187,7 @@ class Planned:
     W: float | None = None
     C: float | None = None
     clamped: bool = False
+    hours: float | None = None  # planned run time, when known better than `hours_p75`'s rule
 
     def __post_init__(self) -> None:
         if self.dataset is None:
@@ -211,9 +219,12 @@ class Planned:
     @property
     def hours_p75(self) -> float:
         # From the first lease's generous runs: about 35 s plus 15 min per unit of input
-        # fraction per machine (kmeans 2% on one machine: 49 s; 8%: 67 s; sort less).
-        # Shrunk runs may recompute or spill, so allow three times as long.
-        hours = 0.01 + 0.25 * self.fraction / self.m
+        # fraction per machine (kmeans 2% on one machine: 49 s; 8%: 67 s; sort less),
+        # scaled by the job's work factor. Shrunk runs may recompute or spill, so allow
+        # three times as long.
+        if self.hours is not None:
+            return self.hours
+        hours = 0.01 + 0.25 * JOBS[self.job].work * self.fraction / self.m
         return hours * (3.0 if self.rho else 1.0)
 
 
@@ -259,23 +270,27 @@ def as_sizes(value: dict | float | None) -> dict:
     return {name: {"file_bytes": float(value)} for name in (DATASET, "rg256")}
 
 
-def input_size(p: Planned, sizes: dict) -> tuple[float, float]:
-    """(s, file_bytes): the bytes on disk p reads, and the size of its largest input file.
+def input_size(p: Planned, sizes: dict) -> tuple[float, float, dict]:
+    """(s, file_bytes, inputs): the bytes on disk p reads, its input files' size, and its
+    tables.
 
     Spark splits input by bytes on disk, so s and the task-count rule need the files'
-    measured size. A TPC-DS run reads several tables, so its file size is its largest
-    part's (store_sales'): the task-count rule fits its biggest scan.
+    measured size. A TPC-DS run reads several tables, each scan splitting its own files,
+    so ``inputs`` gives each table's bytes and file count (Config.inputs), and file_bytes
+    is the largest part's. Before a lease measures them, a scale factor is
+    TPCDS_SCALE_BYTES with no tables, and every scan falls back to the whole input.
     """
     data = DATASETS[p.dataset]
     measured = sizes.get(p.dataset, {})
     if data.kind == SCALES:
         at = measured.get("scales", {}).get(str(p.files), {}).get(JOBS[p.job].query)
         if at:
-            return float(at["bytes"]), float(at["largest"])
+            inputs = {t: (float(b), int(f)) for t, (b, f) in at.get("tables", {}).items()}
+            return float(at["bytes"]), float(at["largest"]), inputs
         s = p.files * data.unit_bytes
-        return s, s / 2  # store_sales is about half of query 25's bytes
+        return s, s / 2, {}  # store_sales is about half of query 25's bytes
     file_bytes = float(measured.get("file_bytes", data.unit_bytes))
-    return p.files * file_bytes, file_bytes
+    return p.files * file_bytes, file_bytes, {}
 
 
 def config(p: Planned, machine: Machine, generous: int, skew: dict,
@@ -287,8 +302,8 @@ def config(p: Planned, machine: Machine, generous: int, skew: dict,
     job = JOBS[p.job]
     extra = {"f_spark": p.f_spark} if p.f_spark else {}
     d = {"skew": skew[job.key]} if job.key and job.key in skew else {}
-    s, file_bytes = input_size(p, as_sizes(sizes))
-    return Config(s=s, file_bytes=file_bytes, m=p.m, machine=machine,
+    s, file_bytes, inputs = input_size(p, as_sizes(sizes))
+    return Config(s=s, file_bytes=file_bytes, inputs=inputs, m=p.m, machine=machine,
                   M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
                   shuffle_partitions=SHUFFLE_PARTITIONS, **extra)
 
@@ -384,15 +399,16 @@ def set_memory(p: Planned, out: Path, machine: Machine, generous: int, skew: dic
                          f"{MIN_TASK_PAGES} pages, where sorters fail instead of spilling")
 
 
-def batch_plan(wave: list[Planned]) -> BatchPlan:
-    requests = [RunRequest(p.run_id, JOBS[p.job].job_id, p.m, p.hours_p75, NODE_TYPE,
+def batch_plan(wave: list[Planned], nodes: int = NODES, scale: float = 1.0) -> BatchPlan:
+    """The wave packed onto ``nodes`` nodes, each run taking ``scale`` times its p75."""
+    requests = [RunRequest(p.run_id, JOBS[p.job].job_id, p.m, p.hours_p75 * scale, NODE_TYPE,
                            phase=p.phase, evaluation=p.evaluation) for p in wave]
-    return BatchPlan(NODE_TYPE, NODES, chameleon.CPU_RATE, pack(requests, NODES))
+    return BatchPlan(NODE_TYPE, nodes, chameleon.CPU_RATE, pack(requests, nodes))
 
 
 def run_wave(cluster, wave: list[Planned], out: Path,
              generous: int) -> list[chameleon.RunRecord]:
-    plan = batch_plan(wave)
+    plan = batch_plan(wave, len(cluster.hosts))
     by_id = {p.run_id: p for p in wave}
     worker_mib = worker_memory_mib(wave, generous)
 
@@ -479,7 +495,8 @@ def measure_inputs(needs: dict[str, list[int]], queries: dict[str, list[str]],
     """The skew of each key column and the input sizes the runs table needs.
 
     PARTS: the first part's size and its key columns' skew. SCALES: per scale factor and
-    query, the bytes of the query's tables and their largest part.
+    query, the bytes of the query's tables, their largest part, and each table's bytes and
+    part count.
     """
     import sys  # jobs/ is not a package
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jobs"))
@@ -501,9 +518,12 @@ def measure_inputs(needs: dict[str, list[int]], queries: dict[str, list[str]],
             dataset = tpcds_data.dataset(path, scale)
             scales[str(scale)] = {}
             for query in queries.get(name, []):
-                bytes_ = [part.stat().st_size for table in tpcds_data.query_tables(query)
-                          for part in tpcds_data.parts(dataset, table)]
-                scales[str(scale)][query] = {"bytes": sum(bytes_), "largest": max(bytes_)}
+                tables = {table: [part.stat().st_size for part in tpcds_data.parts(dataset, table)]
+                          for table in tpcds_data.query_tables(query)}
+                bytes_ = [size for parts in tables.values() for size in parts]
+                scales[str(scale)][query] = {
+                    "bytes": sum(bytes_), "largest": max(bytes_),
+                    "tables": {t: [sum(parts), len(parts)] for t, parts in tables.items()}}
         sizes[name] = {"scales": scales}
     return {"skew": skew, "inputs": sizes}
 
@@ -515,29 +535,79 @@ def measure_command(needs: dict[str, list[int]], queries: dict[str, list[str]]) 
             f"--queries {shlex.quote(json.dumps(queries))}")
 
 
-def prepare_data(cluster, planned: list[Planned]) -> dict:
-    """Generate the data ``planned`` reads on every node; return what `measure_inputs` finds."""
+def merge_needs(*needs: dict[str, list[int]]) -> dict[str, list[int]]:
+    """Needs of several plans together (`data_needs`)."""
+    units: dict[str, set[int]] = {}
+    for need in needs:
+        for name, found in need.items():
+            units.setdefault(name, set()).update(found)
+    return {name: sorted(found) if DATASETS[name].kind == SCALES else [max(found)]
+            for name, found in units.items()}
+
+
+def new_bytes(needs: dict[str, list[int]], present: dict[str, list[int]]) -> float:
+    """Bytes ``needs`` adds on each node to the data ``present`` (`disk_needed`)."""
+    return disk_needed(merge_needs(needs, present)) - disk_needed(present)
+
+
+def merge_inputs(old: dict, new: dict) -> dict:
+    """`measure_inputs` results of two waves together; the newer wins where both measured."""
+    skew = {**old.get("skew", {}), **new.get("skew", {})}
+    inputs = {name: dict(sizes) for name, sizes in old.get("inputs", {}).items()}
+    for name, sizes in new.get("inputs", {}).items():
+        merged = {**inputs.get(name, {}), **sizes}
+        if "scales" in sizes:
+            merged["scales"] = {**inputs.get(name, {}).get("scales", {}), **sizes["scales"]}
+        inputs[name] = merged
+    return {"skew": skew, "inputs": inputs}
+
+
+def free_disk(cluster) -> float:
+    """Bytes free in the home directory of the fullest node."""
+    return min(float(r.stdout) for r in cluster.run_all("df --output=avail -B1 $HOME | tail -1"))
+
+
+def prepare_data(cluster, planned: list[Planned],
+                 present: dict[str, list[int]] | None = None) -> dict:
+    """Generate the data ``planned`` reads on every node; return what `measure_inputs` finds.
+
+    ``present`` is what earlier waves generated: generators skip existing parts, so only
+    the rest needs room.
+    """
     needs, queries = data_needs(planned), data_queries(planned)
-    need = disk_needed(needs)
-    for result in cluster.run_all("df --output=avail -B1 $HOME | tail -1"):
-        if int(result.stdout) < need:
-            raise RuntimeError(f"only {int(result.stdout) / GiB:.0f} GiB free, "
-                               f"need {need / GiB:.0f}")
+    need, free = new_bytes(needs, present or {}), free_disk(cluster)
+    if free < need:
+        raise RuntimeError(f"only {free / GiB:.0f} GiB free, need {need / GiB:.0f}")
     for command in data_commands(needs, queries):
         cluster.run_all(f"cd ~/tscm && {command}")
     return json.loads(cluster.run(cluster.head, measure_command(needs, queries)).stdout)
 
 
-def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
-        hours: float = LEASE_HOURS, gate=None) -> None:
-    """Lease, prepare, run ``plan()``'s waves in order, release.
+@dataclass
+class Progress:
+    """What a lease has done so far, for waves planned from earlier ones (`run`)."""
 
-    ``gate(out, wave_records)``, if given, runs after each wave and returns a reason to
-    stop the remaining waves, or None to go on.
+    out: Path
+    records: list
+    free_bytes: float  # on the fullest node, before this wave's data
+    present: dict[str, list[int]]  # data generated so far (`data_needs`)
+    inputs: dict  # `measure_inputs` so far
+    hours_left: float  # until the lease ends
+
+
+def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
+        hours: float = LEASE_HOURS, gate=None, nodes: int = NODES) -> None:
+    """Lease ``nodes`` nodes, run ``plan()``'s waves in order, release.
+
+    A wave is a list of runs, or a function of the lease's `Progress` returning one, for
+    runs planned from earlier waves' results. Each wave's data is generated just before
+    it, so a lease stopped early never writes the larger inputs. ``gate(out,
+    wave_records)``, if given, runs after each wave and returns a reason to stop the
+    remaining waves, or None to go on.
     """
     started = time.time()
     cluster = chameleon.provision(
-        name, NODE_TYPE, NODES, hours, key_name=args.key_name,
+        name, NODE_TYPE, nodes, hours, key_name=args.key_name,
         key_file=str(Path(args.key_file).expanduser()), floating_ip=args.floating_ip,
         rate=chameleon.CPU_RATE)
     out = results / cluster.lease_id
@@ -548,7 +618,7 @@ def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
     extra = {"lease_id": cluster.lease_id, "node_type": NODE_TYPE, "hosts": cluster.hosts,
              "e": E, "c_e": C_E, "total_files": TOTAL_FILES, "part_bytes": PART_BYTES,
              "row_group_rows": ROW_GROUP_ROWS, "page_size": PAGE_SIZE,
-             "shuffle_partitions": SHUFFLE_PARTITIONS, "skipped": []}
+             "shuffle_partitions": SHUFFLE_PARTITIONS, "skipped": [], "data_minutes": []}
     try:
         chameleon.prepare_nodes(cluster, ".", gpu=False, spark=True)
         print(f"prepared after {(time.time() - started) / 60:.0f} min", flush=True)
@@ -564,15 +634,27 @@ def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
         generous = extra["generous_mib"] = generous_mib(machine)
         if generous < 4 * 1024:
             raise RuntimeError(f"{machine.memory / GiB:.0f} GiB per node is too little")
-        measured_inputs = prepare_data(cluster, [p for wave in plan() for p in wave])
-        skew = extra["skew"] = measured_inputs["skew"]
-        sizes = extra["inputs"] = measured_inputs["inputs"]
-        # Leases 1-3 recorded the points' file size alone; ingest still reads it from here.
-        extra["file_bytes"] = sizes.get(DATASET, {}).get("file_bytes")
-        print(f"data ready after {(time.time() - started) / 60:.0f} min; skew {skew}",
-              flush=True)
+        extra["disk_free_bytes"] = free_disk(cluster)
+        present: dict[str, list[int]] = {}
+        measured_inputs: dict = {}
         measured: dict = {}
         for number, wave in enumerate(plan(), 1):
+            if callable(wave):
+                end = cluster.deadline or started + hours * 3600.0
+                wave = wave(Progress(out, records, free_disk(cluster), present,
+                                     measured_inputs, (end - time.time()) / 3600.0))
+            if not wave:
+                continue
+            ready = time.time()
+            measured_inputs = merge_inputs(measured_inputs, prepare_data(cluster, wave, present))
+            present = merge_needs(present, data_needs(wave))
+            extra["data_minutes"].append((time.time() - ready) / 60)
+            skew = extra["skew"] = measured_inputs["skew"]
+            sizes = extra["inputs"] = measured_inputs["inputs"]
+            # Leases 1-3 recorded the points' file size alone; ingest still reads it here.
+            extra["file_bytes"] = sizes.get(DATASET, {}).get("file_bytes")
+            print(f"wave {number} data ready after {(time.time() - started) / 60:.0f} min "
+                  f"({extra['data_minutes'][-1]:.1f} min); skew {skew}", flush=True)
             for p in [p for p in wave if p.rho is not None]:
                 try:
                     set_memory(p, out, machine, generous, skew, measured, sizes)
@@ -599,6 +681,25 @@ def run(args, plan=waves, name: str = "tscm-memregime", results: Path = RESULTS,
         save(out, planned, records, extra)
         print(f"released after {(time.time() - started) / 60:.0f} min, {su:.2f} SU; "
               f"results in {out}", flush=True)
+
+
+def spread(out: Path, record, machines: int) -> str | None:
+    """Why ``record``'s run did not use ``machines`` machines, or None if it did.
+
+    It must have succeeded, run tasks on every host, and read shuffle data remotely.
+    Until spark.driver.host was set, runs planned on two machines ran on one.
+    """
+    if not record.ok:
+        return f"{record.run_id} failed (rc={record.returncode}) {record.note}"
+    hosts = task_hosts(out / record.run_id)
+    if len(hosts) < machines:
+        return f"{record.run_id}: tasks ran on {len(hosts)} host(s): {sorted(hosts)}"
+    remote = sum(t["shuffle_remote_bytes"] for t in _task_events(out / record.run_id))
+    if remote <= 0:
+        return f"{record.run_id}: no shuffle bytes were read from another machine"
+    print(f"{record.run_id}: tasks on {len(hosts)} hosts, {remote / GiB:.2f} GiB read "
+          "remotely", flush=True)
+    return None
 
 
 # Analysis.
@@ -641,7 +742,7 @@ def live_heap_mib(run_dir: Path) -> list[float]:
 
 
 _PLANNED_FIELDS = ("job", "fraction", "m", "rho", "shrink", "heap_mib", "evaluation",
-                   "dataset", "M_e_mib", "f_spark", "W", "C", "clamped")
+                   "dataset", "M_e_mib", "f_spark", "W", "C", "clamped", "hours")
 # The first lease's manifest predates these fields.
 _FIRST_LEASE = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None, "heap_mib": None,
                 "evaluation": False}

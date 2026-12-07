@@ -157,6 +157,8 @@ b_{\text{split}} = \min\!\left(B_{\text{part}},\ \max\!\left(o,\ \frac{s + F o}{
 
 where B_part is spark.sql.files.maxPartitionBytes (128 MiB) and o the open cost per file (4 MiB). Each file is cut into whole splits plus a remainder r. Remainders are packed together, each counted with o, while a partition stays under one split. So n_k = F ⌊s_file / b_split⌋ + ⌈F / q⌉ with q = 1 + ⌊(b_split − r)/(r + o)⌋ (the second term only when r > 0). Small inputs therefore get about one task per core. The first design used n_k = ⌈V_k^in / partition size⌉, which Chameleon refuted: Spark ran 32 scan tasks at 2% of s_target on 32 cores, where that rule gave 5, and only 1 or 2 for an aggregation reading 2 of 34 columns. The split rule reproduces every scan task count measured there (32 tasks up to 8 files of 332 MiB, then 3 per file).
 
+Spark applies the rule to each scan separately, over that scan's files. A job reading several tables (TPC-DS) therefore records each table's bytes on disk and file count in its configuration, and each input stage is matched to the table it scans: the directory of the files in its scan's Location, found through the codegen region the scan feeds. A stage that scans no table, or several, and every scan of a job that records no tables, splits the whole input (s in files of s_file). With one s for all of query 25's tables, the scans of its dimension tables looked like fixed task counts, and 5 of 66 stage executions at SF 1–4 were mispredicted; per table, all 88 at SF 1–5 match, including store_sales and store_returns in 20 pieces at SF 5.
+
 ### Tier 2: memory and resource state
 
 Working set per task grows with partition size, inflated by deserialization and skew:
@@ -522,8 +524,8 @@ M_base needs a measurement the listener does not make yet. Heap metrics at gener
 
 **Storage.** Two Parquet tables:
 
-- runs: run_id, job_id, all Tier 0 fields, d features, start and end time, cluster load indicator, lease id, node partition, sharing mode, co-runner run ids and their measured shuffle and disk rates, attributed node-seconds, source (profiling, historical, or evaluation: a held-out run, stored for scoring but never used for fitting or form selection). Tier 0 includes the input file size s_file, which the task-count rule needs; experiments read it from the files with stat.
-- stages: run_id, stage_signature, iteration, parent signatures, and every per-stage metric above.
+- runs: run_id, job_id, all Tier 0 fields, d features, start and end time, cluster load indicator, lease id, node partition, sharing mode, co-runner run ids and their measured shuffle and disk rates, attributed node-seconds, source (profiling, historical, or evaluation: a held-out run, stored for scoring but never used for fitting or form selection). Tier 0 includes the input file size s_file, which the task-count rule needs, and for jobs reading several tables each table's bytes and file count; experiments read them from the files with stat.
+- stages: run_id, stage_signature, iteration, parent signatures, the table a scan stage reads, and every per-stage metric above.
 
 ## Fitting procedure
 
@@ -966,6 +968,14 @@ Profiling is under a tenth of the cost; ground truth for the test splits is the 
 | 6 (gated) | 25 more TPC-DS queries on data already staged: profiling for all, one full-size run for 10 | 225 |
 | | Contingency for underestimated durations | 235 |
 | | **Total** | **1,250** |
+
+**The smoke batch** (`experiments/smoke.py`, one 8-node lease, about 1.2 hours and 10 SU estimated, 24 SU cap):
+
+1. A gate: Sort at 8% on all 8 machines. The lease is released unless tasks ran on all 8 hosts and read shuffle data remotely.
+2. The five jobs at 8% and 25% of the provisional s_target on 8 machines, and the three new jobs at 2% and 8% on one machine.
+3. Each job at 100% on 8 machines, if the line through its two 8-machine times predicts at most 40 minutes, its data fits on the disk left, and the time fits in the lease.
+
+Each wave's data is generated just before it, so a failed gate writes no large input. The sizing analysis fits T = a + b f per job on 8 machines and reports the s_target at 30 minutes beside the bound from one node's free disk. Leases 2 and 3 suggest the disk binds first: K-Means at 16% took 66 s on 2 machines, which puts a 30-minute run at about 6 times the provisional s_target on 2 machines and more on 8, while each node holds a copy of every input (decision 5). If so, the choices are a smaller target time, more work per byte (iterations), or shared storage.
 
 **Leases.**
 
