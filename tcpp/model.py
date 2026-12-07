@@ -323,6 +323,8 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         form_spill=ParamSpec((), "real", 1.0, 0.0),
         theta_drv=ParamSpec((), "nonneg", 30.0, 0.0),
         M_base=ParamSpec((), "nonneg", 2 * GiB, 512 * MiB),
+        # Garbage the JVM holds at the peak: the observed peak's excess over the live heap.
+        M_garbage=ParamSpec((), "nonneg", 4 * GiB, 0.0),
         a_c=ParamSpec((), "real", 8.0, log_bytes, loc=log_bytes),
         b_c=ParamSpec((), "nonneg", 1.5, 1.0),
         phi_c=ParamSpec((Z,), "real", 1.0, 0.0),

@@ -208,6 +208,8 @@ class FitData:
     t_v_sh: np.ndarray = field(default_factory=lambda: np.empty(0))
     t_spill: np.ndarray = field(default_factory=lambda: np.empty(0))
     t_first: np.ndarray = field(default_factory=lambda: np.empty(0))  # 1 in the first wave
+    # Per run, M_base as the listener's plugin measured it; NaN where it did not run.
+    M_base_measured: np.ndarray = field(default_factory=lambda: np.empty(0))
 
     @property
     def n_runs(self) -> int:
@@ -260,6 +262,8 @@ def build_fit_data(
         weight=weight,
         T=runs["T"].to_numpy(dtype=float),
         M_peak=runs["M_peak"].to_numpy(dtype=float),
+        M_base_measured=(runs["M_base"].to_numpy(dtype=float) if "M_base" in runs
+                         else np.full(len(runs), np.nan)),
         r=r,
         k=k,
         V_in=stages["V_in"].to_numpy(dtype=float),

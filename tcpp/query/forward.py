@@ -98,7 +98,7 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
         "T": T,
         "T_k": T_k,
         "busy": busy,
-        "M_peak": tier3.peak_memory(th["M_base"], x["U_e"], x["c_e"], W, C),
+        "M_peak": tier3.peak_memory(th["M_base"], x["U_e"], x["c_e"], W, C, th["M_garbage"]),
         "M_req_zero_spill": tier3.zero_spill_memory(x["c_e"], W, C, x["f_spark"]),
         "S_total": jnp.sum(S * x["repeats"]),
         "u": jnp.sum(u_k * weighted) / jnp.sum(weighted),

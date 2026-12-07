@@ -164,10 +164,14 @@ def cpu_utilization(terms, T, n, N):
     return xp.clip(occupancy * busy / T, 0.0, 1.0)
 
 
-def peak_memory(M_base, U_e, c_e, W, C):
-    """M_peak = M_base + min(U_e, max_k c_e W_k + C)."""
+def peak_memory(M_base, U_e, c_e, W, C, M_garbage=0.0):
+    """M_peak = M_base + M_garbage + min(U_e, max_k c_e W_k + C).
+
+    M_base is the live memory outside Spark's pools; M_garbage what the JVM has not yet
+    collected at the peak, which heap and RSS metrics count too.
+    """
     xp = array_namespace(M_base, W)
-    return M_base + xp.minimum(U_e, xp.max(c_e * W, axis=-1) + C)
+    return M_base + M_garbage + xp.minimum(U_e, xp.max(c_e * W, axis=-1) + C)
 
 
 def zero_spill_memory(c_e, W, C, f_spark):

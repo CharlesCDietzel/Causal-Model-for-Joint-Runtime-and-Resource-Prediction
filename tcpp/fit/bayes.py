@@ -226,7 +226,7 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     observed_peak = data.M_peak > 0
     if observed_peak.any():
         largest = jax.ops.segment_max(x["c_e"][r] * W, jnp.asarray(r), num_segments=data.n_runs)
-        peak = th["M_base"] + jnp.minimum(x["U_e"], largest + C)
+        peak = th["M_base"] + th["M_garbage"] + jnp.minimum(x["U_e"], largest + C)
         _gaussian_log("M_peak", np.log(data.M_peak[observed_peak]),
                       jnp.log(peak[observed_peak]), th["sigma_job"], data.weight[observed_peak])
 

@@ -640,16 +640,38 @@ def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, s
 
 
 def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
-    th = fit.params
+    """M_base from the plugin's measurements, and M_garbage from the observed peaks.
+
+    Where the listener's plugin ran, M_base is the median of its runs' measurements (the
+    heap left after full collections, outside Spark's pools) and is pinned: the joint and
+    Bayesian fits keep it. M_garbage is then the rest of the observed peak, the garbage
+    heap and RSS metrics count at generous memory. Without measurements the two cannot be
+    told apart, so M_base takes the whole excess, as before December 2026, and M_garbage
+    is pinned at zero.
+    """
+    th, pinned = fit.params, fit.pinned
+    measured = data.M_base_measured[np.isfinite(data.M_base_measured)] \
+        if data.M_base_measured.size else np.empty(0)
+    if measured.size:
+        th["M_base"] = np.array(float(np.median(measured)))
+        pinned["M_base"] = np.array(True)
     observed = data.M_peak > 0
     if not observed.any():
+        th["M_garbage"] = np.array(0.0)
+        pinned["M_garbage"] = np.array(True)
         return
     W = working_set_rows(data, th)
     largest = np.zeros(data.n_runs)
     np.maximum.at(largest, data.r, W * data.x["c_e"][data.r])
     C = cached_per_executor(data, th)
     heap = np.minimum(data.x["U_e"], largest + C)
-    th["M_base"] = np.array(max(float(np.median((data.M_peak - heap)[observed])), 0.0))
+    excess = max(float(np.median((data.M_peak - heap)[observed])), 0.0)
+    if measured.size:
+        th["M_garbage"] = np.array(max(excess - float(th["M_base"]), 0.0))
+    else:
+        th["M_base"] = np.array(excess)
+        th["M_garbage"] = np.array(0.0)
+        pinned["M_garbage"] = np.array(True)
 
 
 def _fit_noise(data: FitData, fit: ModularFit) -> None:

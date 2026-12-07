@@ -135,6 +135,27 @@ def test_shared_gc_and_noise_terms_are_recovered(fit, truth):
     assert fit.params["M_base"] == pytest.approx(truth["M_base"], rel=0.05)
 
 
+def test_a_measured_base_separates_the_live_heap_from_garbage(job, truth):
+    from conftest import profiling_configs
+
+    from tcpp.model import MiB
+
+    garbage = {**truth, "M_base": np.array(300.0 * MiB), "M_garbage": np.array(3.0 * GiB)}
+    runs, stages, tasks = simulate_runs(job, garbage, profiling_configs(), seed=2)
+    # The plugin's measurement varies a little between runs.
+    spread = np.random.default_rng(0).uniform(0.9, 1.1, len(runs))
+    measured = runs.assign(M_base=300.0 * MiB * spread)
+    fit = modular.fit_modular(build_fit_data(job, measured, stages, tasks))
+    assert fit.params["M_base"] == pytest.approx(300.0 * MiB, rel=0.05)
+    assert fit.params["M_garbage"] == pytest.approx(3.0 * GiB, rel=0.05)
+    assert fit.pinned["M_base"] and not fit.pinned["M_garbage"]
+    # Without the plugin the two cannot be told apart: M_base takes the whole excess.
+    blind = modular.fit_modular(build_fit_data(job, runs, stages, tasks))
+    assert blind.params["M_base"] == pytest.approx(300.0 * MiB + 3.0 * GiB, rel=0.05)
+    assert blind.params["M_garbage"] == 0.0 and blind.pinned["M_garbage"]
+    assert not blind.pinned["M_base"]
+
+
 def test_censoring_keeps_the_working_set_unbiased(job, truth):
     # Under heavy spill every task reads as capped; ignoring that underestimates omega_1.
     base = dict(machine=DEFAULT_MACHINE, c_e=4, e=2, p={"k": 8, "max_iter": 2}, d={"skew": 0.1})
