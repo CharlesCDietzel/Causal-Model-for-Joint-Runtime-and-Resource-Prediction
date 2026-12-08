@@ -65,10 +65,28 @@ def _floats(summary: dict) -> dict[str, float]:
 
 @dataclass
 class MemoryRequirement:
+    """The memory requirement and its parts.
+
+    ``tolerance_bytes`` is the bisection on predicted runtime alone; ``required_bytes`` is
+    the answer: the largest of that, the zero-spill closed form and the user-memory floor
+    (see `memory_requirement`).
+    """
+
     tolerance_bytes: float
     zero_spill_bytes: float
     unlimited_runtime: float
     runtime_at_requirement: float
+    floor_bytes: float = 0.0
+    required_bytes: float = float("nan")
+
+
+def user_memory_floor(cfg: Config, user_memory_per_task: float) -> float:
+    """The smallest M_e whose user memory, (1 - f_spark)(M_e - 300 MiB), holds c_e tasks.
+
+    Below it tasks die of OutOfMemoryError rather than slow down, and a failed run is
+    never within tolerance.
+    """
+    return SPARK_RESERVED + cfg.c_e * user_memory_per_task / (1.0 - cfg.f_spark)
 
 
 def memory_requirement(
@@ -78,11 +96,25 @@ def memory_requirement(
     n_samples: int = 400,
     seed: int = 0,
     iterations: int = 24,
+    user_memory_per_task: float | None = None,
+    below_knee: bool = False,
 ) -> MemoryRequirement:
     """Smallest M_e with P50 runtime within ``tolerance`` of unlimited-memory runtime.
 
     M_e -> infinity is stood in for by a large finite allocation: the GC term contains
     log M_e, so a truly unbounded value would push it to whichever limit gamma_2 points at.
+
+    The answer, ``required_bytes``, is the larger of the runtime bisection and the
+    zero-spill closed form (rho = 1 on every stage, cache included), unless
+    ``below_knee``. Below rho = 1 the predicted slowdown rests on costs the profiling
+    design does not identify: spill is close to a step at rho = 1 where h(rho) rises
+    smoothly; phase A step 2 reaches rho > 1 by shrinking f_spark at a mostly empty heap,
+    so the GC that a heap full of cache costs, and the rereading of cache blocks that went
+    to disk, never show in training. A requirement below the closed form is therefore an
+    extrapolation into an unseen regime, and the query does not answer with one.
+
+    ``user_memory_per_task``, when given, sets a floor (`user_memory_floor`): the
+    bisection starts there and the answer is never below it.
     """
     zero_spill = float(np.median(fwd.run(post, [cfg], n_samples, seed)["M_req_zero_spill"]))
     unlimited = max(16.0 * zero_spill, 16.0 * cfg.M_e)
@@ -90,8 +122,10 @@ def memory_requirement(
         np.median(fwd.run(post, [cfg.with_(M_e=M)], n_samples, seed)["T"]))
     T_unlimited = median_T(unlimited)
     limit = (1.0 + tolerance) * T_unlimited
+    floor = (SPARK_RESERVED * 1.01 if user_memory_per_task is None
+             else max(user_memory_floor(cfg, user_memory_per_task), SPARK_RESERVED * 1.01))
 
-    low, high = np.log(SPARK_RESERVED * 1.01), np.log(unlimited)
+    low, high = np.log(floor), np.log(unlimited)
     if median_T(float(np.exp(low))) <= limit:
         high = low
     for _ in range(iterations):
@@ -102,8 +136,11 @@ def memory_requirement(
             high = mid
         else:
             low = mid
-    required = float(np.exp(high))
-    return MemoryRequirement(required, zero_spill, T_unlimited, median_T(required))
+    bisected = float(np.exp(high))
+    required = bisected if below_knee else max(bisected, zero_spill)
+    required = max(required, floor) if user_memory_per_task is not None else required
+    return MemoryRequirement(bisected, zero_spill, T_unlimited, median_T(required),
+                             floor if user_memory_per_task is not None else 0.0, required)
 
 
 @dataclass

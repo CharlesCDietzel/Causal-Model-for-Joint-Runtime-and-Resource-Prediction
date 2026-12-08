@@ -93,6 +93,19 @@ def test_memory_requirement_is_near_the_runtime_knee(post):
     assert np.median(below) > 1.05 * answer.unlimited_runtime
 
 
+def test_memory_requirement_answer_is_bounded_by_closed_form_and_floor(post):
+    cfg = config()
+    answer = queries.memory_requirement(post, cfg, n_samples=50)
+    assert answer.required_bytes == max(answer.tolerance_bytes, answer.zero_spill_bytes)
+    raw = queries.memory_requirement(post, cfg, n_samples=50, below_knee=True)
+    assert raw.required_bytes == raw.tolerance_bytes
+    floor = queries.user_memory_floor(cfg, 64 * GiB)
+    floored = queries.memory_requirement(post, cfg, n_samples=50,
+                                         user_memory_per_task=64 * GiB)
+    assert floored.floor_bytes == pytest.approx(floor)
+    assert floored.required_bytes >= floor and floored.tolerance_bytes >= floor * 0.999
+
+
 def test_cheapest_configuration_meets_the_deadline(post):
     cheap = Machine("cheap", 48, 192 * GiB, 500 * MiB, 1.2 * GiB, rate=1.0)
     pricey = Machine("pricey", 48, 192 * GiB, 500 * MiB, 1.2 * GiB, rate=3.0)

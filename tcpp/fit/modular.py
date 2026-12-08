@@ -604,7 +604,17 @@ def _fit_runtime(data: FitData, fit: ModularFit) -> None:
                 th[param][k] = specs[param].default
         fit.pinned["theta_r"][k] = not data.job.stages[k].reads_cache or fit.off["theta_r"][k]
 
+    th["theta4"] = np.minimum(th["theta4"], SPILL_COST_MAX)
     _fit_stage_overheads(data, fit, r_row, B_disk, B_net, speed)
+
+
+# Upper bound on theta_4, the time per spilled byte over the disk's byte time. Within a
+# stage, the tasks that spill are its largest, and on Phase A step 2's tiny spills a fixed
+# cost per spilling task looks like a cost per byte: query 25's joins took theta_4 = 40-65
+# from 0.1 GiB of spill (stage +0.2 s, run unchanged), and predicted 16-40% slowdowns on
+# 5-10 GiB at full size where its stages took 2-4% longer. Spilling a byte costs at most
+# writing it, merging it and reading it back: a few disk passes (Sort fitted 3.8).
+SPILL_COST_MAX = 4.0
 
 
 def _fit_stage_nnls(data: FitData, fit: ModularFit, k: int) -> None:

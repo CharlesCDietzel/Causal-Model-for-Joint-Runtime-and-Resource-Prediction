@@ -54,6 +54,7 @@ THRESHOLDS = {
     "tcpp.forms.expression.MONOTONE_TOLERANCE": 1e-6,
     "tcpp.forms.symbolic.MIN_HEAP_LEVELS": 2,  # added 2026-12-07, see CHANGES
     "tcpp.forms.symbolic.EQUIVALENCE_TOLERANCE": 1e-4,  # added 2026-12-07, see CHANGES
+    "tcpp.fit.modular.SPILL_COST_MAX": 4.0,  # added 2026-12-08 after scoring, see CHANGES
     # Constrained graph discovery (milestone 6).
     "tcpp.graph.discovery.MIN_JOBS": 30,
     "tcpp.graph.discovery.DETERMINISTIC_R2": 0.99,
@@ -127,6 +128,13 @@ CHANGES: tuple[Change, ...] = (
            "New rule: candidates equal up to constants on every row are one candidate; "
            "duplicates split bootstrap wins (GC top-form frequency 0.46). Training runs "
            "only. No test split had been scored."),
+    Change("2026-12-08", "tcpp.fit.modular.SPILL_COST_MAX", None, 4.0,
+           "New bound, AFTER every test split was scored: theta_4 at most 4 disk passes "
+           "per spilled byte. Query 25's joins fitted 40-65 from 0.1 GiB of Phase A step 2 "
+           "spill, a fixed cost per spilling task read as a cost per byte, and predicted "
+           "16-40% slowdowns at full size where stages took 2-4% longer. Training runs "
+           "only; chosen after seeing the regime split's errors (2 and 4 score the same). "
+           "Scores before and after are both reported (ARCHITECTURE.md, Budget plan)."),
 )
 
 

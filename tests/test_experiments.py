@@ -519,6 +519,21 @@ def test_sweep_truth_reads_the_bracket(tmp_path):
     assert not truth["censored"].iloc[0]
 
 
+def test_anchor_carries_the_nearest_calm_residual():
+    import math
+    model = es.Tcpp.__new__(es.Tcpp)
+    model.anchors = pd.DataFrame({"job_id": ["sort"] * 3 + ["kmeans"], "m": [8, 8, 4, 8],
+                                  "s": [25.0, 100.0, 100.0, 100.0], "p_k": [1.0] * 4,
+                                  "log_residual": [math.log(v) for v in (1.2, 1.1, 0.5, 2.0)]})
+    query = {"job_id": "sort", "m": 8, "s": 60.0, "p_k": 1.0}
+    # Same job and machines, closest in log s: 100 (log 1.67 away) over 25 (log 2.4).
+    assert model.anchor_factor(query) == pytest.approx(1.1)
+    assert model.anchor_factor({**query, "m": 2}) == 1.0  # no calm run to anchor on
+    assert model.anchor_factor({**query, "p_k": 2.0}) == 1.0  # other job parameters
+    model.anchors = None
+    assert model.anchor_factor(query) == 1.0
+
+
 # External data for the baselines (experiments/external.py).
 
 import hashlib  # noqa: E402

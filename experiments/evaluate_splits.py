@@ -45,6 +45,7 @@ import numpy as np
 import pandas as pd
 
 from tcpp.collect import store
+from tcpp.design import profiling
 from tcpp.eval import frozen
 from tcpp.eval import harness as hx
 from tcpp.fit.data import build_fit_data, build_job
@@ -160,7 +161,8 @@ def splits(runs: pd.DataFrame, rehearse: bool = False, seed: int = 0) -> dict:
 class Tcpp:
     """TCPP fitted per job on a split's training runs, with forms discovered on them."""
 
-    def __init__(self, train: pd.DataFrame, tables: dict, search: bool, seed: int = 0):
+    def __init__(self, train: pd.DataFrame, tables: dict, search: bool, seed: int = 0,
+                 anchor: bool = False):
         self.posteriors, base = {}, {}
         self.datasets = datasets = {}
         stages, tasks = tables["stages"], tables["tasks"]
@@ -184,6 +186,40 @@ class Tcpp:
             fit = fit_modular(data, self.forms)
             self.posteriors[job_id] = fwd.Posterior.from_point(data.job, fit.params,
                                                                data.hardware, forms=self.forms)
+        self.anchors = self._anchors(train) if anchor else None
+
+    def _anchors(self, train: pd.DataFrame) -> pd.DataFrame:
+        """Each calm training run's log runtime residual against the model's P50.
+
+        The abduction step of a counterfactual query: a configuration's own run effect
+        (what the parametric forms miss at that s and m) is read off its factual run and
+        carried to do(M_e), so the regime model predicts only the change memory makes.
+        """
+        calm = train[~train["crossed"]].reset_index(drop=True)
+        calm = calm[calm["job_id"].isin(list(self.posteriors))]
+        residual = np.full(len(calm), np.nan)
+        for job_id, rows in calm.groupby("job_id"):
+            cfgs = [store.config_from_row(r) for r in rows.to_dict("records")]
+            p50 = hx.predict_runs(self.posteriors[job_id], cfgs, SAMPLES)["T"]["p50"]
+            residual[rows.index] = np.log(rows["T"].to_numpy(float) / p50)
+        return calm.assign(log_residual=residual)[np.isfinite(residual)]
+
+    def anchor_factor(self, row: dict) -> float:
+        """exp(mean log residual) of the calm training runs nearest the query: same job,
+        machines and job parameters, closest input size in log s. 1 if there are none."""
+        if self.anchors is None:
+            return 1.0
+        c = self.anchors[(self.anchors["job_id"] == row["job_id"])
+                         & (self.anchors["m"] == row["m"])]
+        params = [k for k in c if k.startswith("p_")]
+        for k in params:
+            if pd.notna(row.get(k)):
+                c = c[np.isclose(c[k].astype(float), float(row[k]))]
+        if c.empty:
+            return 1.0
+        distance = np.abs(np.log(c["s"].to_numpy(float) / float(row["s"])))
+        nearest = c[np.isclose(distance, distance.min())]
+        return float(np.exp(nearest["log_residual"].mean()))
 
     def predict(self, test: pd.DataFrame) -> dict:
         """p50, lo and hi of T and M_peak for each test run, in test's order."""
@@ -193,11 +229,13 @@ class Tcpp:
         for job_id, rows in test.groupby("job_id"):
             if job_id not in self.posteriors:
                 continue
-            cfgs = [store.config_from_row(r) for r in rows.to_dict("records")]
+            records = rows.to_dict("records")
+            cfgs = [store.config_from_row(r) for r in records]
             both = hx.predict_runs(self.posteriors[job_id], cfgs, SAMPLES)
+            factor = np.array([self.anchor_factor(r) for r in records])
             for k in out:
                 for q in out[k]:
-                    out[k][q][rows.index] = both[k][q]
+                    out[k][q][rows.index] = both[k][q] * (factor if k == "T" else 1.0)
         return out
 
 
@@ -249,7 +287,12 @@ def sweep_truth(folders: list[Path]) -> pd.DataFrame:
 
 
 def score_sweep(model: Tcpp, runs: pd.DataFrame, truth: pd.DataFrame) -> pd.DataFrame:
-    """The model's M_req at each job's sweep configuration against its bracketed knee."""
+    """The model's M_req at each job's sweep configuration against its bracketed knee.
+
+    M_req is `queries.memory_requirement`'s answer with the job's user-memory floor, the
+    one the sweep started from (`profiling.user_memory_floor`, set from profiling runs);
+    bisection_mib is its runtime bisection alone, the answer scored before 2026-12-08.
+    """
     rows = []
     for row in truth.to_dict("records"):
         base = runs[(runs["job_id"] == row["job_id"]) & (runs["kind"] == "gen")
@@ -257,12 +300,18 @@ def score_sweep(model: Tcpp, runs: pd.DataFrame, truth: pd.DataFrame) -> pd.Data
         if base.empty or row["job_id"] not in model.posteriors:
             continue
         cfg = store.config_from_row(base.iloc[0].to_dict())
-        answer = queries.memory_requirement(model.posteriors[row["job_id"]], cfg)
-        predicted = answer.tolerance_bytes / 2**20
+        answer = queries.memory_requirement(
+            model.posteriors[row["job_id"]], cfg,
+            user_memory_per_task=profiling.user_memory_floor(row["job_id"]))
+        predicted = answer.required_bytes / 2**20
         rows.append({**{k: v for k, v in row.items() if k != "sweep"},
                      "predicted_mib": predicted,
+                     "bisection_mib": answer.tolerance_bytes / 2**20,
                      "zero_spill_mib": answer.zero_spill_bytes / 2**20,
+                     "floor_mib": answer.floor_bytes / 2**20,
                      "error": hx.memory_requirement_error(predicted, row["knee_mib"]),
+                     "bisection_error": hx.memory_requirement_error(
+                         answer.tolerance_bytes / 2**20, row["knee_mib"]),
                      "within_bracket": (row["low_mib"] or 0) <= predicted <= row["high_mib"]})
     return pd.DataFrame(rows)
 
@@ -294,6 +343,8 @@ def main() -> None:
     parser.add_argument("--no-bellamy", action="store_true",
                         help="skip Bellamy (not final: the frozen set includes it)")
     parser.add_argument("--rehearse", action="store_true")
+    parser.add_argument("--anchor", action="store_true",
+                        help="carry each configuration's calm-run residual to its queries")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     out = OUT / (datetime.now().strftime("%Y%m%d-%H%M%S") + ("-rehearse" if args.rehearse
@@ -319,7 +370,8 @@ def main() -> None:
               f"({test.groupby('job_id').size().to_dict()})", flush=True)
         if test.empty:
             continue
-        model = Tcpp(train, tables, search=not args.no_search, seed=args.seed)
+        model = Tcpp(train, tables, search=not args.no_search, seed=args.seed,
+                     anchor=args.anchor)
         print(f"{clock()} {name}: TCPP fitted", flush=True)
         baselines = (hx.frozen_baselines(corpus) if corpus is not None else
                      {k: v for k, v in hx.default_baselines().items() if k in frozen.BASELINES})

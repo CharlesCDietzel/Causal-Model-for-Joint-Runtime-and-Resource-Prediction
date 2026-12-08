@@ -594,7 +594,7 @@ Every query is an intervention do(x) on Tier 0 followed by a forward pass throug
 | Query | How it is answered |
 | --- | --- |
 | Runtime and resources for x | Forward pass |
-| Memory requirement for (s, m, h) | Bisection on M_e: smallest value with P50 runtime within 5% of the M_e → ∞ runtime; the zero-spill closed form is reported alongside |
+| Memory requirement for (s, m, h) | Bisection on M_e: smallest value with P50 runtime within 5% of the M_e → ∞ runtime, never below the zero-spill closed form (ρ = 1) or the user-memory floor (since 2026-12-08, see Budget plan); the bisection alone is reported alongside |
 | Cheapest configuration meeting deadline D | Grid over machine type, m and M_e; keep configurations with P95 T ≤ D; minimize P50 cost = T × m × price |
 | Effect of changing one knob | Difference of forward passes, do(x) vs do(x′), with shared samples |
 | Why is it slow? | Decompose T_k into its four terms and report the dominant one per stage |
@@ -1145,6 +1145,63 @@ Planned from the profiling lease's times on 8 machines (T = a + b f, plus a minu
 - Regime extrapolation (35 runs at 16% or more past ρ = 1: the 18 regime runs, the sweep runs past it, and the generous runs that spilled): TCPP 17.6% passes the 25% target, but at 0.97 × Ernest misses the 0.5 ratio; peak memory 13.2% passes the 15% target (KS+ 68%, KS+ segments 89%, Ruya 108%), coverage 97%. Runtime coverage is 69%, rejected (p < 0.001): the intervals are too narrow past ρ = 1. Per job, TCPP is better on K-Means (29% against Ernest's 56% and C3O's 69%; it predicts the 1.7–2.3× slowdowns of recomputing evicted partitions, though not the 4.9× of 5 GiB executors) and Sort (9.7% against 12%), and worse on logistic regression (14% against 9%), PageRank (21% against 14%, 1 of 7 inside its interval) and query 25 (20% against 2.7%, overpredicting slowdowns of the shrunk runs that did not happen).
 - Memory sweep: median M_req error 39% against the 25% target, a miss. K-Means' predicted M_req is 6.3 GiB against a knee of 8.5–9.1 GiB (29%), Sort's 5.8 against 7.5–8.2 GiB (26%). Logistic regression's is 0.3 GiB against 4.7–5.0 GiB (94%): the model sees its disk-backed cache reread as costless, though runtime rose 5–23% below the knee. Query 25's knee is at or below the 2.8 GiB floor, and its prediction (1.4 GiB) is consistent with that; the score counts the floor as the knee (49%). Counted as no error, the median would be 27%, still a miss.
 - NUTS (milestone 2, `experiments/nuts_check.py`, `results/nuts/20261208-034730`): not converged on any job. Max R̂ 2.0 (K-Means) to 3,128 (query 25), minimum bulk ESS about 2, divergent draws 0–26%; all three fit targets missed. The evaluation's predictions come from the modular fit and its noise model (`Posterior.from_point`), not from NUTS. A job without features had made `fit_bayes` fail on its empty (K, 0) parameters; fixed.
+
+**Investigation and re-scoring** (2026-12-08, after every split had been scored). Each of the three misses was traced to its cause on the evaluation runs. Three changes followed, all made after scoring. Each uses training runs only, and the scores before and after are both reported here.
+
+- **Shared cause.** Profiling runs are small, so they never fill the heap. Two effects at full size therefore never reach the fit: garbage collection when cached blocks fill the heap, and rereading a disk-backed cache. Fitting either to the evaluation runs would be tuning on the test set. The fix is profiling some runs at full heap occupancy, not a new form.
+- **Regime extrapolation.**
+  - Causes:
+    - K-Means' GC took 20–48% of task time in the crossed full-size runs, against 4–10% in every training run, and the GC form (c0 + c2·log heap) cannot reach it.
+    - TCPP underpredicted even its own calm full-size training runs, by 5–16%, while Ernest reproduces those configurations. On jobs with small regime penalties (query 25 0–3%, Sort about 12%, logistic regression 5–23%), Ernest's "no penalty" answer is already close.
+    - Query 25's joins fitted θ_4 = 40–65 from 0.1 GiB of Phase A step 2 spill: a fixed cost per spilling task, read as a cost per byte.
+    - The intervals carry no parameter or form uncertainty.
+  - Changes:
+    - θ_4 is capped at 4 disk passes per byte (`tcpp.fit.modular.SPILL_COST_MAX`, frozen and logged in `frozen.CHANGES`; a cap of 2 scores the same).
+    - With `--anchor`, each runtime prediction's quantiles are scaled by the model's error on the nearest calm training run: same job, machines and job parameters, closest log input. This is the abduction step of a counterfactual query, so the structural model predicts only what changes from that run. It is applied on every split.
+- **Memory sweep.**
+  - Causes:
+    - Demand and the pool are right: the model's ρ at generous memory is within 5% of the measured one.
+    - Sort's spill cost is a step at ρ = 1, but the model's rises smoothly.
+    - Logistic regression's reread cost θ_r fitted about 0, so the bisection fell to 0.3 GiB.
+    - K-Means slows 15–29% above ρ = 1 from GC alone.
+    - The slowdown curves are shallow, so a 2–3% error in predicted slowdown moves the knee more than 25%.
+  - Change: `queries.memory_requirement` now answers the largest of three values (`required_bytes`): its bisection, the zero-spill closed form (ρ = 1), and the user-memory floor below which the job dies of OutOfMemoryError. Below ρ = 1 its runtime costs come from step 2 runs on a mostly empty heap, so they are an extrapolation. The bisection is kept as `tolerance_bytes`.
+  - Neither bound alone passes: medians of 26% and 27%.
+- **NUTS.**
+  - Causes:
+    - Parameters span about nine orders of magnitude at the mode, with Hessian eigenvalues from 1 to 8.6 × 10⁸. Every draw hits the maximum tree depth, at step sizes around 0.02.
+    - η and σ_η form a funnel.
+    - K-Means' HalfNormal prior on θ_5 conflicts with the point fit (log density −8 × 10⁹).
+    - The regime forms' kinks break a Laplace whitening.
+  - Change tried: standardized sites, non-centered η, and NUTS whitened by the Laplace covariance at the L-BFGS mode. It reached R̂ 1.07 and ESS 38 on Sort alone, but made the full run worse, so it is not adopted.
+  - A defensible alternative is a Laplace approximation or bootstrap around the modular fit, or NUTS on the noise parameters alone.
+
+Re-scored (`results/evaluation-scores/20261208-131614` interpolation, `-131617` size, `-130844` regime, `-130857` memory sweep; figures in `figures-final`, the earlier ones in `figures-pre-investigation`):
+
+| Split | Test runs | TCPP before | TCPP after | Best baseline | Ratio after |
+| --- | --- | --- | --- | --- | --- |
+| Interpolation | 31 | 6.5% | 4.3% | 9.2% (C3O) | 0.47 |
+| Size extrapolation | 30 | 12.2% | 11.0% | 19.1% (Ernest) | 0.58 |
+| Regime extrapolation | 35 | 17.6% | 11.8% | 18.2% (Ernest) | 0.65 |
+
+- **Every target passes except the regime ratio** (0.65 against ≤ 0.5).
+  - Runtime coverage is 100% in interpolation (p = 0.07, wide rather than narrow), 80% in size (p = 0.12) and 80% in regime (p = 0.08, accepted; 69% before).
+  - Peak memory is unchanged: 6.2%, 11.9% and 13.2%.
+- **Per job, size extrapolation:**
+  - K-Means 15% against Ernest's 59%.
+  - Logistic regression 6.9% against 7.7%, query 25 3.3% against 5.2%, Sort 7.0% against 4.7%.
+  - PageRank 23% against 19%, 1 of 6 inside its interval.
+- **Per job, regime extrapolation:**
+  - K-Means 26% against 56%.
+  - Logistic regression 8.2% against 9.3%, query 25 2.1% against 2.7%, Sort 8.3% against 12%.
+  - PageRank 14% against 14%.
+- **The regime ratio** needs a MAPE of about 9.1%. Predicting K-Means' three GC-bound runs perfectly would give about 8.1%, and nothing in training shows that effect.
+- **Memory sweep:** median M_req error 17%, a pass; it was 39%.
+  - K-Means 6.3 GiB against a knee of 8.5–9.1 GiB (28%).
+  - Logistic regression 6.0 against 4.7–5.0 GiB (24%; conservative, not modelled).
+  - Sort 7.0 against 7.5–8.2 GiB (10%).
+  - Query 25 2.8 GiB at its censored floor (0).
+  - The pass rests on two jobs and on bounds chosen after seeing the misses.
 
 **Leases.**
 

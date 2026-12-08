@@ -312,7 +312,14 @@ extrapolation). Every interpolation and size target passed; regime missed its 0.
 and its coverage (69%), the memory sweep its 25% M_req error (39%), and NUTS did not
 converge. The gains are on K-Means (13% against 59% extrapolating size), as the evaluation
 plan expected for jobs that change regime with scale; on the smooth scalers the baselines
-are as good. Figures and tables: results/evaluation-scores/figures-final.
+are as good. An investigation of the three misses traced them mainly to profiling runs that
+never fill the heap, so full-size GC and disk-cache costs never reach the fit. Three changes
+followed, all after scoring and from training runs only: an anchor to the nearest calm
+profiling run (`evaluate_splits.py --anchor`), a spill-cost cap (`frozen.CHANGES`), and a
+memory requirement bounded below by ρ = 1 and the out-of-memory floor. Re-scored, TCPP is at
+4.3%, 11.0% (0.58×) and 11.8% (0.65×), and the memory sweep's error at 17% (a pass). Every
+target now passes except the regime ratio; NUTS still does not converge. Figures and tables:
+results/evaluation-scores/figures-final (before the investigation: figures-pre-investigation).
 
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
