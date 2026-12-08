@@ -332,12 +332,11 @@ enforces this, and reports each milestone target as passed, failed or not measur
 
 - The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
   K-Means, failing at about 128 MiB. Other jobs may need more or less.
-- `M_base` is measured by the listener's executor plugin (`TcppPlugin`) from the heap left
-  after full collections, and the fit uses the measurement; the garbage heap and RSS metrics
-  count at generous memory goes to `M_garbage`, a constant per job. Runs before December
-  2026 have no measurement, so for them `M_base` still absorbs the garbage. A constant
-  `M_garbage` misses how peaks grow with the input and stop near the heap (ARCHITECTURE.md,
-  Deferred).
+- Peak memory is `M_base` plus garbage growing as a power of the input per executor, capped
+  near the heap (ARCHITECTURE.md, Tier 3). Peak MAPE is 8–16% on training runs and 15–22%
+  held out, but K-Means' heap-filling runs are underpredicted by up to 27%, Sort at 100% on
+  8 machines is overpredicted by 85% (the working set, not the garbage), and the 90%
+  intervals cover only 44–70% of held-out peaks.
 - Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection, and the
   heap-only forms that do are unstable.
 - The aggregation's deepest-spill held-out runs are overpredicted by 25–41%; its spill cost

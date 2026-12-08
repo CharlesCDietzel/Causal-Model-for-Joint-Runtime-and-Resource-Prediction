@@ -23,7 +23,11 @@ def main() -> None:
     args = parser.parse_args()
 
     spark = (SparkSession.builder.appName(f"join-{args.files}")
-             .config("spark.sql.autoBroadcastJoinThreshold", "-1").getOrCreate())
+             .config("spark.sql.autoBroadcastJoinThreshold", "-1")
+             # Off for the same reason: it filters a scan over 10 GB, so it changes the
+             # plan between sizes (query 25 at 100% on the December 2026 smoke lease).
+             .config("spark.sql.optimizer.runtime.bloomFilter.enabled", "false")
+             .getOrCreate())
     paths = [f"{args.input}/part-{i:05d}.parquet" for i in range(args.files)]
     points = spark.read.parquet(*paths)
     # Each side carries half the features, so reduce tasks hold enough data to spill

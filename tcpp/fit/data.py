@@ -140,7 +140,14 @@ def build_job(
         earlier = position[signature]
         parents = tuple(sorted(p for p in parents if position.get(p, earlier) < earlier))
         iterations = rows.groupby("run_id")["iteration"].max() + 1
-        repeated = bool((iterations > 1).any())
+        # An iteration body runs in every iteration of every run. A stage Spark runs once
+        # or twice by its own choice (a shared stage of K-Means, PageRank and logistic
+        # regression ran twice in one of 35 runs) is not one: repeating it max_iter times
+        # overpredicted every K-Means run by 7 s. It keeps its observed mean count.
+        repeated = bool((iterations > 1).all())
+        tied = repeated and iteration_param is not None and all(
+            cfgs[run_id].p.get(iteration_param) == count
+            for run_id, count in iterations.items())
 
         tables = (rows["scan_table"].dropna() if "scan_table" in rows
                   else pd.Series(dtype=object))
@@ -166,7 +173,7 @@ def build_job(
             writes_shuffle=bool((rows["V_sh"] > 0).any()),
             writes_output=bool((rows["V_out"] > 0).any()),
             reads_cache=bool(rows["reads_cache"].any()),
-            repeat_param=iteration_param if repeated else None,
+            repeat_param=iteration_param if tied else None,
             repeat=float(iterations.mean()),
             fixed_tasks=int(n[0]),
             input_table=table if kind == "input" else None,

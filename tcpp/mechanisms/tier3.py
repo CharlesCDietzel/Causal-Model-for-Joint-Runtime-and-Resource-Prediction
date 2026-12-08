@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from tcpp.model import SPARK_RESERVED, MiB, array_namespace
+from tcpp.model import SPARK_RESERVED, GiB, MiB, array_namespace
 
 # Terms of the stage runtime equation, in the order "why is it slow?" reports them. The
 # reference form uses compute, recompute, spill, shuffle, fixed and coordination; the rest
@@ -164,14 +164,31 @@ def cpu_utilization(terms, T, n, N):
     return xp.clip(occupancy * busy / T, 0.0, 1.0)
 
 
-def peak_memory(M_base, U_e, c_e, W, C, M_garbage=0.0):
-    """M_peak = M_base + M_garbage + min(U_e, max_k c_e W_k + C).
+def garbage_memory(M_garbage, beta_garbage, s_exec):
+    """M_garbage (s_exec / 1 GiB)^beta_garbage: what the JVM has not yet collected at the peak.
 
-    M_base is the live memory outside Spark's pools; M_garbage what the JVM has not yet
-    collected at the peak, which heap and RSS metrics count too.
+    s_exec = s / (m e) is the input per executor. With heaps of 16 GiB and more, the observed
+    peak's excess over the live heap grew as a power of it in every job of leases 1-3 and
+    the smoke lease, with exponents 0.28-0.56: more data allocates more before G1 needs a
+    collection. Input, total stage volume and the largest stage's volume per executor
+    fitted equally well; they move together.
+    """
+    xp = array_namespace(M_garbage, s_exec)
+    return M_garbage * xp.power(xp.maximum(s_exec, 1.0) / GiB, beta_garbage)
+
+
+def peak_memory(M_base, U_e, c_e, W, C, garbage=0.0, cap=np.inf):
+    """M_peak = min(cap, M_base + garbage + min(U_e, max_k c_e W_k + C)).
+
+    M_base is the live memory outside Spark's pools and ``garbage`` what the JVM has not
+    yet collected (``garbage_memory``), which heap and RSS metrics count too. ``cap`` is
+    M_e + M_cap_offset: the heap bounds the heap metric, and the process's memory outside
+    it lifts RSS above (K-Means at 2 GiB executors peaked at M_e + 0.7 GiB), while a small
+    heap's collections can hold the peak below it (the join's and Sort's fitted caps sit
+    0.25 and 0.17 GiB under their 2 GiB heaps).
     """
     xp = array_namespace(M_base, W)
-    return M_base + M_garbage + xp.minimum(U_e, xp.max(c_e * W, axis=-1) + C)
+    return xp.minimum(cap, M_base + garbage + xp.minimum(U_e, xp.max(c_e * W, axis=-1) + C))
 
 
 def zero_spill_memory(c_e, W, C, f_spark):

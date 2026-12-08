@@ -17,13 +17,28 @@ from tcpp.forms.catalog import REFERENCE, Choice, Forms
 from tcpp.forms.expression import NONFINITE_GAP, fit_constants
 from tcpp.forms.optypes import JOB_LEVEL
 from tcpp.mechanisms import tier1, tier2, tier3
-from tcpp.model import SAT_OFF, array_namespace, default_params, param_specs
+from tcpp.model import (
+    SAT_OFF,
+    UNMEASURED_M_BASE,
+    GiB,
+    MiB,
+    array_namespace,
+    default_params,
+    param_specs,
+)
 
 SIGMA_FLOOR = 0.01
 LOG_EPS = 1e-12
 MAPE_LIMIT = 0.25
 THROUGHPUT_RANGE = (1e6, 2e9)  # bytes per second per core implied by theta_1
 MAX_EXPANSION = 64.0  # largest plausible in-memory expansion factor omega_1
+# The peak-memory fit's priors, as extra residuals beside the log peaks scaled by
+# PEAK_LOG_SCALE: a job with a few runs, or none at the cap, keeps beta_garbage near the
+# middle of the exponents leases 1-3 and the smoke lease showed (0.28-0.56) and its cap at
+# the heap.
+PEAK_LOG_SCALE = 0.2
+BETA_GARBAGE_PRIOR = (0.5, 0.25)
+CAP_OFFSET_PRIOR = (0.0, 2 * GiB)
 
 
 @dataclass
@@ -640,38 +655,66 @@ def _fit_stage_overheads(data: FitData, fit: ModularFit, r_row, B_disk, B_net, s
 
 
 def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
-    """M_base from the plugin's measurements, and M_garbage from the observed peaks.
+    """M_base from the plugin's measurements, then the garbage and the cap from the peaks.
 
-    Where the listener's plugin ran, M_base is the median of its runs' measurements (the
-    heap left after full collections, outside Spark's pools) and is pinned: the joint and
-    Bayesian fits keep it. M_garbage is then the rest of the observed peak, the garbage
-    heap and RSS metrics count at generous memory. Without measurements the two cannot be
-    told apart, so M_base takes the whole excess, as before December 2026, and M_garbage
-    is pinned at zero.
+    M_peak = min(M_e + M_cap_offset, M_base + live + M_garbage (s_exec / 1 GiB)^beta_garbage),
+    with live = min(U_e, max_k c_e W_k + C) from the working-set fit. M_base is the median
+    of the job's measurements, or UNMEASURED_M_BASE without any (leases 1-3), and is
+    pinned: the joint and Bayesian fits keep it. Until December 2026 an unmeasured M_base
+    took the whole excess, garbage included. The other three come from one least-squares
+    fit on the log peaks with weak priors on beta_garbage and M_cap_offset; the cap's
+    offset moves from zero only where a run's peak is held below the garbage's growth.
+    sigma_M is the log residuals' spread.
     """
     th, pinned = fit.params, fit.pinned
     measured = data.M_base_measured[np.isfinite(data.M_base_measured)] \
         if data.M_base_measured.size else np.empty(0)
-    if measured.size:
-        th["M_base"] = np.array(float(np.median(measured)))
-        pinned["M_base"] = np.array(True)
+    th["M_base"] = np.array(float(np.median(measured)) if measured.size else UNMEASURED_M_BASE)
+    pinned["M_base"] = np.array(True)
     observed = data.M_peak > 0
     if not observed.any():
-        th["M_garbage"] = np.array(0.0)
-        pinned["M_garbage"] = np.array(True)
+        for name in ("M_garbage", "beta_garbage", "M_cap_offset"):
+            pinned[name] = np.array(True)
         return
     W = working_set_rows(data, th)
     largest = np.zeros(data.n_runs)
     np.maximum.at(largest, data.r, W * data.x["c_e"][data.r])
     C = cached_per_executor(data, th)
-    heap = np.minimum(data.x["U_e"], largest + C)
-    excess = max(float(np.median((data.M_peak - heap)[observed])), 0.0)
-    if measured.size:
-        th["M_garbage"] = np.array(max(excess - float(th["M_base"]), 0.0))
-    else:
-        th["M_base"] = np.array(excess)
-        th["M_garbage"] = np.array(0.0)
-        pinned["M_garbage"] = np.array(True)
+    floor = (float(th["M_base"]) + np.minimum(data.x["U_e"], largest + C))[observed]
+    M_e = data.x["M_e"][observed]
+    volume = np.maximum(data.x["s_exec"][observed], 1.0) / GiB
+    peak = data.M_peak[observed]
+
+    # The cap's offset is in GiB: in bytes, a finite-difference step at zero moves nothing.
+    def predicted(z):
+        log_scale, beta, offset = z
+        return np.minimum(M_e + offset * GiB, floor + np.exp(log_scale) * volume**beta)
+
+    def residuals(z):
+        gaps = np.log(peak) - np.log(np.maximum(predicted(z), 1.0))
+        return np.concatenate([
+            gaps / PEAK_LOG_SCALE,
+            [(z[1] - BETA_GARBAGE_PRIOR[0]) / BETA_GARBAGE_PRIOR[1]],
+            [(z[2] * GiB - CAP_OFFSET_PRIOR[0]) / CAP_OFFSET_PRIOR[1]],
+        ])
+
+    # Start from the runs far below their heap, where the cap cannot bind.
+    free = peak < 0.5 * M_e
+    excess = np.maximum((peak - floor)[free] if free.any() else peak - floor, MiB)
+    start = np.log(float(np.median(excess / np.sqrt(volume[free] if free.any() else volume))))
+    low, high = np.log(MiB), np.log(1024 * GiB)
+    result = least_squares(
+        residuals, [float(np.clip(start, low + 1, high - 1)), BETA_GARBAGE_PRIOR[0], 0.0],
+        bounds=([low, 0.0, -0.9 * float(M_e.min()) / GiB], [high, 1.0, 4.0]))
+    log_scale, beta, offset = result.x
+    th["M_garbage"] = np.array(float(np.exp(log_scale)))
+    th["beta_garbage"] = np.array(float(beta))
+    th["M_cap_offset"] = np.array(float(offset) * GiB)
+    gaps = np.log(peak) - np.log(np.maximum(predicted(result.x), 1.0))
+    dof = max(gaps.size - 3, 1)
+    th["sigma_M"] = np.array(max(float(np.sqrt(np.sum(gaps**2) / dof)), SIGMA_FLOOR))
+    fit.diagnostics["memory_capped_runs"] = int(np.sum(
+        M_e + offset * GiB < floor + np.exp(log_scale) * volume**beta))
 
 
 def _fit_noise(data: FitData, fit: ModularFit) -> None:

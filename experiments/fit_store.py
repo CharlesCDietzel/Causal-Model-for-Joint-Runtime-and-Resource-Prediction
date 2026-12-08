@@ -7,7 +7,8 @@ under the discovered ones, as held-out predictions.
     uv run python experiments/fit_store.py [--store results/store] [--no-search]
         [--niterations 40] [--bootstrap N]
 
-Writes report.json, predictions.csv and forms.csv to results/fit/<time>/.
+Runtime and peak memory are both scored. Writes report.json, predictions.csv and forms.csv
+to results/fit/<time>/.
 """
 
 from __future__ import annotations
@@ -67,6 +68,19 @@ def load(root: Path) -> dict[str, tuple]:
     return jobs
 
 
+def plans(stages: pd.DataFrame, run_ids) -> list[list[str]]:
+    """The runs of each distinct stage set, largest first.
+
+    A job's stages are the union over its runs, and every run is predicted to run all of
+    them, so runs under different physical plans are predicted under both at once.
+    """
+    mine = stages[stages["run_id"].isin(run_ids)]
+    groups: dict[frozenset, list[str]] = {}
+    for run_id, rows in mine.groupby("run_id"):
+        groups.setdefault(frozenset(rows["stage_signature"]), []).append(run_id)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
 def observed_spill(stages: pd.DataFrame, run_ids) -> np.ndarray:
     return stages.groupby("run_id")["S"].sum().reindex(run_ids).to_numpy(float)
 
@@ -84,14 +98,22 @@ def score(data: FitData, fit: ModularFit, held_out: pd.DataFrame, stages: pd.Dat
     ):
         if not cfgs:
             continue
-        predicted = predict_runs(post, cfgs, SAMPLES)["T"]
+        both = predict_runs(post, cfgs, SAMPLES)
+        predicted, memory = both["T"], both["M_peak"]
         point = run(post, cfgs, n_samples=1, noise=False)
         spill = point["S_total"][:, 0]
+        frame = held_out if split == "evaluation" else None
+        M = (frame["M_peak"].to_numpy(float) if frame is not None else data.M_peak)
+        seen = np.isfinite(M) & (M > 0)
         summary[split] = {
             "runs": len(cfgs),
             "mape": mape(predicted["p50"], T),
             "median_ape": median_ape(predicted["p50"], T),
             "coverage": coverage(predicted["lo"], predicted["hi"], T),
+            "memory_runs": int(seen.sum()),
+            "memory_mape": mape(memory["p50"][seen], M[seen]) if seen.any() else None,
+            "memory_coverage": (coverage(memory["lo"][seen], memory["hi"][seen], M[seen])
+                                if seen.any() else None),
         }
         observed_S = observed_spill(stages, run_ids)
         for i, run_id in enumerate(run_ids):
@@ -101,9 +123,18 @@ def score(data: FitData, fit: ModularFit, held_out: pd.DataFrame, stages: pd.Dat
                 "s": cfg.s, "m": cfg.m, "M_e": cfg.M_e, "f_spark": cfg.f_spark, "T": T[i],
                 "T_p50": predicted["p50"][i], "T_lo": predicted["lo"][i],
                 "T_hi": predicted["hi"][i], "S": observed_S[i], "S_pred": spill[i],
+                "M_peak": M[i], "M_peak_p50": memory["p50"][i],
+                "M_peak_lo": memory["lo"][i], "M_peak_hi": memory["hi"][i],
             })
     diagnostics = {k: v for k, v in fit.diagnostics.items()
                    if k in ("stages_over_mape_limit", "implausible_theta1")}
+    diagnostics["memory_base"] = {
+        "M_base": float(fit.params["M_base"]), "M_garbage": float(fit.params["M_garbage"]),
+        "beta_garbage": float(fit.params["beta_garbage"]),
+        "M_cap_offset": float(fit.params["M_cap_offset"]),
+        "sigma_M": float(fit.params["sigma_M"]),
+        "capped_runs": fit.diagnostics.get("memory_capped_runs", 0),
+        "measured": bool(np.isfinite(data.M_base_measured).any())}
     return {**summary, **diagnostics}, pd.DataFrame(rows)
 
 
@@ -124,14 +155,19 @@ def main() -> None:
     jobs = load(Path(args.store))
     datasets = [data for data, _, _ in jobs.values()]
     report: dict = {"store": args.store, "jobs": {}, "args": vars(args)}
-    for job_id, (data, held_out, _) in jobs.items():
+    for job_id, (data, held_out, stages) in jobs.items():
         report["jobs"][job_id] = {
             "train_runs": data.n_runs, "evaluation_runs": len(held_out),
             "stages": len(data.job.stages), "features": list(data.job.features),
             "spilling_rows": int((data.S > 0).sum()),
+            "plans": plans(stages, data.run_ids),
         }
         print(f"{job_id}: {data.n_runs} training runs, {len(held_out)} held out, "
               f"{len(data.job.stages)} stages, features {data.job.features}", flush=True)
+        if len(report["jobs"][job_id]["plans"]) > 1:
+            minor = [r for group in report["jobs"][job_id]["plans"][1:] for r in group]
+            print(f"warning: {job_id}'s runs ran {len(report['jobs'][job_id]['plans'])} "
+                  f"different stage sets; outside the largest: {minor}", flush=True)
 
     predictions = []
     base = {}
@@ -184,6 +220,8 @@ def main() -> None:
                 if split in entry.get(label, {}):
                     rows.append({"job": job_id, "forms": label, "split": split,
                                  **entry[label][split]})
+    print(pd.DataFrame([{"job": job_id, **entry["reference"]["memory_base"]}
+                        for job_id, entry in report["jobs"].items()]).to_string(index=False))
     print(pd.DataFrame(rows).to_string(index=False, float_format="{:.3f}".format))
     print(f"[{clock()}] results in {out}")
 

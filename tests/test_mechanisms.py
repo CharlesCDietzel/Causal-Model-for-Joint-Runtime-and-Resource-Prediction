@@ -107,6 +107,16 @@ def test_peak_memory_is_capped_by_usable_memory():
     assert tier3.peak_memory(GiB, 4 * GiB, 4.0, W, 0.0) == pytest.approx(5 * GiB)
 
 
+def test_peak_memory_adds_garbage_up_to_the_cap():
+    W = np.array([0.1 * GiB])
+    garbage = tier3.garbage_memory(2 * GiB, 0.5, 4 * GiB)
+    assert garbage == pytest.approx(4 * GiB)  # 2 GiB at 1 GiB per executor, times sqrt(4)
+    live = 4.0 * 0.1 * GiB
+    assert tier3.peak_memory(GiB, 4 * GiB, 4.0, W, 0.0, garbage) == pytest.approx(
+        GiB + 4 * GiB + live)
+    assert tier3.peak_memory(GiB, 4 * GiB, 4.0, W, 0.0, garbage, cap=3 * GiB) == 3 * GiB
+
+
 def test_longest_path_takes_the_slower_branch_of_a_diamond():
     job = Job("j", "f", (
         Stage("a"), Stage("b", parents=("a",)), Stage("c", parents=("a",)),

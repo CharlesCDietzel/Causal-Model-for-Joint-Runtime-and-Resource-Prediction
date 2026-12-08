@@ -226,9 +226,12 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
     observed_peak = data.M_peak > 0
     if observed_peak.any():
         largest = jax.ops.segment_max(x["c_e"][r] * W, jnp.asarray(r), num_segments=data.n_runs)
-        peak = th["M_base"] + th["M_garbage"] + jnp.minimum(x["U_e"], largest + C)
+        garbage = tier3.garbage_memory(th["M_garbage"], th["beta_garbage"], x["s_exec"])
+        peak = jnp.minimum(x["M_e"] + th["M_cap_offset"],
+                           th["M_base"] + garbage + jnp.minimum(x["U_e"], largest + C))
         _gaussian_log("M_peak", np.log(data.M_peak[observed_peak]),
-                      jnp.log(peak[observed_peak]), th["sigma_job"], data.weight[observed_peak])
+                      jnp.log(jnp.maximum(peak[observed_peak], 1.0)), th["sigma_M"],
+                      data.weight[observed_peak])
 
 
 def _initial_values(fit: ModularFit, data: FitData, prior: FamilyPrior | None) -> dict:

@@ -98,7 +98,10 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
         "T": T,
         "T_k": T_k,
         "busy": busy,
-        "M_peak": tier3.peak_memory(th["M_base"], x["U_e"], x["c_e"], W, C, th["M_garbage"]),
+        "M_peak": tier3.peak_memory(
+            th["M_base"], x["U_e"], x["c_e"], W, C,
+            tier3.garbage_memory(th["M_garbage"], th["beta_garbage"], x["s_exec"]),
+            x["M_e"] + th["M_cap_offset"]) * jnp.exp(e.get("M", zero)),
         "M_req_zero_spill": tier3.zero_spill_memory(x["c_e"], W, C, x["f_spark"]),
         "S_total": jnp.sum(S * x["repeats"]),
         "u": jnp.sum(u_k * weighted) / jnp.sum(weighted),
@@ -119,7 +122,7 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
 
 def draw_noise(job: Job, th, key):
     K = len(job.stages)
-    keys = jax.random.split(key, len(NOISE_KEYS) + 2)
+    keys = jax.random.split(key, len(NOISE_KEYS) + 3)
     sigma = {"V_in": "sigma_V", "V_sh": "sigma_V", "V_out": "sigma_V",
              "S": "sigma_S", "g": "sigma_g", "T": "sigma_T"}
     noise = {
@@ -128,6 +131,8 @@ def draw_noise(job: Job, th, key):
     }
     noise["u_spill"] = jax.random.uniform(keys[-2], (K,))
     noise["eta"] = th["sigma_eta"] * jax.random.normal(keys[-1], ())
+    # Run-level: the peak is one value per run.
+    noise["M"] = th["sigma_M"] * jax.random.normal(keys[-3], ())
     return noise
 
 

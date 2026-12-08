@@ -63,7 +63,7 @@ def example_params(job: Job) -> dict[str, np.ndarray]:
         M_base=np.array(1.5 * GiB), a_c=np.array(log_gib + 0.2), b_c=np.array(1.0),
         sigma_V=np.array(0.02), sigma_W=np.array(0.08), sigma_S=np.array(0.1),
         sigma_g=np.array(0.1), sigma_T=np.array(0.04), sigma_task=np.array(0.1),
-        sigma_eta=np.array(0.03), sigma_job=np.array(0.02),
+        sigma_eta=np.array(0.03), sigma_job=np.array(0.02), sigma_M=np.array(0.03),
     )
     return th
 

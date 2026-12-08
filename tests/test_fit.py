@@ -91,6 +91,23 @@ def test_build_job_breaks_iteration_cycles(tables):
     assert job.topological
 
 
+def test_a_stage_repeated_in_some_runs_only_is_not_an_iteration_body(tables):
+    # A one-task stage that ran once in every run but twice in one, as a stage K-Means,
+    # PageRank and logistic regression share did on the smoke lease.
+    runs, stages, _ = tables
+    once = stages[stages["stage_signature"] == "scan"].groupby("run_id").head(1).assign(
+        stage_signature="probe", parent_signatures=[[] for _ in range(runs.shape[0])],
+        iteration=0)
+    twice = once.iloc[:1].assign(iteration=1)
+    job = build_job("kmeans", "f", runs, pd.concat([stages, once, twice]),
+                    iteration_param="max_iter")
+    probe = next(s for s in job.stages if s.signature == "probe")
+    assert probe.repeat_param is None
+    assert probe.stage_type != "iteration_body"
+    assert probe.repeat == pytest.approx(1 + 1 / runs.shape[0])
+    assert next(s for s in job.stages if s.signature == "assign").repeat_param == "max_iter"
+
+
 def test_build_job_splits_each_scan_by_its_own_table():
     # A fact table in 4 or 16 files and a one-file dimension table, on 32 cores. The
     # whole input's split rule matches neither scan's task count.
@@ -132,28 +149,53 @@ def test_identifiable_stage_parameters_are_recovered(fit, truth, name, tolerance
 def test_shared_gc_and_noise_terms_are_recovered(fit, truth):
     assert fit.params["gamma1"] == pytest.approx(truth["gamma1"], rel=0.05)
     assert fit.params["sigma_T"] == pytest.approx(truth["sigma_T"], rel=0.25)
-    assert fit.params["M_base"] == pytest.approx(truth["M_base"], rel=0.05)
 
 
-def test_a_measured_base_separates_the_live_heap_from_garbage(job, truth):
+def _peaks(fit, data):
+    post = fwd.Posterior.from_point(data.job, fit.params, data.hardware)
+    return fwd.run(post, data.cfgs, n_samples=1, noise=False)["M_peak"][:, 0]
+
+
+def test_garbage_growth_and_the_cap_are_recovered(job, truth):
     from conftest import profiling_configs
 
-    from tcpp.model import MiB
+    from tcpp.model import UNMEASURED_M_BASE, MiB
 
-    garbage = {**truth, "M_base": np.array(300.0 * MiB), "M_garbage": np.array(3.0 * GiB)}
+    garbage = {**truth, "M_base": np.array(300.0 * MiB), "M_garbage": np.array(3.0 * GiB),
+               "beta_garbage": np.array(0.4), "M_cap_offset": np.array(0.5 * GiB)}
     runs, stages, tasks = simulate_runs(job, garbage, profiling_configs(), seed=2)
     # The plugin's measurement varies a little between runs.
     spread = np.random.default_rng(0).uniform(0.9, 1.1, len(runs))
     measured = runs.assign(M_base=300.0 * MiB * spread)
-    fit = modular.fit_modular(build_fit_data(job, measured, stages, tasks))
+    data = build_fit_data(job, measured, stages, tasks)
+    fit = modular.fit_modular(data)
     assert fit.params["M_base"] == pytest.approx(300.0 * MiB, rel=0.05)
-    assert fit.params["M_garbage"] == pytest.approx(3.0 * GiB, rel=0.05)
+    assert fit.params["M_garbage"] == pytest.approx(3.0 * GiB, rel=0.15)
+    assert fit.params["beta_garbage"] == pytest.approx(0.4, abs=0.05)
+    # The 1.7 and 3 GiB runs sit at the cap.
+    assert fit.params["M_cap_offset"] == pytest.approx(0.5 * GiB, abs=0.1 * GiB)
+    assert fit.diagnostics["memory_capped_runs"] == 2
+    assert fit.params["sigma_M"] == pytest.approx(0.03, abs=0.02)
     assert fit.pinned["M_base"] and not fit.pinned["M_garbage"]
-    # Without the plugin the two cannot be told apart: M_base takes the whole excess.
+    # Without the plugin M_base is the pooled measurement and the garbage takes the rest,
+    # so the peaks are still predicted.
     blind = modular.fit_modular(build_fit_data(job, runs, stages, tasks))
-    assert blind.params["M_base"] == pytest.approx(300.0 * MiB + 3.0 * GiB, rel=0.05)
-    assert blind.params["M_garbage"] == 0.0 and blind.pinned["M_garbage"]
-    assert not blind.pinned["M_base"]
+    assert blind.params["M_base"] == UNMEASURED_M_BASE and blind.pinned["M_base"]
+    np.testing.assert_allclose(_peaks(blind, data), runs["M_peak"], rtol=0.1)
+
+
+def test_without_capped_runs_the_cap_stays_at_the_heap(job, truth):
+    from tcpp.model import MiB
+
+    base = dict(machine=DEFAULT_MACHINE, c_e=4, e=2, p={"k": 8, "max_iter": 10},
+                d={"skew": 0.1})
+    cfgs = [Config(s=s * GiB, m=m, M_e=48 * GiB, **base) for s in (1, 2, 4) for m in (1, 2)]
+    garbage = {**truth, "M_base": np.array(300.0 * MiB), "M_garbage": np.array(2.0 * GiB),
+               "beta_garbage": np.array(0.5)}
+    runs, stages, tasks = simulate_runs(job, garbage, cfgs, seed=3)
+    fit = modular.fit_modular(build_fit_data(job, runs, stages, tasks))
+    assert abs(fit.params["M_cap_offset"]) < 0.05 * GiB
+    assert fit.diagnostics["memory_capped_runs"] == 0
 
 
 def test_censoring_keeps_the_working_set_unbiased(job, truth):

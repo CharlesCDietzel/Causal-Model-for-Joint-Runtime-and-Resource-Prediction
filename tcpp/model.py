@@ -18,6 +18,9 @@ import numpy as np
 MiB = 1024.0**2
 GiB = 1024.0**3
 SPARK_RESERVED = 300 * MiB
+# M_base where the listener's plugin did not run: the median of its 16 stored runs from the
+# December 2026 smoke lease (43-63 MiB over five jobs; the JVM's own floor was 33 MiB).
+UNMEASURED_M_BASE = 48.9 * MiB
 DEFAULT_MEMORY_FRACTION = 0.6
 MAX_LOG_S_REF = GiB  # log s is measured from 1 GiB so that a_k stays near log(V / b_k GiB)
 SAT_OFF = 1e3  # log-volume cap that never binds: the saturation term is absent
@@ -322,9 +325,12 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         form_gc=ParamSpec((), "real", 1.0, 0.0),
         form_spill=ParamSpec((), "real", 1.0, 0.0),
         theta_drv=ParamSpec((), "nonneg", 30.0, 0.0),
-        M_base=ParamSpec((), "nonneg", 2 * GiB, 512 * MiB),
-        # Garbage the JVM holds at the peak: the observed peak's excess over the live heap.
+        M_base=ParamSpec((), "nonneg", 2 * GiB, UNMEASURED_M_BASE),
+        # Garbage the JVM holds at the peak, M_garbage (s_exec / 1 GiB)^beta_garbage, and
+        # the peak's cap, M_e + M_cap_offset (tier3.garbage_memory and peak_memory).
         M_garbage=ParamSpec((), "nonneg", 4 * GiB, 0.0),
+        beta_garbage=ParamSpec((), "unit", 1.0, 0.5),
+        M_cap_offset=ParamSpec((), "real", 1 * GiB, 0.0),
         a_c=ParamSpec((), "real", 8.0, log_bytes, loc=log_bytes),
         b_c=ParamSpec((), "nonneg", 1.5, 1.0),
         phi_c=ParamSpec((Z,), "real", 1.0, 0.0),
@@ -338,6 +344,7 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         ("sigma_task", 0.25),
         ("sigma_eta", 0.05),
         ("sigma_job", 0.05),
+        ("sigma_M", 0.2),
     ):
         specs[sigma] = ParamSpec((), "nonneg", 0.5, default)
     return specs
@@ -359,6 +366,7 @@ def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> di
     return {
         "log_s": np.log(cfg.s / MAX_LOG_S_REF),
         "s": float(cfg.s),
+        "s_exec": float(cfg.s) / (cfg.m * cfg.e),
         "file_bytes": float(cfg.file_bytes),
         # Per stage: the bytes and file size its scan splits (`Config.scan`).
         "scan_bytes": np.array([size for size, _ in scans]),
