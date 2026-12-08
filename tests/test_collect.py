@@ -708,3 +708,11 @@ def test_runs_can_be_removed_from_every_table(tmp_path):
     target.append("runs", pd.concat([runs.assign(run_id="a"), runs.assign(run_id="b")]))
     assert target.remove_runs(["a"]) == {"runs": 1}
     assert sorted(target.load("runs")["run_id"]) == ["b", "keep"]
+
+
+def test_file_counts_in_a_location_do_not_change_the_signature():
+    from tcpp.collect import signatures
+
+    one = "Location: InMemoryFileIndex [file:/data/sf2/item/part-0.parquet]"
+    many = "Location: InMemoryFileIndex [file:/data/sf8/item/part-0.parquet, ... 3 entries]"
+    assert signatures.normalize_plan(one) == signatures.normalize_plan(many)

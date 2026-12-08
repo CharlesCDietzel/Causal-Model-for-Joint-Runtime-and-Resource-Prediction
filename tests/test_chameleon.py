@@ -198,7 +198,8 @@ def test_provision_launches_one_server_per_node(fake_cloud):
     assert fake_cloud["fip"] == ("b1-0", FIP)
     assert c.hosts == [HEAD, WORKER] and c.floating_ip == FIP and c.rate == 2.0
     assert c.lease_id == "lease-1" and c.hours == 2.0 and not fake_cloud["deleted"]
-    assert any("firewall-cmd" in cmd for cmd in shell.commands(WORKER))
+    assert any("firewall-cmd" in cmd and "--permanent" in cmd  # survives a reload
+               for cmd in shell.commands(WORKER))
 
 
 def test_provision_allocates_an_address_when_none_is_given(fake_cloud):
@@ -239,13 +240,14 @@ def attachable(fake_cloud, running=("b1-0",)):
         up[name] = server
     fake_cloud["servers"].clear()
 
-    def get_server(name):
-        if name not in up:
-            raise LookupError(name)
-        return up[name]
-
-    module.server.get_server = get_server
+    module.server.list_servers = lambda: list(up.values())
     return made
+
+
+def test_relaunched_servers_are_reused_under_their_retry_names(fake_cloud):
+    attachable(fake_cloud, running=("b1-0", "b1-1-retry1"))
+    provision(FakeShell(), gpus=0, lease_id="held")
+    assert fake_cloud["servers"] == []  # nothing launched: b1-1 runs as b1-1-retry1
 
 
 def test_an_attached_lease_reuses_its_servers_and_is_kept(fake_cloud):
@@ -263,6 +265,22 @@ def test_a_failure_on_an_attached_lease_does_not_delete_it(fake_cloud):
     with pytest.raises(TimeoutError):
         provision(FailingSsh(), gpus=0, lease_id="held", ssh_timeout=0)
     assert not fake_cloud["deleted"]
+
+
+def test_a_slow_build_is_waited_for_through_python_chis_timeout():
+    class Slow:
+        name, calls = "s", 0
+
+        def wait(self, show=None):
+            Slow.calls += 1
+            if Slow.calls < 3:
+                raise RuntimeError("Timeout waiting for server to reach ACTIVE status")
+
+    chameleon.wait_for_server(Slow(), waits=3)
+    assert Slow.calls == 3
+    Slow.calls = 0
+    with pytest.raises(RuntimeError, match="Timeout"):
+        chameleon.wait_for_server(Slow(), waits=2)
 
 
 def test_lease_ends_are_read_as_utc_whatever_python_chi_returns():

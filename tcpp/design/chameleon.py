@@ -303,7 +303,9 @@ class Cluster:
         first host is not the head starts its own Spark cluster from that host. Chameleon
         images run firewalld admitting only SSH, which would block Spark, NCCL and iperf3
         between nodes, so each node puts the others' private addresses in firewalld's
-        trusted zone for the life of the lease.
+        trusted zone for the life of the lease. Both the running and the permanent rules:
+        a runtime rule alone is lost when firewalld reloads, which cut one CHI@NCAR node
+        off from its peers' shuffle fetches mid-lease (2026-12-08).
         """
         key = self.run(self.head, "test -f ~/.ssh/id_cluster || ssh-keygen -q -t ed25519 -N '' "
                                   "-f ~/.ssh/id_cluster; cat ~/.ssh/id_cluster.pub").stdout.strip()
@@ -315,8 +317,9 @@ class Cluster:
                       f"printf %s {shlex.quote(config)} >> ~/.ssh/config")
         peers = " ".join(self.hosts)
         firewall = ("if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state "
-                    f">/dev/null 2>&1; then for peer in {peers}; do sudo firewall-cmd "
-                    "--zone=trusted --add-source=$peer/32 >/dev/null 2>&1 || true; done; fi")
+                    f">/dev/null 2>&1; then for peer in {peers}; do for keep in '' "
+                    "--permanent; do sudo firewall-cmd $keep --zone=trusted "
+                    "--add-source=$peer/32 >/dev/null 2>&1 || true; done; done; fi")
         self.run_all(f"{trust}; {ssh_config}; {firewall}")
         if len(self.hosts) > 1:
             self.run(self.head, " && ".join(
@@ -357,6 +360,21 @@ def _server_address(server, kind: str) -> str:
     raise RuntimeError(f"server {server.name} has no {kind} address")
 
 
+def wait_for_server(server, waits: int = 3) -> None:
+    """Wait for a launch to end, in ACTIVE or ERROR, through up to ``waits`` of python-chi's
+    timeouts (20 minutes each). It raises on its timeout although the server may still be
+    building, as one of eight at CHI@NCAR was after 20 minutes (2026-12-08)."""
+    for attempt in range(1, waits + 1):
+        try:
+            server.wait(show=None)  # returns, without raising, on ERROR
+            return
+        except Exception as error:  # noqa: BLE001 - python-chi's ServiceError on timeout
+            if "Timeout" not in str(error) or attempt == waits:
+                raise
+            print(f"server {server.name} still building after a wait; waiting again",
+                  flush=True)
+
+
 def lease_end(reservation) -> datetime:
     """A python-chi lease's end, in UTC: Blazar gives it as text, python-chi sometimes not."""
     end = reservation.end_date
@@ -384,6 +402,7 @@ def provision(
     launch_attempts: int = 3,
     retry_wait: float = 300.0,
     lease_id: str | None = None,
+    build_waits: int = 3,
 ) -> Cluster:
     """Reserve ``nodes`` nodes and return them as a reachable `Cluster`.
 
@@ -418,14 +437,20 @@ def provision(
 
         reservation_id = reservation.node_reservations[0]["id"]
 
+        running = []
+        if attached:
+            running = [s for s in server.list_servers()
+                       if s.name.startswith(f"{name}-") and s.status in ("ACTIVE", "BUILD")]
+
         def existing(server_name: str):
-            if not attached:
-                return None
-            try:
-                found = server.get_server(server_name)
-            except Exception:  # noqa: BLE001 - not there yet
-                return None
-            return found if found.status == "ACTIVE" else None
+            """The server running as ``server_name`` or a relaunch of it (``-retryN``).
+
+            One still building is waited for below, not launched twice.
+            """
+            for found in running:
+                if found.name == server_name or found.name.startswith(f"{server_name}-retry"):
+                    return found
+            return None
 
         def launch(server_name: str):
             launched = server.Server(server_name, reservation_id=reservation_id,
@@ -437,7 +462,7 @@ def provision(
         servers = [existing(f"{name}-{i}") or launch(f"{name}-{i}") for i in range(nodes)]
         for i in range(nodes):
             for attempt in range(1, launch_attempts + 1):
-                servers[i].wait(show=None)  # returns, without raising, on ERROR
+                wait_for_server(servers[i], build_waits)
                 if servers[i].status == "ACTIVE":
                     break
                 fault = _server_fault(servers[i])

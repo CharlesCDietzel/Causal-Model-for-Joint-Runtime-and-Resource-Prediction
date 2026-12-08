@@ -9,7 +9,7 @@ import pandas as pd
 
 from tcpp.collect.store import config_from_row
 from tcpp.forms import optypes
-from tcpp.mechanisms import tier1
+from tcpp.mechanisms import tier1, tier2
 from tcpp.model import Config, Hardware, Job, Stage, config_arrays, stack_configs
 
 HISTORICAL_WEIGHT = 0.5
@@ -278,7 +278,9 @@ def build_fit_data(
         V_out=stages["V_out"].to_numpy(dtype=float),
         n=stages["n"].to_numpy(dtype=float),
         S=stages["S"].to_numpy(dtype=float),
-        g=stages["g"].to_numpy(dtype=float),
+        # As the model clips it: a stage of one tiny task can spend all of it in GC
+        # (query 25 on compute_zen5_grado), and 1 / (1 - g) would be infinite.
+        g=np.clip(stages["g"].to_numpy(dtype=float), 0.0, tier2.MAX_GC_FRACTION),
         T_k=free_stage_times(stages, busy),
         C=stages["C"].to_numpy(dtype=float),
         busy=busy,

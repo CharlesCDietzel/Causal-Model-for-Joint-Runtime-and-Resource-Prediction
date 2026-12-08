@@ -84,7 +84,11 @@ TPCDS_SCALE_BYTES = 330e6
 PARTS, SCALES = "parts", "scales"  # how a dataset grows with the input fraction
 REMOTE_RESULTS = "/home/cc/tcpp-results"
 PYTHON = "/home/cc/tcpp/.venv/bin/python"
-E, C_E = 4, 8  # executors per machine and cores per executor: 32 of the node's cores
+# Executors per machine and cores per executor: one task slot per hardware thread on
+# compute_zen5_grado (16, SMT off). Leases 1-3, the smoke lease and the first profiling
+# run (41f8b5d1, 2026-12-08) used 8 cores per executor; manifests record their layout
+# ("e", "c_e"), which ingest reads.
+E, C_E = 4, 4
 GENEROUS_MIB = 32 * 1024  # at most; less if 4 executors, the driver and the OS would not fit
 SMALL_HEAP_MIB = 2 * 1024
 DRIVER_MIB = 8 * 1024
@@ -356,7 +360,7 @@ def characteristics(p: Planned) -> dict[str, float]:
 
 
 def config(p: Planned, machine: Machine, generous: int, skew: dict,
-           sizes: dict | float | None = None) -> Config:
+           sizes: dict | float | None = None, layout: tuple[int, int] = (E, C_E)) -> Config:
     """p's configuration. s is the bytes on disk p reads (`input_size`).
 
     Until a lease measures the files, each dataset's uncompressed estimate stands in.
@@ -368,7 +372,8 @@ def config(p: Planned, machine: Machine, generous: int, skew: dict,
         d["skew"] = skew[job.key]
     s, file_bytes, inputs = input_size(p, as_sizes(sizes))
     return Config(s=s, file_bytes=file_bytes, inputs=inputs, m=p.m, machine=machine,
-                  M_e=(p.M_e_mib or generous) * MiB, e=E, c_e=C_E, p=job.params, d=d,
+                  M_e=(p.M_e_mib or generous) * MiB, e=layout[0], c_e=layout[1],
+                  p=job.params, d=d,
                   shuffle_partitions=SHUFFLE_PARTITIONS, **extra)
 
 
@@ -424,13 +429,14 @@ def worker_memory_mib(planned: list[Planned], generous: int) -> int:
 
 
 def ingest(out: Path, p: Planned, machine: Machine, generous: int, skew: dict,
-           run_id: str | None = None, sizes: dict | float | None = None):
+           run_id: str | None = None, sizes: dict | float | None = None,
+           layout: tuple[int, int] = (E, C_E)):
     events = sorted((out / (run_id or p.run_id) / "events").glob("*.jsonl"))
     if not events:
         return None
     job = JOBS[p.job]
     return store.ingest_listener(store.read_events(events[0]),
-                                 config(p, machine, generous, skew, sizes),
+                                 config(p, machine, generous, skew, sizes, layout),
                                  run_id or p.run_id, job.job_id, job.family, dataset=p.dataset)
 
 
@@ -738,7 +744,8 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
             extra["file_bytes"] = sizes.get(DATASET, {}).get("file_bytes")
             print(f"wave {number} data ready after {(time.time() - started) / 60:.0f} min "
                   f"({extra['data_minutes'][-1]:.1f} min); skew {skew}", flush=True)
-            for p in [p for p in wave if p.rho is not None]:
+            # Runs whose memory is set already (retries of failed runs) keep it.
+            for p in [p for p in wave if p.rho is not None and not (p.f_spark or p.M_e_mib)]:
                 try:
                     set_memory(p, out, machine, generous, skew, measured, sizes)
                 except (RuntimeError, ValueError, KeyError) as error:
@@ -871,7 +878,7 @@ def summarize(out: Path) -> pd.DataFrame:
         record = entry.get("record") or {}
         row = {"run_id": run_id, **fields, "phase": p.phase, "ok": record.get("ok"),
                "note": record.get("note", ""), **_log_counts(out / run_id / "driver.log")}
-        tables = (ingest(out, p, machine, generous, skew, run_id, sizes)
+        tables = (ingest(out, p, machine, generous, skew, run_id, sizes, layout(manifest))
                   if record else None)
         if tables is not None:
             runs, stages, tasks = tables
@@ -903,7 +910,7 @@ def summarize(out: Path) -> pd.DataFrame:
         frame["spill_per_byte"] = frame["spill_disk"] / frame["input_bytes"]
         U_e = frame["f_spark"].fillna(0.6) * (frame["M_e_mib"].fillna(generous) * MiB
                                                - 300 * MiB)
-        frame["rho_achieved"] = (C_E * frame["W"] + frame["C"]) / U_e
+        frame["rho_achieved"] = (layout(manifest)[1] * frame["W"] + frame["C"]) / U_e
     return frame
 
 
@@ -964,12 +971,17 @@ def file_bytes_from_reads(out: Path, manifest: dict, machine: Machine) -> float:
             continue
         p = planned_from(entry)
         tables = ingest(out, p, machine, manifest.get("generous_mib", GENEROUS_MIB),
-                        manifest.get("skew", {}), entry["run_id"])
+                        manifest.get("skew", {}), entry["run_id"], layout=layout(manifest))
         if tables is not None and p.files:
             sizes.append(float(tables[1]["V_read"].max()) / p.files)
     if not sizes:
         raise SystemExit(f"{out} has no file size and no Sort run to infer it from")
     return min(sizes)
+
+
+def layout(manifest: dict) -> tuple[int, int]:
+    """(executors per machine, cores per executor) a lease ran with."""
+    return int(manifest.get("e", 4)), int(manifest.get("c_e", 8))
 
 
 def ingest_store(args) -> None:
@@ -1004,7 +1016,7 @@ def ingest_store(args) -> None:
             **record, "hosts": tuple(record["hosts"]), "co_runners": tuple(record["co_runners"])}))
         job = JOBS[p.job]
         events = sorted((out / entry["run_id"] / "events").glob("*.jsonl"))
-        cfg = config(p, machine, generous, skew, sizes)
+        cfg = config(p, machine, generous, skew, sizes, layout(manifest))
         used = len(task_hosts(out / entry["run_id"]))
         if used > p.m:
             # Workers outside the partition joined it (the smoke lease's one-machine runs

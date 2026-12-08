@@ -78,7 +78,7 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
     else:
         g = tier2.gc_fraction(rho, x["M_e"], th["gamma0"], th["gamma1"], th["gamma2"],
                               th["g_max"])
-    g = jnp.clip(g * jnp.exp(eps("g")), 0.0, 0.95)
+    g = jnp.clip(g * jnp.exp(eps("g")), 0.0, tier2.MAX_GC_FRACTION)
     # Share of cached partitions recomputed per iteration, from cache pressure.
     r = st["reads_cache"] * tier2.h(C / x["U_e"], th["tau"])
 

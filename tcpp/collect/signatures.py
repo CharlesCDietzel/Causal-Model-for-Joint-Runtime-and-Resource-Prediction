@@ -24,6 +24,10 @@ _PLAN_ID = re.compile(r"\[(?:plan_id|id)=\d+\]|\(\d+\)|\*\(\d+\)|\bcodegen id\s*
 _QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[LDFSBY]?(?![\w.])")
 _PATH = re.compile(r"\b(?:hdfs|file|s3a?)://\S+|/[\w./-]+")
+# A file index over several root paths prints the first and a count ("[file:/a/x.parquet,
+# ... 3 entries]"); over one, the path alone. Query 25's small tables are one file at
+# scale factors 1-2 and several from 8, so without this the same plan hashed differently.
+_ENTRIES = re.compile(r", \.\.\. \d+ entries")
 _SPACE = re.compile(r"\s+")
 _TREE_PREFIX = re.compile(r"^[\s:+\-|]*")
 _NODE_ID = re.compile(r"\((\d+)\)\s*$")
@@ -108,7 +112,8 @@ def normalize_plan(plan: str) -> str:
     for line in _cut_nested_caches(plan).splitlines():
         if line.startswith(("== ", "(")) and "Statistics" in line:
             continue
-        text = _PATH.sub("<path>", line)
+        text = _ENTRIES.sub("", line)
+        text = _PATH.sub("<path>", text)
         text = _QUOTED.sub("?", text)
         text = _PLAN_ID.sub("", text)
         text = _EXPR_ID.sub("", text)

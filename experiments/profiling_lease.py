@@ -2,10 +2,11 @@
 
 On 2026-12-07 the target machine type moved from compute_cascadelake_r at CHI@UC, which
 rarely had 8 nodes free, to compute_zen5_grado at CHI@NCAR (AMD EPYC 4545P, 16 cores and
-32 threads, 64 GiB, 960 GB NVMe). Profiling must run on the target type, so every v1 job
-is profiled again here, and the UC runs become another machine type's history. The
-executor layout stays 4 executors of 8 cores (32 task slots, one per hardware thread);
-generous executor memory falls from 32 GiB to about 10 GiB (`mr.generous_mib`). One
+16 hardware threads with SMT off, 64 GiB, 960 GB NVMe). Profiling must run on the target
+type, so every v1 job is profiled again here, and the UC runs become another machine
+type's history. Executors are 4 of 4 cores, 16 task slots, one per hardware thread; the
+first run on this lease used 4 of 8, so two tasks shared each thread, and was replaced.
+Generous executor memory falls from 32 GiB to about 9 GiB (`mr.generous_mib`). One
 8-node lease, three waves:
 
 1. Generous runs, which need nothing measured first:
@@ -13,8 +14,8 @@ generous executor memory falls from 32 GiB to about 10 GiB (`mr.generous_mib`). 
      25 at scale factors 1 and 2: dsdgen writes whole scale factors of S = 100).
    - Phase B: a cost-weighted D-optimal design over {1, 2, 4, 8}% x {2, 4, 8} machines
      (`profiling.phase_b`), each configuration run twice. Machine counts 2, 4 and 8 let
-     the coordination forms be selected, and test the concurrency rule at 4 tasks per
-     executor (64 shuffle partitions over 16 executors).
+     the coordination forms be selected, and test the concurrency rule where a stage
+     fills only part of the slots (64 shuffle partitions over 8 machines' 128).
    - Sizing, as the smoke lease did on UC: each job at 8% and 25% on 8 machines, which
      time this machine type and plan wave 3.
    - The probe check: K-Means and Sort at 4% on two machines without the idle full-GC
@@ -22,8 +23,9 @@ generous executor memory falls from 32 GiB to about 10 GiB (`mr.generous_mib`). 
      kept from shrinking) lower peak memory.
 2. Phase A step 2 at 2% on one machine, at rho in {0.8, 1.25, 2, 4}, reached by shrinking
    spark.memory.fraction, with W and C from wave 1's generous run of the same job, at
-   executor memories of about 10 (generous), 6, 4 and 2 GiB, less the levels the job's
-   user-memory floor rules out (`profiling.user_memory_floor`). Four heap levels let
+   executor memories of about 9 (generous), 6, 4 and 2 GiB, less the levels the job's
+   user-memory floor rules out (`profiling.user_memory_floor`; at 4 tasks per executor,
+   none does). Four heap levels let
    GC's rho and heap terms separate. A run below the page or user-memory floor is
    skipped, not run.
 3. Full size (`smoke.full_size`): each job at 100% on 8 machines if the line through its
@@ -42,13 +44,19 @@ servers if they are up, and leaves the lease and its servers running at the end.
         --key-name NAME --key-file PATH [--floating-ip IP] [--lease-id ID]
     uv run python experiments/profiling_lease.py ingest results/profiling/<lease id> \\
         [--store results/store]
+    source <ncar openrc> && uv run python experiments/profiling_lease.py retry \\
+        results/profiling/<lease id> --key-name NAME --key-file PATH --lease-id ID
+    uv run python experiments/profiling_lease.py ingest results/profiling-retry/<time>/<lease id>
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import warnings
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import memory_regime as mr
@@ -59,10 +67,11 @@ from tcpp.design import chameleon, profiling
 from tcpp.model import GiB, MiB
 
 RESULTS = Path("results/profiling")
+RETRIES = Path("results/profiling-retry")  # its own root: a lease's manifest is per directory
 NODES = 8
 STEP1_FRACTIONS = {"tpcds_q25": (0.01, 0.02)}  # else profiling.DEFAULT_FRACTIONS
 STEP2_FRACTION = 0.02
-HEAPS_MIB = (None, 6 * 1024, 4 * 1024, 2 * 1024)  # None: generous, about 10 GiB
+HEAPS_MIB = (None, 6 * 1024, 4 * 1024, 2 * 1024)  # None: generous, about 9 GiB
 PHASE_B_FRACTIONS = (0.01, 0.02, 0.04, 0.08)
 PHASE_B_MACHINES = (2, 4, 8)
 REPLICATES = 2
@@ -77,7 +86,9 @@ SIZING = {
     "sort": (0.185, 1.153),
     "tpcds_q25": (0.291, 0.071),
 }
-ZEN5_SLOWDOWN = 2.0  # 16 cores against the UC node's 32 in use, until this lease times it
+# The UC node ran 32 slots; this one runs 16. The first run here took about 0.7 times the
+# UC times at 32 slots (2 per thread); 2 keeps the time limits safe at half the slots.
+ZEN5_SLOWDOWN = 2.0
 START_MINUTES = 1.0  # cluster start-up and log fetching per run (measured median 0.7)
 SPILL_FACTOR = 1.75
 LEASE_HOURS = 6.0  # a cap, when the script makes its own lease
@@ -181,6 +192,42 @@ def full_size(progress: mr.Progress) -> list[mr.Planned]:
     for p in chosen:
         p.hours = max(p.hours or 0.0, minutes(p.job, p.fraction, p.m) / 60)
     return chosen
+
+
+def failed_runs(out: Path) -> list[mr.Planned]:
+    """The runs of a lease's results that failed, as planned, for `retry`.
+
+    Step 2 runs keep the f_spark and M_e the lease set from their basis run, which the
+    retry's results directory does not hold (`mr.run` sets memory only when unset).
+    """
+    manifest = json.loads((Path(out) / "manifest.json").read_text())
+    return [mr.planned_from(entry) for entry in manifest["runs"]
+            if entry.get("record") and entry["record"].get("returncode") != 0]
+
+
+def reruns(out: Path, run_ids: list[str]) -> list[mr.Planned]:
+    """Runs to run again as planned, under the same ids, replacing them.
+
+    For runs an environment fault spoiled, whatever their outcome: on lease 41f8b5d1, 15
+    runs between 06:21 and 06:38 UTC ran on the head alone, because the head had lost its
+    firewall rules and no other worker could reach its master.
+    """
+    manifest = json.loads((Path(out) / "manifest.json").read_text())
+    planned = {entry["run_id"]: mr.planned_from(entry) for entry in manifest["runs"]}
+    return [planned[run_id] for run_id in run_ids]
+
+
+def repeats(out: Path, run_ids: list[str]) -> list[mr.Planned]:
+    """Another replicate of each run: for a time that looks off, check, do not drop."""
+    manifest = json.loads((Path(out) / "manifest.json").read_text())
+    planned = [mr.planned_from(entry) for entry in manifest["runs"]]
+    runs = []
+    for run_id in run_ids:
+        p = next(p for p in planned if p.run_id == run_id)
+        first = replace(p, replicate=0).run_id
+        taken = {q.replicate for q in planned if replace(q, replicate=0).run_id == first}
+        runs.append(replace(p, replicate=max(taken) + 1))
+    return runs
 
 
 def store_runs(path: Path = mr.STORE):
@@ -289,6 +336,16 @@ def main() -> None:
     go.add_argument("--key-file", required=True)
     go.add_argument("--floating-ip")
     go.add_argument("--lease-id", help="attach to this active lease and keep it afterwards")
+    again = sub.add_parser("retry", help="rerun a lease's failed runs on the same lease")
+    again.add_argument("out", help="the lease's results directory")
+    again.add_argument("--key-name", required=True)
+    again.add_argument("--key-file", required=True)
+    again.add_argument("--floating-ip")
+    again.add_argument("--lease-id", required=True)
+    again.add_argument("--repeat", nargs="*", default=[],
+                       help="run ids of successful runs to run once more, as replicates")
+    again.add_argument("--rerun", nargs="*", default=[],
+                       help="run ids to run again under the same ids, replacing them")
     load = sub.add_parser("ingest")
     load.add_argument("out")
     load.add_argument("--store", default=str(mr.STORE))
@@ -298,6 +355,14 @@ def main() -> None:
     elif args.command == "run":
         mr.run(args, plan=waves, name="tcpp-zen5", results=RESULTS, hours=LEASE_HOURS,
                nodes=NODES)
+    elif args.command == "retry":
+        out = Path(args.out)
+        failed = failed_runs(out) + reruns(out, args.rerun) + repeats(out, args.repeat)
+        print(f"retrying {len(failed)} runs: {[p.run_id for p in failed]}", flush=True)
+        # Each retry has a directory of its own, since a lease's manifest is per directory.
+        results = RETRIES / datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        mr.run(args, plan=lambda: [failed], name="tcpp-zen5", results=results,
+               hours=LEASE_HOURS, nodes=NODES)
     else:
         mr.ingest_store(args)
 

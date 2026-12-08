@@ -226,8 +226,10 @@ def test_profiling_lease_covers_phase_a_and_b_for_every_v1_job():
     # Step 2 needs each job's generous 2% run from wave 1, on the same lease.
     assert {p.basis for p in second} <= set(ids)
     heaps = {(p.job, p.heap_mib) for p in second}
-    assert {("kmeans", None), ("kmeans", 6144), ("kmeans", 4096), ("sort", 2048)} <= heaps
-    assert ("logreg", 2048) not in heaps  # under the default user-memory floor at any f_spark
+    assert {("kmeans", None), ("kmeans", 6144), ("kmeans", 4096), ("logreg", 2048)} <= heaps
+    # At 4 tasks per executor every job's floor allows 2 GiB; at 8, only Sort's would.
+    assert pl.heap_allowed("sort", 2048) and pl.heap_allowed("kmeans", 2048)
+    assert not pl.heap_allowed("kmeans", 1024)
     assert all(p.hours_p75 > 0 for p in first + second)
 
 
@@ -267,9 +269,9 @@ def test_step2_runs_below_a_jobs_user_memory_floor_are_skipped(tmp_path):
         mr.set_memory(p, tmp_path, None, mr.GENEROUS_MIB, {}, measured)
         return p
 
-    assert at("sort", 0.8, 2048).f_spark < 0.3  # Sort's floor allows 2 GiB executors
+    assert at("sort", 0.8, 1536).f_spark < 0.3  # Sort's floor allows 1.5 GiB executors
     with pytest.raises(ValueError, match="user memory"):
-        at("kmeans", 0.8, 2048)  # K-Means' does not
+        at("kmeans", 0.8, 1536)  # K-Means' does not
     assert profiling.user_memory_floor("sort") < profiling.user_memory_floor("kmeans")
 
 
@@ -280,6 +282,29 @@ def test_fits_use_the_target_machine_type_unless_told_otherwise():
                          "machine_type": [store.TARGET_MACHINE_TYPE, "compute_cascadelake_r"]})
     assert list(store.on_machine(runs)["run_id"]) == ["a"]
     assert len(store.on_machine(runs, None)) == 2
+
+
+def test_runs_are_ingested_with_the_layout_their_lease_ran():
+    assert mr.layout({"e": 4, "c_e": 8}) == (4, 8)  # leases 1-3, smoke, first zen5 run
+    assert mr.layout({}) == (4, 8)
+    assert (mr.E, mr.C_E) == (4, 4)  # one task slot per hardware thread on zen5_grado
+    cfg = mr.config(mr.Planned("sort", 0.02, 1), mr.Machine("t", 16, 64 * GiB, 0.0, 0.0),
+                    mr.GENEROUS_MIB, {}, layout=(4, 8))
+    assert cfg.c_e == 8
+
+
+def test_retries_rerun_only_failed_runs_with_their_memory(tmp_path):
+    ok, bad = mr.Planned("sort", 0.02, 1), mr.Planned("kmeans", 0.02, 1, 2.0, mr.FRACTION, 4096)
+    bad.f_spark, bad.M_e_mib = 0.05, 4096
+    def record(p, rc):
+        return RunRecord(p.run_id, p.job, "A", "lease", ("h",), "partitioned", (), 0.0, 1.0,
+                         rc, "")
+
+    mr.save(tmp_path, [ok, bad], [record(ok, 0), record(bad, 1)], {})
+    again = pl.failed_runs(tmp_path)
+    assert [p.run_id for p in again] == [bad.run_id] and again[0].f_spark == 0.05
+    assert [p.run_id for p in pl.repeats(tmp_path, [ok.run_id])] == ["sort-2pct-m1-gen-r2"]
+    assert [p.run_id for p in pl.repeats(tmp_path, [bad.run_id])] == [bad.run_id + "-r2"]
 
 
 # External data for the baselines (experiments/external.py).

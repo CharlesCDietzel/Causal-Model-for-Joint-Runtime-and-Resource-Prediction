@@ -275,6 +275,13 @@ the store for machine transfer. Phase B's D-optimal design had scaled each candi
 itself, so it chose by cost alone; it now scales over the candidate grid and counts the
 runs a job already has on the target.
 
+**Profiling on the new target ran** (lease 41f8b5d1, 2026-12-08), at 4 executors of 4
+cores (one task slot per hardware thread; SMT is off). 164 runs, each on its planned
+machine count after 15 that a firewall fault confined to one host were rerun. In-sample
+runtime MAPE is 2.6–7% for four jobs and 22% for query 25, which is overpredicted in every
+run; peak memory 6–19% (`results/fit/20261208-014427`). Selection now picks a constant GC
+form and c0 + log(relu(1 − 1/ρ)) for spill, both awaiting review.
+
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
 they saw five settings and missed `f_spark`, which leases 2 and 3 shrank in 94 of 159 runs.

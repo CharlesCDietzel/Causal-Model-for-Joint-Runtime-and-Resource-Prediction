@@ -5,6 +5,8 @@ from __future__ import annotations
 from tcpp.model import GiB, array_namespace, sigmoid
 
 MIN_PRESSURE = 1e-9
+# The largest GC share of task time the model allows: compute scales by 1 / (1 - g).
+MAX_GC_FRACTION = 0.95
 
 
 def working_set(V, n, skew, omega0, omega1, omega2, omega3=0.0, dr=0.0):

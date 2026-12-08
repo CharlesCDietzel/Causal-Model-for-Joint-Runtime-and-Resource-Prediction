@@ -1,0 +1,15 @@
+{
+  "compute_zen5_grado": {
+    "bus": {},
+    "gpus": 0,
+    "machine": {
+      "cores": 16,
+      "disk_bytes_s": 1991632896.0,
+      "errors": "",
+      "memory_bytes": 64881860608.0,
+      "net_bytes_s": 2941926738.125
+    },
+    "measured_at": "2026-12-08T04:31:49+00:00",
+    "node_type": "compute_zen5_grado"
+  }
+}
