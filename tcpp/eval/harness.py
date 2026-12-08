@@ -10,6 +10,7 @@ which slots into ``evaluate``.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -194,14 +195,25 @@ class ErnestGpu:
         return self._design(N) @ self.coefficients
 
 
-def _train_gbm(features: np.ndarray, target: np.ndarray) -> lgb.Booster:
-    settings = {"objective": "regression", "verbosity": -1, "num_leaves": 7,
+# Baseline settings. They are frozen (frozen.BASELINE_SETTINGS), as the baselines are.
+GBM_SETTINGS = {"objective": "regression", "verbosity": -1, "num_leaves": 7,
                 "min_data_in_leaf": 2, "min_data_in_bin": 1, "seed": 0,
                 "deterministic": True, "force_row_wise": True,
                 # Dozens of rows: OpenMP spin-waiting makes the default ~500x slower.
                 "num_threads": 1}
-    return lgb.train(settings, lgb.Dataset(features, target, params={"verbose": -1}),
-                     num_boost_round=100)
+GBM_ROUNDS = 100
+# C3O's GradientBoosting (learning rate, trees), and its optimistic model's GBM parts for
+# the context and the speedup curve. C3O fixes no seed; the port uses C3O_SEED.
+C3O_GBM = (0.1, 1000)
+C3O_OPTIMISTIC_GBM = ((0.05, 300), (0.5, 50))
+C3O_SEED = 0
+BELL_NEIGHBOURS = 3
+KS_PLUS_SEGMENTS = 4
+
+
+def _train_gbm(features: np.ndarray, target: np.ndarray) -> lgb.Booster:
+    return lgb.train(GBM_SETTINGS, lgb.Dataset(features, target, params={"verbose": -1}),
+                     num_boost_round=GBM_ROUNDS)
 
 
 @dataclass
@@ -237,7 +249,7 @@ class BlackBoxGbm:
 # configuration.
 
 
-def _c3o_gbm(learning_rate: float = 0.1, n_estimators: int = 1000):
+def _c3o_gbm(learning_rate: float = C3O_GBM[0], n_estimators: int = C3O_GBM[1]):
     """C3O's GradientBoosting: standardized features, scikit-learn's GBM on runtime."""
     from sklearn.ensemble import GradientBoostingRegressor
     from sklearn.pipeline import Pipeline
@@ -246,7 +258,7 @@ def _c3o_gbm(learning_rate: float = 0.1, n_estimators: int = 1000):
     return Pipeline([("ss", StandardScaler()),
                      ("gb", GradientBoostingRegressor(learning_rate=learning_rate,
                                                       n_estimators=n_estimators,
-                                                      random_state=0))])
+                                                      random_state=C3O_SEED))])
 
 
 def _c3o_poly3():
@@ -324,7 +336,8 @@ class _C3OOptimistic:
 
 C3O_MODELS = {
     "basic_optimistic": lambda: _C3OOptimistic(_c3o_linear(), _c3o_poly3()),
-    "optimistic_gbm": lambda: _C3OOptimistic(_c3o_gbm(0.05, 300), _c3o_gbm(0.5, 50)),
+    "optimistic_gbm": lambda: _C3OOptimistic(_c3o_gbm(*C3O_OPTIMISTIC_GBM[0]),
+                                             _c3o_gbm(*C3O_OPTIMISTIC_GBM[1])),
     "gbm": _c3o_gbm,
     "ernest": _C3OErnest,
 }
@@ -406,7 +419,7 @@ def C3OOptimistic() -> C3O:  # noqa: N802
 class Bell:
     """Bell's selection: parametric Ernest or nearest-neighbor, picked by cross-validation."""
 
-    neighbours: int = 3
+    neighbours: int = BELL_NEIGHBOURS
     parametric: Ernest | None = None
     train: pd.DataFrame | None = None
     use_parametric: bool = True
@@ -437,6 +450,38 @@ class Bell:
         if self.use_parametric:
             return self.parametric.predict(test)
         return self._local(self.train, test)
+
+
+@dataclass
+class PerJob:
+    """A copy of ``prototype`` fitted to each job's runs alone.
+
+    Ernest and Bell model one application from its own runs, as published; fitted to
+    several jobs at once, they would average the jobs. A test run of a job with no
+    training runs gets NaN, which leaves the baseline out of the frozen comparisons.
+    """
+
+    prototype: Baseline
+    fitted: dict = field(default_factory=dict)  # job -> fitted copy
+
+    @staticmethod
+    def _jobs(frame: pd.DataFrame):
+        if "job_id" not in frame:
+            return [(None, frame)]
+        return list(frame.groupby("job_id", sort=False))
+
+    def fit(self, train):
+        self.fitted = {job: copy.deepcopy(self.prototype).fit(rows)
+                       for job, rows in self._jobs(train)}
+        return self
+
+    def predict(self, test):
+        test = test.reset_index(drop=True)
+        predicted = np.full(len(test), np.nan)
+        for job, rows in self._jobs(test):
+            if job in self.fitted:
+                predicted[rows.index] = self.fitted[job].predict(rows)
+        return predicted
 
 
 @dataclass
@@ -517,7 +562,7 @@ class KsPlusSegments:
     """
 
     memory: pd.DataFrame
-    k: int = 4
+    k: int = KS_PLUS_SEGMENTS
     peaks: list[np.ndarray] | None = None  # per segment: (intercept, slope, offset)
     runtime: np.ndarray | None = None
 
@@ -593,11 +638,14 @@ def evaluate(
     """Score TCPP and each baseline on one split, overall and for the worst job.
 
     ``final`` scores a split for the record: every test run must be an evaluation run
-    collected after the freeze (`frozen.check_test_runs`), and the report carries the
-    verdicts of the frozen success targets for every milestone.
+    collected after the freeze (`frozen.check_test_runs`), ``baselines`` must hold the
+    frozen set (`frozen_baselines`; others, such as `reported_baselines`, are scored
+    beside it), and the report carries the verdicts of the frozen success targets for
+    every milestone.
     """
     if final:
         frozen.check_test_runs(test)
+        check_frozen_baselines(baselines)
     observed = test["T"].to_numpy(float)
     predicted = tcpp_predict(test)
     T = predicted["T"]
@@ -626,13 +674,66 @@ def evaluate(
 
 def default_baselines() -> dict[str, Baseline]:
     return {
-        "ernest": Ernest(),
-        "bell": Bell(),
+        "ernest": PerJob(Ernest()),
+        "bell": PerJob(Bell()),
         "c3o": C3O(),
         "c3o_gbm": C3OGbm(),
         "c3o_optimistic": C3OOptimistic(),
         "black_box_gbm": BlackBoxGbm(),
     }
+
+
+def frozen_baselines(corpus: pd.DataFrame) -> dict[str, Baseline]:
+    """The frozen baseline set (`frozen.BASELINES`), each as published.
+
+    ``corpus`` is C3O's runs (`experiments/external.py`, `c3o_corpus`), which Bellamy
+    pretrains on, as published.
+    """
+    from tcpp.eval.bellamy import Bellamy
+
+    _check_corpus(corpus)
+    made = {"ernest": PerJob(Ernest()), "bell": PerJob(Bell()), "c3o": C3O(),
+            "bellamy": Bellamy(corpus=corpus), "black_box_gbm": BlackBoxGbm()}
+    assert tuple(made) == frozen.BASELINES
+    return made
+
+
+def reported_baselines() -> dict[str, Baseline]:
+    """C3O's models alone: reported beside the frozen set, never its best baseline."""
+    made = {"c3o_gbm": C3OGbm(), "c3o_optimistic": C3OOptimistic()}
+    assert tuple(made) == frozen.REPORTED_BASELINES
+    return made
+
+
+def _check_corpus(corpus: pd.DataFrame | None) -> None:
+    if corpus is None or not len(corpus) or not (
+            corpus["job_id"].astype(str).str.startswith("c3o_").any()):
+        raise ValueError("Bellamy pretrains with C3O's runs: pass "
+                         "experiments/external.py's c3o_corpus()")
+
+
+# The fields that configure a baseline, as opposed to what fitting sets.
+_SETTING_FIELDS = ("target", "exclude", "log_target", "models", "neighbours", "epochs",
+                   "trials", "rungs", "seed")
+
+
+def check_frozen_baselines(baselines: dict[str, Baseline] | None) -> None:
+    """Raise unless ``baselines`` holds every frozen baseline, configured as frozen."""
+    baselines = baselines or {}
+    missing = [label for label in frozen.BASELINES if label not in baselines]
+    if missing:
+        raise ValueError(f"final scoring needs the frozen baselines (frozen_baselines); "
+                         f"missing: {missing}")
+    wanted = frozen_baselines(getattr(baselines["bellamy"], "corpus", None))
+    for label in frozen.BASELINES:
+        given, expected = baselines[label], wanted[label]
+        if isinstance(given, PerJob) and isinstance(expected, PerJob):
+            given, expected = given.prototype, expected.prototype
+        changed = [name for name in _SETTING_FIELDS
+                   if getattr(given, name, None) != getattr(expected, name, None)]
+        if type(given) is not type(expected) or changed:
+            raise ValueError(f"baseline {label} differs from the frozen one: "
+                             f"{type(given).__name__} {changed}")
 
 
 def all_baselines(corpus: pd.DataFrame | None = None) -> dict[str, Baseline]:

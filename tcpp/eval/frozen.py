@@ -1,10 +1,12 @@
 """What was fixed before any test split is scored (ARCHITECTURE.md, Evaluation plan: Freeze).
 
-Three things are frozen:
+Four things are frozen:
 
 - **Thresholds**: every constant that decides which forms, edges or runs discovery keeps.
   tests/test_frozen.py fails when a live constant differs from THRESHOLDS, so none can
   change silently: a change needs an entry in CHANGES and in ARCHITECTURE.md.
+- **Baselines** (frozen 2026-12-07): the set the best baseline is taken from, each as
+  published, and their settings (BASELINE_SETTINGS, under the same drift test).
 - **Test runs**: only evaluation runs that started after FROZEN_AT may be scored as test
   data. The held-out runs of earlier leases shaped two rule changes (the machine-count
   rule and keeping warm-up out of stage-level selection), so they are development data.
@@ -63,6 +65,48 @@ THRESHOLDS = {
 }
 
 
+# Baselines. A split's best baseline is the one of BASELINES with the lowest MAPE over the
+# split's test runs: one method for every job, as a practitioner would pick, not the best
+# per job. Each runs as published: C3O with its own leave-one-out choice among its four
+# models, Bellamy pretrained with C3O's runs. REPORTED_BASELINES, C3O's models alone, are
+# scored beside them but never chosen as the best: choosing among them by test error is a
+# choice C3O cannot make, and with about 20 test runs the least of several noisy errors is
+# biased low. The black-box GBM is the correlational control, not a published method; it is
+# in the set because leaving out the strongest in-distribution model would flatter TCPP.
+BASELINES_FROZEN_ON = "2026-12-07"
+BASELINES = ("ernest", "bell", "c3o", "bellamy", "black_box_gbm")
+REPORTED_BASELINES = ("c3o_gbm", "c3o_optimistic")
+# Memory baselines are reported only: milestone 3's memory target is absolute (<= 15%).
+MEMORY_BASELINES = ("ks_plus_regression", "ruya", "ks_plus_segments")
+
+BASELINE_SETTINGS = {
+    "tcpp.eval.harness.GBM_SETTINGS": {
+        "objective": "regression", "verbosity": -1, "num_leaves": 7, "min_data_in_leaf": 2,
+        "min_data_in_bin": 1, "seed": 0, "deterministic": True, "force_row_wise": True,
+        "num_threads": 1},
+    "tcpp.eval.harness.GBM_ROUNDS": 100,
+    "tcpp.eval.harness.C3O_GBM": (0.1, 1000),
+    "tcpp.eval.harness.C3O_OPTIMISTIC_GBM": ((0.05, 300), (0.5, 50)),
+    "tcpp.eval.harness.C3O_SEED": 0,
+    "tcpp.eval.harness.BELL_NEIGHBOURS": 3,
+    "tcpp.eval.harness.KS_PLUS_SEGMENTS": 4,
+    "tcpp.eval.bellamy.ENCODING_DIM": 40,
+    "tcpp.eval.bellamy.HIDDEN_DIM": 8,
+    "tcpp.eval.bellamy.BATCH_SIZE": 64,
+    "tcpp.eval.bellamy.EPOCHS": (2500, 2500),
+    "tcpp.eval.bellamy.TRIALS": 12,
+    "tcpp.eval.bellamy.GRID": {"dropout": (0.05, 0.1, 0.2), "lr": (0.1, 0.01, 0.001),
+                               "weight_decay": (0.01, 0.001, 0.0001)},
+    "tcpp.eval.bellamy.RUNGS": (1000, 2000),
+    "tcpp.eval.bellamy.FINE_TUNE_LR": 0.001,
+    "tcpp.eval.bellamy.FINE_TUNE_DECAY": 0.001,
+    "tcpp.eval.bellamy.PATIENCE": 1000,
+    "tcpp.eval.bellamy.STOP_BELOW": 5.0,
+    "tcpp.eval.bellamy.TARGET_NOISE": 0.25,
+    "tcpp.eval.bellamy.SEED": 0,
+}
+
+
 @dataclass(frozen=True)
 class Change:
     date: str
@@ -75,10 +119,15 @@ class Change:
 CHANGES: tuple[Change, ...] = ()
 
 
+def frozen_values() -> dict[str, object]:
+    """Every frozen constant: the thresholds and the baselines' settings."""
+    return {**THRESHOLDS, **BASELINE_SETTINGS}
+
+
 def live_thresholds() -> dict[str, object]:
     """The value each frozen name has in the code now."""
     values = {}
-    for name in THRESHOLDS:
+    for name in frozen_values():
         module, attribute = name.rsplit(".", 1)
         values[name] = getattr(importlib.import_module(module), attribute)
     return values
@@ -86,8 +135,9 @@ def live_thresholds() -> dict[str, object]:
 
 def drifted() -> dict[str, tuple[object, object]]:
     """Frozen names whose live value differs: name -> (frozen, live)."""
-    return {name: (THRESHOLDS[name], value) for name, value in live_thresholds().items()
-            if value != THRESHOLDS[name]}
+    frozen = frozen_values()
+    return {name: (frozen[name], value) for name, value in live_thresholds().items()
+            if value != frozen[name]}
 
 
 # Test runs.
@@ -166,8 +216,8 @@ def coverage_p(coverage: float, n: int, nominal: float = NOMINAL_COVERAGE) -> fl
 def derived(scores: dict[str, dict[str, float]]) -> dict[str, float]:
     """TCPP's metrics plus those defined against the baselines or the sample size."""
     own = dict(scores.get("tcpp", {}))
-    baselines = [s["mape"] for label, s in scores.items()
-                 if label != "tcpp" and np.isfinite(s.get("mape", np.nan))]
+    baselines = [scores[label]["mape"] for label in BASELINES
+                 if label in scores and np.isfinite(scores[label].get("mape", np.nan))]
     if baselines and "mape" in own:
         best = min(baselines)
         own["mape_over_best_baseline"] = own["mape"] / best if best > 0 else float("inf")

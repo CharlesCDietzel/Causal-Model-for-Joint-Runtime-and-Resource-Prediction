@@ -47,6 +47,7 @@ FINE_TUNE_LR, FINE_TUNE_DECAY = 0.001, 0.001
 PATIENCE = 1000
 STOP_BELOW = 5.0  # fine-tuning stops once its mean absolute error is under 5 s
 TARGET_NOISE = 0.25  # each step trains on |y + N(0, 0.25)|
+SEED = 0  # pretraining's trial draw and validation split, and every network's init
 SELU_ALPHA, SELU_SCALE = 1.6732632423543772, 1.0507009873554805
 ALPHA_PRIME = -SELU_SCALE * SELU_ALPHA
 
@@ -451,7 +452,7 @@ class Bellamy:
     epochs: tuple[int, int] = EPOCHS
     trials: int = TRIALS
     rungs: tuple[int, ...] = RUNGS
-    seed: int = 0
+    seed: int = SEED
     models: dict = field(default_factory=dict)  # algorithm -> (encoder, params, config)
     history: pd.DataFrame | None = None
     _tuned: dict = field(default_factory=dict)
