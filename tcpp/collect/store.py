@@ -133,6 +133,18 @@ class Store:
         return frame[frame["run_id"].isin(runs)].reset_index(drop=True)
 
 
+# The machine type profiling and evaluation target. compute_cascadelake_r (CHI@UC) until
+# 2026-12-07; its runs stay in the store as another type's history (machine transfer).
+TARGET_MACHINE_TYPE = "compute_zen5_grado"
+
+
+def on_machine(runs: pd.DataFrame, machine_type: str | None = TARGET_MACHINE_TYPE) -> pd.DataFrame:
+    """The runs on one machine type; ``None`` keeps every type."""
+    if machine_type is None:
+        return runs.reset_index(drop=True)
+    return runs[runs["machine_type"] == machine_type].reset_index(drop=True)
+
+
 def training_runs(runs: pd.DataFrame) -> pd.DataFrame:
     """The runs a fit or form selection may use: everything but evaluation runs."""
     return runs[runs["source"] != EVALUATION].reset_index(drop=True)

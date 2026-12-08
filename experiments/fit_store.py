@@ -52,10 +52,15 @@ def job_features(runs: pd.DataFrame) -> tuple[str, ...]:
     return tuple(names)
 
 
-def load(root: Path) -> dict[str, tuple]:
-    """Per job: (training FitData, evaluation runs)."""
+def load(root: Path, machine_type: str | None = store.TARGET_MACHINE_TYPE) -> dict[str, tuple]:
+    """Per job: (training FitData, evaluation runs), on one machine type (None: all).
+
+    A job is fitted per machine type: its runs on other types are another machine's
+    history, for the machine-transfer split, not training data for the target.
+    """
     target = store.Store(root)
     runs, stages, tasks = (target.load(t) for t in ("runs", "stages", "tasks"))
+    runs = store.on_machine(runs, machine_type)
     jobs = {}
     for job_id, rows in runs.groupby("job_id"):
         train = store.training_runs(rows)
@@ -148,13 +153,15 @@ def main() -> None:
     parser.add_argument("--niterations", type=int, default=40)
     parser.add_argument("--bootstrap", type=int, default=BOOTSTRAP)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--machine-type", default=store.TARGET_MACHINE_TYPE,
+                        help="fit runs on this machine type only; 'all' for every type")
     args = parser.parse_args()
     out = OUT / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     started = time.time()
     clock = lambda: f"{time.time() - started:.0f}s"  # noqa: E731
 
-    jobs = load(Path(args.store))
+    jobs = load(Path(args.store), None if args.machine_type == "all" else args.machine_type)
     datasets = [data for data, _, _ in jobs.values()]
     report: dict = {"store": args.store, "jobs": {}, "args": vars(args)}
     for job_id, (data, held_out, stages) in jobs.items():

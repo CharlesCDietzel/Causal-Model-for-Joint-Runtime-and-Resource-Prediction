@@ -211,33 +211,43 @@ from tcpp.model import MiB  # noqa: E402
 
 
 def test_profiling_lease_covers_phase_a_and_b_for_every_v1_job():
-    first, second = pl.step1() + pl.phase_b(), pl.step2()
+    first, second = pl.first_wave(), pl.step2()
     ids = [p.run_id for p in first + second]
     assert len(ids) == len(set(ids))
     step1 = {(p.job, p.fraction) for p in first if p.m == 1}
-    assert {("logreg", 0.005), ("pagerank", 0.01), ("tpcds_q25", 0.02)} <= step1
+    assert {(j, 0.005) for j in mr.V1_JOBS if j != "tpcds_q25"} <= step1
+    assert ("tpcds_q25", 0.01) in step1  # whole scale factors only
     for job in mr.V1_JOBS:
-        b = [p for p in first if p.job == job and p.m > 1 and p.probe == mr.GC_PROBE]
+        b = [p for p in first if p.job == job and p.m > 1 and p.probe == mr.GC_PROBE
+             and p.fraction <= max(pl.PHASE_B_FRACTIONS)]
         assert {p.m for p in b} == {2, 4, 8}  # coordination forms need 3 machine counts
-        configurations = {(p.fraction, p.m) for p in b}
-        assert len(b) == pl.REPLICATES * len(configurations)
+        # Sizing on 8 machines, as the smoke lease's wave 2: 8% and 25%.
+        assert {mr.Planned(job, f, pl.NODES).run_id for f in pl.SIZING_FRACTIONS} <= set(ids)
     # Step 2 needs each job's generous 2% run from wave 1, on the same lease.
     assert {p.basis for p in second} <= set(ids)
     heaps = {(p.job, p.heap_mib) for p in second}
-    assert {("kmeans", 8192), ("kmeans", 4096), ("pagerank", None)} <= heaps
-    assert ("kmeans", None) not in heaps  # lease 2 ran it
+    assert {("kmeans", None), ("kmeans", 6144), ("kmeans", 4096), ("sort", 2048)} <= heaps
     assert ("logreg", 2048) not in heaps  # under the default user-memory floor at any f_spark
     assert all(p.hours_p75 > 0 for p in first + second)
 
 
 def test_probe_check_runs_without_idle_probes_and_lets_the_heap_shrink():
-    check = [p for p in pl.phase_b() if p.probe != mr.GC_PROBE]
+    first = pl.first_wave()
+    check = [p for p in first if p.probe != mr.GC_PROBE]
     assert {(p.job, p.probe) for p in check} == {("kmeans", "start"), ("sort", "start")}
     command = mr.submit_command(check[0], ["a", "b"], mr.GENEROUS_MIB)
     assert "spark.tcpp.gcProbe=start" in command and mr.NO_SHRINK not in command
     # Its counterpart with idle probes is in the plan too.
-    twins = {p.run_id for p in pl.phase_b()}
-    assert check[0].run_id.replace("-startprobe", "") in twins
+    assert check[0].run_id.replace("-startprobe", "") in {p.run_id for p in first}
+
+
+def test_phase_b_counts_only_runs_on_the_target_machine_type():
+    stored = pd.DataFrame({
+        "job_id": ["kmeans"] * 3,
+        "machine_type": [mr.NODE_TYPE, mr.NODE_TYPE, "compute_cascadelake_r"],
+        "run_id": ["41f8b5d1-kmeans-4pct-m2-gen", "41f8b5d1-kmeans-25pct-m8-gen",
+                   "7f97c133-kmeans-8pct-m8-gen"]})
+    assert pl.prior_configurations(stored, "kmeans") == [(0.04, 2)]
 
 
 def test_replicates_and_probes_survive_the_manifest():
@@ -263,12 +273,13 @@ def test_step2_runs_below_a_jobs_user_memory_floor_are_skipped(tmp_path):
     assert profiling.user_memory_floor("sort") < profiling.user_memory_floor("kmeans")
 
 
-def test_phase_b_prior_runs_count_toward_the_design():
-    stored = pd.DataFrame({"job_id": ["kmeans"] * 4, "run_id": [
-        "de0a4ca6-kmeans-4pct-m2-gen", "7f97c133-kmeans-8pct-m8-gen",
-        "7f97c133-kmeans-25pct-m8-gen", "fa881f35-kmeans-4pct-m2-rho1.5"]})
-    # Shrunk runs and runs past the training range are not Phase B configurations.
-    assert pl.prior_configurations(stored, "kmeans") == [(0.04, 2), (0.08, 8)]
+def test_fits_use_the_target_machine_type_unless_told_otherwise():
+    from tcpp.collect import store
+
+    runs = pd.DataFrame({"run_id": ["a", "b"],
+                         "machine_type": [store.TARGET_MACHINE_TYPE, "compute_cascadelake_r"]})
+    assert list(store.on_machine(runs)["run_id"]) == ["a"]
+    assert len(store.on_machine(runs, None)) == 2
 
 
 # External data for the baselines (experiments/external.py).

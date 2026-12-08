@@ -224,6 +224,56 @@ def test_a_server_in_error_is_relaunched_keeping_the_floating_ip(fake_cloud):
     assert not fake_cloud["deleted"]
 
 
+def attachable(fake_cloud, running=("b1-0",)):
+    """A lease made beforehand, ending in 3 hours, with ``running`` servers already up."""
+    from datetime import UTC, datetime, timedelta
+
+    module = fake_cloud["module"]
+    made = module.lease.Lease("held")
+    made.end_date = (datetime.now(UTC) + timedelta(hours=3)).replace(tzinfo=None)
+    module.lease.get_lease = lambda ref: made
+    up = {}
+    for name in running:
+        server = module.server.Server(name, reservation_id="res-1")
+        server.associate_floating_ip(FIP)
+        up[name] = server
+    fake_cloud["servers"].clear()
+
+    def get_server(name):
+        if name not in up:
+            raise LookupError(name)
+        return up[name]
+
+    module.server.get_server = get_server
+    return made
+
+
+def test_an_attached_lease_reuses_its_servers_and_is_kept(fake_cloud):
+    attachable(fake_cloud)
+    c = provision(FakeShell(), gpus=0, lease_id="held")
+    assert "reserved" not in fake_cloud  # no new lease
+    assert [s.name for s in fake_cloud["servers"]] == ["b1-1"]  # only the missing server
+    assert c.floating_ip == FIP and c.hours == pytest.approx(3.0, abs=0.01)
+    c.release()
+    assert not fake_cloud["deleted"] and c.attached
+
+
+def test_a_failure_on_an_attached_lease_does_not_delete_it(fake_cloud):
+    attachable(fake_cloud, running=())
+    with pytest.raises(TimeoutError):
+        provision(FailingSsh(), gpus=0, lease_id="held", ssh_timeout=0)
+    assert not fake_cloud["deleted"]
+
+
+def test_lease_ends_are_read_as_utc_whatever_python_chi_returns():
+    from datetime import UTC, datetime
+
+    expected = datetime(2026, 12, 9, 5, 59, tzinfo=UTC)
+    for end in (datetime(2026, 12, 9, 5, 59), "2026-12-09T05:59:00.000000",
+                "2026-12-09 05:59"):
+        assert chameleon.lease_end(types.SimpleNamespace(end_date=end)) == expected
+
+
 class FailingSsh(FakeShell):
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)

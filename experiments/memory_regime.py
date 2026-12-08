@@ -60,7 +60,12 @@ from tcpp.design import chameleon, profiling
 from tcpp.design.packing import BatchPlan, RunRequest, pack
 from tcpp.model import Config, GiB, Machine, MiB
 
-NODE_TYPE = "compute_cascadelake_r"
+# The target machine type, at its site. Leases 1-3 and the smoke lease ran on
+# compute_cascadelake_r at CHI@UC; on 2026-12-07 the target moved to compute_zen5_grado at
+# CHI@NCAR (UC rarely had 8 nodes free), and the UC runs became another type's history.
+SITE = "CHI@NCAR"
+NODE_TYPE = "compute_zen5_grado"
+CALIBRATION = "calibration/chi-ncar.json"
 NODES = 2
 LEASE_HOURS = 4.0  # released as soon as the runs finish
 TOTAL_FILES = 400  # s_target: 400 parts of 272 MiB
@@ -687,7 +692,7 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
     cluster = chameleon.provision(
         name, NODE_TYPE, nodes, hours, key_name=args.key_name,
         key_file=str(Path(args.key_file).expanduser()), floating_ip=args.floating_ip,
-        rate=chameleon.CPU_RATE)
+        rate=chameleon.CPU_RATE, site=SITE, lease_id=getattr(args, "lease_id", None))
     out = results / cluster.lease_id
     out.mkdir(parents=True, exist_ok=True)
     print(f"lease {cluster.lease_id}: hosts {cluster.hosts}", flush=True)
@@ -701,7 +706,7 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
         chameleon.prepare_nodes(cluster, ".", gpu=False, spark=True)
         print(f"prepared after {(time.time() - started) / 60:.0f} min", flush=True)
         try:
-            calibration = chameleon.calibrate(cluster, "calibration/chi-uc.json")
+            calibration = chameleon.calibrate(cluster, CALIBRATION)
             machine = calibration.to_machine()
             extra["calibration"] = calibration.to_json()
         except Exception as error:  # noqa: BLE001 - the runs need cores and memory only
@@ -757,7 +762,8 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
         su = cluster.release()
         extra["su"] = su
         save(out, planned, records, extra)
-        print(f"released after {(time.time() - started) / 60:.0f} min, {su:.2f} SU; "
+        kept = " (lease and servers kept)" if cluster.attached else ""
+        print(f"released{kept} after {(time.time() - started) / 60:.0f} min, {su:.2f} SU; "
               f"results in {out}", flush=True)
 
 

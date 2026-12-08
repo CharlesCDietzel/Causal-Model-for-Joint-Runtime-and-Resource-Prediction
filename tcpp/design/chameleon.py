@@ -198,6 +198,9 @@ class Cluster:
     hours: float = 0.0
     released_su: float | None = None
     lease_id: str = ""
+    # A lease made outside this run (`provision`'s ``lease_id``): release() leaves it and
+    # its servers running, for the next script to attach to.
+    attached: bool = False
 
     def __post_init__(self) -> None:
         # Kept apart from the lease object: python-chi sets Lease.id to None on delete.
@@ -324,9 +327,9 @@ class Cluster:
         """Delete the lease and charge the SUs used, from activation to now. Idempotent."""
         if self.released_su is not None:
             return self.released_su
-        if self.lease is not None:
+        if self.lease is not None and not self.attached:
             release_lease(self.lease)
-        if not self.known_hosts:  # our own per-lease file; its servers are gone
+        if not self.known_hosts and not self.attached:  # our own file; its servers are gone
             self.known_hosts_file.unlink(missing_ok=True)
         hours = (time.time() - self.started) / 3600.0
         self.released_su = len(self.hosts) * hours * self.rate
@@ -354,6 +357,15 @@ def _server_address(server, kind: str) -> str:
     raise RuntimeError(f"server {server.name} has no {kind} address")
 
 
+def lease_end(reservation) -> datetime:
+    """A python-chi lease's end, in UTC: Blazar gives it as text, python-chi sometimes not."""
+    end = reservation.end_date
+    if isinstance(end, datetime):
+        return end if end.tzinfo else end.replace(tzinfo=UTC)
+    text = str(end).replace("T", " ").split(".")[0].removesuffix("Z")
+    return datetime.strptime(text[:16], "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+
+
 def provision(
     name: str,
     node_type: str,
@@ -371,6 +383,7 @@ def provision(
     ssh_timeout: float = 900.0,
     launch_attempts: int = 3,
     retry_wait: float = 300.0,
+    lease_id: str | None = None,
 ) -> Cluster:
     """Reserve ``nodes`` nodes and return them as a reachable `Cluster`.
 
@@ -384,14 +397,35 @@ def provision(
     ``retry_wait`` seconds, up to ``launch_attempts`` launches per node. If any step still
     fails, the lease is deleted before the error propagates, so a failed launch stops
     costing SUs; the error names nova's fault message and the physical nodes used.
+
+    ``lease_id`` attaches to an active lease made beforehand instead of creating one. Its
+    servers named ``{name}-{i}`` that are already ACTIVE are reused, so a second script
+    on the same lease skips provisioning. Neither the lease nor its servers are deleted,
+    on failure or on `Cluster.release`; ``hours`` is then the time left in the lease.
     """
     use_site(site)
-    reservation = create_lease(name, node_type, nodes, hours)
+    attached = lease_id is not None
+    if attached:
+        from chi import lease as chi_lease
+
+        reservation = chi_lease.get_lease(lease_id)
+        hours = max((lease_end(reservation) - datetime.now(UTC)).total_seconds() / 3600.0, 0.0)
+    else:
+        reservation = create_lease(name, node_type, nodes, hours)
     started = time.time()
     try:
         from chi import server
 
         reservation_id = reservation.node_reservations[0]["id"]
+
+        def existing(server_name: str):
+            if not attached:
+                return None
+            try:
+                found = server.get_server(server_name)
+            except Exception:  # noqa: BLE001 - not there yet
+                return None
+            return found if found.status == "ACTIVE" else None
 
         def launch(server_name: str):
             launched = server.Server(server_name, reservation_id=reservation_id,
@@ -400,7 +434,7 @@ def provision(
             launched.submit(wait_for_active=False, show=None, idempotent=True)
             return launched
 
-        servers = [launch(f"{name}-{i}") for i in range(nodes)]
+        servers = [existing(f"{name}-{i}") or launch(f"{name}-{i}") for i in range(nodes)]
         for i in range(nodes):
             for attempt in range(1, launch_attempts + 1):
                 servers[i].wait(show=None)  # returns, without raising, on ERROR
@@ -415,12 +449,16 @@ def provision(
                 servers[i].delete(idempotent=True, delete_ips=False)  # keep the floating IP
                 time.sleep(retry_wait)
                 servers[i] = launch(f"{name}-{i}-retry{attempt}")
-        servers[0].associate_floating_ip(floating_ip)
+        try:
+            _server_address(servers[0], "floating")  # a reused head keeps its address
+        except RuntimeError:
+            servers[0].associate_floating_ip(floating_ip)
         cluster = Cluster(
             name=name, node_type=node_type, rate=rate if rate is not None else su_rate(gpus),
             floating_ip=floating_ip or _server_address(servers[0], "floating"),
             hosts=[_server_address(s, "fixed") for s in servers], key_file=key_file,
-            lease=reservation, servers=servers, runner=runner, started=started, hours=hours)
+            lease=reservation, servers=servers, runner=runner, started=started, hours=hours,
+            attached=attached)
         cluster.wait_for_ssh(ssh_timeout)
         cluster.connect_nodes()
         return cluster
@@ -429,7 +467,8 @@ def provision(
                     for s in locals().get("servers", [])]
         if launched:  # which physical nodes, to spot one that keeps failing
             error.add_note("servers: " + ", ".join(launched))
-        release_lease(reservation)
+        if not attached:
+            release_lease(reservation)
         raise
 
 

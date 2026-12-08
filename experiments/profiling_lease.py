@@ -1,38 +1,45 @@
-"""The profiling lease: Phase A for the three new v1 jobs, GC heap levels, and Phase B.
+"""The profiling lease: Phase A and B for every v1 job on the target, compute_zen5_grado.
 
-Milestone 1 needs every v1 job profiled as ARCHITECTURE.md's Profiling section describes.
-K-Means and Sort have Phase A from leases 2 and 3; logistic regression, PageRank and
-TPC-DS query 25 have one run each at most. One 8-node lease, two waves:
+On 2026-12-07 the target machine type moved from compute_cascadelake_r at CHI@UC, which
+rarely had 8 nodes free, to compute_zen5_grado at CHI@NCAR (AMD EPYC 4545P, 16 cores and
+32 threads, 64 GiB, 960 GB NVMe). Profiling must run on the target type, so every v1 job
+is profiled again here, and the UC runs become another machine type's history. The
+executor layout stays 4 executors of 8 cores (32 task slots, one per hardware thread);
+generous executor memory falls from 32 GiB to about 10 GiB (`mr.generous_mib`). One
+8-node lease, three waves:
 
 1. Generous runs, which need nothing measured first:
-   - Phase A step 1 for the new jobs: 0.5, 1 and 2% of s_target on one machine (query
+   - Phase A step 1 for the five jobs: 0.5, 1 and 2% of s_target on one machine (query
      25 at scale factors 1 and 2: dsdgen writes whole scale factors of S = 100).
-   - K-Means and Sort at 2% on one machine, the basis of their step 2 runs below.
-   - Phase B for all five jobs: a cost-weighted D-optimal design over {1, 2, 4, 8}% x
-     {2, 4, 8} machines (`profiling.phase_b`), starting from the configurations the
-     store already has, each configuration run twice. Machine counts 2, 4 and 8 let the
-     coordination forms be selected, and test the concurrency rule at 4 tasks per
+   - Phase B: a cost-weighted D-optimal design over {1, 2, 4, 8}% x {2, 4, 8} machines
+     (`profiling.phase_b`), each configuration run twice. Machine counts 2, 4 and 8 let
+     the coordination forms be selected, and test the concurrency rule at 4 tasks per
      executor (64 shuffle partitions over 16 executors).
+   - Sizing, as the smoke lease did on UC: each job at 8% and 25% on 8 machines, which
+     time this machine type and plan wave 3.
    - The probe check: K-Means and Sort at 4% on two machines without the idle full-GC
      probes, beside the same runs with them, to tell whether the probes (with the heap
-     kept from shrinking) or the machine count lowered the smoke lease's peaks.
+     kept from shrinking) lower peak memory.
 2. Phase A step 2 at 2% on one machine, at rho in {0.8, 1.25, 2, 4}, reached by shrinking
-   spark.memory.fraction, with W and C from wave 1's generous run of the same job:
-   - the new jobs at executor memories of 32 (generous), 8, 4 and 2 GiB, less the levels
-     their user-memory floor rules out (2 GiB, at the default floor of 256 MiB per task);
-   - K-Means and Sort at 8 and 4 GiB, besides lease 2's 32 and 2 GiB.
-   Four heap levels let GC's rho and heap terms separate: with two, the selected GC form
-   kept only the heap term. A run below the page floor or its job's user-memory floor
-   (`profiling.user_memory_floor`) is skipped, not run.
+   spark.memory.fraction, with W and C from wave 1's generous run of the same job, at
+   executor memories of about 10 (generous), 6, 4 and 2 GiB, less the levels the job's
+   user-memory floor rules out (`profiling.user_memory_floor`). Four heap levels let
+   GC's rho and heap terms separate. A run below the page or user-memory floor is
+   skipped, not run.
+3. Full size (`smoke.full_size`): each job at 100% on 8 machines if the line through its
+   8% and 25% times predicts at most 40 minutes and its data fits. None of waves 1-3 is
+   an evaluation run; the size split trains on inputs up to 8% and leaves out the rest.
 
-Run times are planned from the smoke lease (7f97c133): T = a + b f 8/m minutes, with each
-job's a and b fitted on 8 machines, plus a minute of start-up and log fetching, and 1.75
-times that for runs past rho = 1 (the Budget plan's costing). One-machine runs took about
-half of that rule's time there, so the estimate is an upper bound.
+Run times are planned from the UC smoke lease (T = a + b f 8/m minutes per job, plus a
+minute of start-up, 1.75 times past rho = 1), times ZEN5_SLOWDOWN for half the physical
+cores. They set the time limits (3 times the plan, at least 5 minutes) and the packing.
+
+The lease may be made beforehand and given with --lease-id: the script then reuses its
+servers if they are up, and leaves the lease and its servers running at the end.
 
     uv run python experiments/profiling_lease.py plan
-    source <openrc> && uv run python experiments/profiling_lease.py run \\
-        --key-name NAME --key-file PATH [--floating-ip IP]
+    source <ncar openrc> && uv run python experiments/profiling_lease.py run \\
+        --key-name NAME --key-file PATH [--floating-ip IP] [--lease-id ID]
     uv run python experiments/profiling_lease.py ingest results/profiling/<lease id> \\
         [--store results/store]
 """
@@ -45,6 +52,7 @@ import warnings
 from pathlib import Path
 
 import memory_regime as mr
+import smoke
 
 from tcpp.collect import store
 from tcpp.design import chameleon, profiling
@@ -52,17 +60,15 @@ from tcpp.model import GiB, MiB
 
 RESULTS = Path("results/profiling")
 NODES = 8
-NEW_JOBS = ("logreg", "pagerank", "tpcds_q25")
-HEAP_JOBS = ("kmeans", "sort")  # step 2 at 32 and 2 GiB in lease de0a4ca6
 STEP1_FRACTIONS = {"tpcds_q25": (0.01, 0.02)}  # else profiling.DEFAULT_FRACTIONS
 STEP2_FRACTION = 0.02
-NEW_JOB_HEAPS_MIB = (None, 8 * 1024, 4 * 1024, 2 * 1024)  # None: generous
-HEAP_JOB_HEAPS_MIB = (8 * 1024, 4 * 1024)
+HEAPS_MIB = (None, 6 * 1024, 4 * 1024, 2 * 1024)  # None: generous, about 10 GiB
 PHASE_B_FRACTIONS = (0.01, 0.02, 0.04, 0.08)
 PHASE_B_MACHINES = (2, 4, 8)
 REPLICATES = 2
 PROBE_CHECK = (("kmeans", 0.04, 2), ("sort", 0.04, 2))
-# Minutes on 8 machines, T = a + b f, from the smoke lease's sizing (results/smoke/
+SIZING_FRACTIONS = smoke.SIZING_FRACTIONS  # 8% and 25% on 8 machines
+# Minutes on 8 UC machines, T = a + b f, from the smoke lease's sizing (results/smoke/
 # 7f97c133.../sizing.csv).
 SIZING = {
     "kmeans": (0.370, 1.141),
@@ -71,9 +77,10 @@ SIZING = {
     "sort": (0.185, 1.153),
     "tpcds_q25": (0.291, 0.071),
 }
+ZEN5_SLOWDOWN = 2.0  # 16 cores against the UC node's 32 in use, until this lease times it
 START_MINUTES = 1.0  # cluster start-up and log fetching per run (measured median 0.7)
 SPILL_FACTOR = 1.75
-LEASE_HOURS = 3.0  # a cap: the lease is released as soon as the runs finish
+LEASE_HOURS = 6.0  # a cap, when the script makes its own lease
 # Provisioning, setup and calibration. The smoke lease took 70 minutes: about 30 to
 # provision 8 nodes and 40 to download Spark, which is now uploaded instead.
 SETUP_HOURS = 0.6
@@ -85,7 +92,7 @@ _RUN_ID = re.compile(r"-(?P<pct>[\d.]+)pct-m(?P<m>\d+)-gen(-r\d+)?$")
 def minutes(job: str, fraction: float, m: int, rho: float | None = None) -> float:
     """Planned wall-clock minutes of one run (see the module docstring)."""
     a, b = SIZING[job]
-    planned = START_MINUTES + a + b * fraction * 8 / m
+    planned = START_MINUTES + ZEN5_SLOWDOWN * (a + b * fraction * 8 / m)
     return planned * (SPILL_FACTOR if rho is not None and rho >= 1 else 1.0)
 
 
@@ -96,9 +103,8 @@ def planned(job: str, fraction: float, m: int, rho: float | None = None,
 
 
 def step1() -> list[mr.Planned]:
-    runs = [planned(job, f, 1) for job in NEW_JOBS
+    return [planned(job, f, 1) for job in mr.V1_JOBS
             for f in STEP1_FRACTIONS.get(job, profiling.DEFAULT_FRACTIONS)]
-    return runs + [planned(job, STEP2_FRACTION, 1) for job in HEAP_JOBS]
 
 
 def heap_allowed(job: str, heap_mib: int | None) -> bool:
@@ -112,20 +118,22 @@ def heap_allowed(job: str, heap_mib: int | None) -> bool:
 
 def step2() -> list[mr.Planned]:
     """Step 2 runs; their f_spark is set on the lease from wave 1 (`mr.set_memory`)."""
-    heaps = {**{job: NEW_JOB_HEAPS_MIB for job in NEW_JOBS},
-             **{job: HEAP_JOB_HEAPS_MIB for job in HEAP_JOBS}}
     return [planned(job, STEP2_FRACTION, 1, rho, heap)
-            for job, levels in heaps.items() for heap in levels if heap_allowed(job, heap)
+            for job in mr.V1_JOBS for heap in HEAPS_MIB if heap_allowed(job, heap)
             for rho in profiling.PRESSURE_TARGETS]
 
 
 def prior_configurations(runs, job: str) -> list[tuple[float, int]]:
-    """(fraction, m) of the job's generous multi-machine runs in the store, up to 8%.
+    """(fraction, m) of the job's generous multi-machine runs on the target, up to 8%.
 
-    Larger runs are outside the size split's training range, so the design ignores them.
+    Runs on other machine types and runs outside the size split's training range do not
+    count toward the design.
     """
     found = []
-    for run_id in runs.loc[runs["job_id"] == job, "run_id"]:
+    mine = runs["job_id"] == job
+    if "machine_type" in runs:
+        mine &= runs["machine_type"] == mr.NODE_TYPE
+    for run_id in runs.loc[mine, "run_id"]:
         match = _RUN_ID.search(run_id)
         if match and int(match["m"]) > 1 and float(match["pct"]) <= 100 * max(PHASE_B_FRACTIONS):
             found.append((float(match["pct"]) / 100, int(match["m"])))
@@ -133,7 +141,7 @@ def prior_configurations(runs, job: str) -> list[tuple[float, int]]:
 
 
 def phase_b(runs=None) -> list[mr.Planned]:
-    """Each job's D-optimal Phase B configurations, each REPLICATES times, and the probe check."""
+    """Each job's D-optimal Phase B configurations, each REPLICATES times."""
     chosen = []
     for job in mr.V1_JOBS:
         prior = prior_configurations(runs, job) if runs is not None else []
@@ -142,11 +150,36 @@ def phase_b(runs=None) -> list[mr.Planned]:
             cost=lambda f, m, job=job: minutes(job, f, m) * m / 60)
         chosen += [planned(job, r.input_fraction, r.machines, replicate=k)
                    for r in design for k in range(REPLICATES)]
-    have = {p.run_id for p in chosen}
+    return chosen
+
+
+def sizing(have: set[str]) -> list[mr.Planned]:
+    """Each job at SIZING_FRACTIONS on 8 machines, unless Phase B already runs it."""
+    return [p for job in mr.V1_JOBS for f in SIZING_FRACTIONS
+            if (p := planned(job, f, NODES)).run_id not in have]
+
+
+def probe_check(have: set[str]) -> list[mr.Planned]:
+    """PROBE_CHECK's runs with idle probes (unless planned already) and without them."""
+    runs = []
     for job, f, m in PROBE_CHECK:
-        chosen += [p for k in range(REPLICATES)
-                   if (p := planned(job, f, m, replicate=k)).run_id not in have]
-        chosen += [planned(job, f, m, replicate=k, probe="start") for k in range(REPLICATES)]
+        runs += [p for k in range(REPLICATES)
+                 if (p := planned(job, f, m, replicate=k)).run_id not in have]
+        runs += [planned(job, f, m, replicate=k, probe="start") for k in range(REPLICATES)]
+    return runs
+
+
+def first_wave(runs=None) -> list[mr.Planned]:
+    wave = step1() + phase_b(runs)
+    wave += sizing({p.run_id for p in wave})
+    return wave + probe_check({p.run_id for p in wave})
+
+
+def full_size(progress: mr.Progress) -> list[mr.Planned]:
+    """Wave 3, planned on the lease from the sizing runs, with this type's time limits."""
+    chosen = smoke.full_size(progress)
+    for p in chosen:
+        p.hours = max(p.hours or 0.0, minutes(p.job, p.fraction, p.m) / 60)
     return chosen
 
 
@@ -157,12 +190,12 @@ def store_runs(path: Path = mr.STORE):
         return None
 
 
-def waves() -> list[list[mr.Planned]]:
-    return [step1() + phase_b(store_runs()), step2()]
+def waves() -> list:
+    return [first_wave(store_runs()), step2(), full_size]
 
 
 def basis_measurements(path: Path = mr.STORE) -> dict[str, tuple[float, float]]:
-    """Job -> (W, C) from its latest generous 2% one-machine run in the store, if any.
+    """Job -> (W, C) from its latest generous 2% one-machine run on the target, if any.
 
     For the plan only: the lease measures W and C again in wave 1.
     """
@@ -170,17 +203,18 @@ def basis_measurements(path: Path = mr.STORE) -> dict[str, tuple[float, float]]:
         runs, stages = store.Store(path).load("runs"), store.Store(path).load("stages")
     except (FileNotFoundError, ValueError):
         return {}
+    runs = runs[runs["machine_type"] == mr.NODE_TYPE]
     found = {}
     for run_id in sorted(runs["run_id"]):
-        for job in (*NEW_JOBS, *HEAP_JOBS):
+        for job in mr.V1_JOBS:
             if run_id.endswith(f"-{job}-{STEP2_FRACTION * 100:g}pct-m1-gen"):
                 rows = stages[stages["run_id"] == run_id]
                 found[job] = mr.working_set(rows), float(rows["C"].max())
     return found
 
 
-def preview_step2(generous_mib: int = mr.GENEROUS_MIB) -> tuple[list, list]:
-    """Step 2 runs as the store's W and C predict them: (kept, skipped with reasons)."""
+def preview_step2(generous_mib: int) -> tuple[list, list]:
+    """Step 2 runs as stored W and C predict them: (kept, skipped with reasons)."""
     measured, kept, skipped = basis_measurements(), [], []
     for p in step2():
         if p.job not in measured:
@@ -203,6 +237,11 @@ def preview_step2(generous_mib: int = mr.GENEROUS_MIB) -> tuple[list, list]:
     return kept, skipped
 
 
+def full_size_planned() -> list[mr.Planned]:
+    """Wave 3 if every job qualifies, for the estimate before the lease."""
+    return [planned(job, smoke.FULL, NODES) for job in mr.V1_JOBS]
+
+
 def estimate(plan: list[list[mr.Planned]]) -> dict:
     """Lease hours and SU: setup, data at the disk's rate, and each wave packed."""
     everything = [p for wave in plan for p in wave]
@@ -217,27 +256,28 @@ def estimate(plan: list[list[mr.Planned]]) -> dict:
 
 
 def show(args) -> None:
-    first = waves()[0]
+    first = first_wave(store_runs())
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        second, skipped = preview_step2()
-    for number, wave in enumerate([first, second], 1):
+        second, skipped = preview_step2(10 * 1024)
+    third = full_size_planned()
+    for number, wave in enumerate([first, second, third], 1):
+        label = " (planned on the lease from the sizing runs)" if number == 3 else ""
         print(f"wave {number}: {len(wave)} runs, "
-              f"{sum(p.hours_p75 * p.m for p in wave):.2f} node-hours")
+              f"{sum(p.hours_p75 * p.m for p in wave):.2f} node-hours{label}")
         for p in wave:
             memory = f"f_spark {p.f_spark:.3f}" if p.f_spark else ""
             print(f"  {p.run_id:38s} m={p.m}  {p.hours_p75 * 60:5.1f} min  {memory}")
-    print(f"step 2 runs the store's W and C predict will be skipped: {len(skipped)}")
+    print(f"step 2 runs stored W and C predict will be skipped: {len(skipped)}")
     for p, reason in skipped:
         print(f"  {p.run_id:38s} {reason}")
-    cost = estimate([first, second])
+    cost = estimate([first, second, third])
     print(f"data on each node: {cost['data_bytes'] / GiB:.0f} GiB, about "
           f"{cost['data'] * 60:.0f} min to write")
     print(f"runs: {cost['node_hours']:.1f} node-hours of work, packed into "
           f"{cost['runs']:.2f} h on {NODES} nodes")
     print(f"lease: {cost['setup']:.2f} h setup + {cost['data']:.2f} h data + "
-          f"{cost['runs']:.2f} h runs = {cost['hours']:.2f} h, {cost['su']:.1f} SU "
-          f"(cap {LEASE_HOURS:.1f} h, {LEASE_HOURS * NODES * chameleon.CPU_RATE:.0f} SU)")
+          f"{cost['runs']:.2f} h runs = {cost['hours']:.2f} h, {cost['su']:.1f} SU")
 
 
 def main() -> None:
@@ -248,6 +288,7 @@ def main() -> None:
     go.add_argument("--key-name", required=True)
     go.add_argument("--key-file", required=True)
     go.add_argument("--floating-ip")
+    go.add_argument("--lease-id", help="attach to this active lease and keep it afterwards")
     load = sub.add_parser("ingest")
     load.add_argument("out")
     load.add_argument("--store", default=str(mr.STORE))
@@ -255,7 +296,7 @@ def main() -> None:
     if args.command == "plan":
         show(args)
     elif args.command == "run":
-        mr.run(args, plan=waves, name="tcpp-profiling", results=RESULTS, hours=LEASE_HOURS,
+        mr.run(args, plan=waves, name="tcpp-zen5", results=RESULTS, hours=LEASE_HOURS,
                nodes=NODES)
     else:
         mr.ingest_store(args)

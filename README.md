@@ -265,13 +265,15 @@ three ways: each run stops its Spark cluster when it ends, setup no longer share
 time limit (which a short run's setup outlasted), and Spark is uploaded from a local copy
 (`chameleon.fetch_spark`) rather than downloaded on the head.
 
-**The profiling lease is planned, not yet run** (`experiments/profiling_lease.py`;
-ARCHITECTURE.md, Budget plan): Phase A for logistic regression, PageRank and query 25,
-Phase B for all five jobs (each configuration twice, on 2, 4 and 8 machines), step 2 at
-8 and 4 GiB executors for K-Means and Sort, and a check of the idle GC probes. 128 runs,
-about 2.2 hours and 17 SU at most on 8 nodes; `plan` prints them. Phase B's D-optimal
-design had scaled each candidate by itself, so it chose by cost alone; it now scales over
-the candidate grid and counts the runs a job already has.
+**The target machine type moved to `compute_zen5_grado` at CHI@NCAR** (2026-12-07;
+ARCHITECTURE.md, Budget plan): UC had no 8 free `compute_cascadelake_r` nodes for two
+days. Every v1 job is profiled again on the new type (`experiments/profiling_lease.py`:
+Phase A, Phase B with each configuration twice, sizing at 8%, 25% and 100% on 8 machines,
+and a check of the idle GC probes), on an 8-node lease held until 2026-12-09 05:59 UTC.
+Fits use the target's runs by default (`fit_store --machine-type`); the UC runs stay in
+the store for machine transfer. Phase B's D-optimal design had scaled each candidate by
+itself, so it chose by cost alone; it now scales over the candidate grid and counts the
+runs a job already has on the target.
 
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
