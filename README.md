@@ -320,6 +320,14 @@ memory requirement bounded below by ρ = 1 and the out-of-memory floor. Re-score
 4.3%, 11.0% (0.58×) and 11.8% (0.65×), and the memory sweep's error at 17% (a pass). Every
 target now passes except the regime ratio; NUTS still does not converge. Figures and tables:
 results/evaluation-scores/figures-final (before the investigation: figures-pre-investigation).
+No frozen baseline gives intervals or a memory requirement, so baselines for both were added
+afterwards, reported only (`experiments/score_added_baselines.py`, `frozen.ADDED_BASELINES`):
+jackknife+ and CV+ intervals around Ernest, C3O and KS+, quantile-regression GBMs, the
+runtime baselines answering the memory-requirement query, and KS+'s and Ruya's allocations.
+TCPP has the lowest interval score in five of six split and outcome pairs (not runtime size
+extrapolation, where conformal Ernest's narrow intervals cost less) and the lowest
+memory-requirement error, 17% median against KS+'s 18% and 52-55% for the runtime baselines,
+which see no slowdown from less memory.
 
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,

@@ -282,3 +282,60 @@ def test_memory_requirement_scores_both_answers(job, truth):
                  p={"k": 8, "max_iter": 2}, d={"skew": 0.1})
     scores = harness.memory_requirement_scores(post, [cfg], np.array([6 * GiB]), n_samples=40)
     assert set(scores) == {"tolerance", "zero_spill"}
+
+
+# Baselines added after the freeze: intervals and the memory requirement
+
+
+def _scaling_runs(n: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    s = rng.uniform(1, 20, n) * GiB
+    m = rng.choice([1, 2, 4, 8], n).astype(float)
+    T = (5.0 + 10.0 * s / GiB / m) * np.exp(rng.normal(0, 0.1, n))
+    return pd.DataFrame({"job_id": "job", "s": s, "m": m, "T": T})
+
+
+def test_jackknife_plus_covers_exchangeable_runs_at_about_90_percent():
+    train, test = _scaling_runs(60, 0), _scaling_runs(400, 1)
+    fitted = harness.PerJob(harness.Conformal(harness.Ernest())).fit(train)
+    interval = fitted.predict_interval(test)
+    assert np.all(interval["lo"] <= interval["p50"])
+    assert np.all(interval["p50"] <= interval["hi"])
+    assert 0.82 <= harness.coverage(interval["lo"], interval["hi"], test["T"]) <= 0.98
+    cv = harness.Conformal(harness.Ernest(), folds=5).fit(train).predict_interval(test)
+    assert 0.8 <= harness.coverage(cv["lo"], cv["hi"], test["T"]) <= 0.99
+
+
+def test_jackknife_plus_is_unbounded_with_too_few_runs():
+    interval = harness.Conformal(harness.Ernest()).fit(_scaling_runs(5, 0)).predict_interval(
+        _scaling_runs(3, 1))
+    assert np.all(interval["lo"] == 0.0) and np.all(np.isinf(interval["hi"]))
+
+
+def test_quantile_gbm_orders_its_quantiles():
+    train = _scaling_runs(80, 0).assign(M_e=8.0 * GiB, f_spark=0.6)
+    interval = harness.QuantileGbm().fit(train).predict_interval(train.head(20))
+    assert np.all(interval["lo"] <= interval["p50"])
+    assert np.all(interval["p50"] <= interval["hi"])
+
+
+def test_interval_score_charges_misses_by_two_over_alpha():
+    scores = harness.interval_scores([10.0, 10.0], [9.0, 9.0], [11.0, 11.0], [10.0, 12.0])
+    assert scores["coverage"] == 0.5
+    assert scores["median_relative_width"] == pytest.approx(0.2)
+    assert scores["interval_score"] == pytest.approx(np.mean([2 / 10, (2 + 20 * 1) / 12]))
+
+
+class _Knee:
+    """Runtime 100 s at M_e >= 4 GiB, 150 s below: a knee at 4 GiB."""
+
+    def predict(self, frame):
+        return np.where(frame["M_e"].to_numpy(float) >= 4 * GiB, 100.0, 150.0)
+
+
+def test_a_runtime_baseline_answers_the_memory_requirement_at_its_knee():
+    config = pd.DataFrame({"M_e": [9 * GiB], "f_spark": [0.6], "s": [GiB], "m": [8.0]})
+    answer = harness.baseline_memory_requirement(_Knee(), config, floor_bytes=2 * GiB)
+    assert 4 * GiB <= answer <= 4.1 * GiB
+    assert harness.baseline_memory_requirement(
+        harness.Ernest().fit(_scaling_runs(20, 0)), config, floor_bytes=2 * GiB) == 2 * GiB

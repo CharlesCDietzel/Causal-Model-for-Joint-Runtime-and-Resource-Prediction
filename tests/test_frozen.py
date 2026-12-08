@@ -167,3 +167,9 @@ def test_frozen_baselines_predict_as_when_frozen():
     for label, model in made.items():
         np.testing.assert_allclose(model.fit(train).predict(test), GOLDEN[label], rtol=1e-6,
                                    err_msg=label)
+
+
+def test_baselines_added_after_the_freeze_are_reported_only():
+    added = set(frozen.ADDED_BASELINES)
+    assert not added & set(frozen.BASELINES) and not added & set(frozen.REPORTED_BASELINES)
+    assert frozen.ADDED_BASELINES_ON > frozen.BASELINES_FROZEN_ON

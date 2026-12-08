@@ -483,6 +483,16 @@ class PerJob:
                 predicted[rows.index] = self.fitted[job].predict(rows)
         return predicted
 
+    def predict_interval(self, test) -> dict[str, np.ndarray]:
+        """The fitted copies' ``predict_interval``, per job; NaN for a job not fitted."""
+        test = test.reset_index(drop=True)
+        out = {q: np.full(len(test), np.nan) for q in ("p50", "lo", "hi")}
+        for job, rows in self._jobs(test):
+            if job in self.fitted:
+                for q, values in self.fitted[job].predict_interval(rows).items():
+                    out[q][rows.index] = values
+        return out
+
 
 @dataclass
 class KsPlusMemory:
@@ -605,6 +615,160 @@ class KsPlusSegments:
 
     def predict(self, test):
         return self.predict_steps(test)[1].max(axis=1)
+
+
+# Baselines added on 2026-12-08, after every test split was scored (frozen.ADDED_BASELINES):
+# a comparison for the two results no frozen baseline gives, 90% intervals and the memory
+# requirement. Reported beside the frozen set, never its best baseline.
+
+INTERVAL_ALPHA = 0.1  # 90% intervals, as TCPP's
+CONFORMAL_FOLDS = 10  # CV+ folds for baselines too slow to refit once per training run
+_TINY = 1e-9  # floor before taking logs of a prediction
+
+
+def _order_statistic(values: np.ndarray, rank: int) -> np.ndarray:
+    """The rank-th smallest (1-based) of each column; -inf below 1 and +inf above n."""
+    n = values.shape[0]
+    if rank < 1:
+        return np.full(values.shape[1], -np.inf)
+    if rank > n:
+        return np.full(values.shape[1], np.inf)
+    return np.sort(values, axis=0)[rank - 1]
+
+
+@dataclass
+class Conformal:
+    """Jackknife+ or CV+ intervals (Barber et al., 2021) around a point baseline.
+
+    The prototype is refitted with each fold of the training runs left out (one run per
+    fold for jackknife+, ``folds`` = None). A held-out run's residual is its absolute log
+    error under the model that did not see it. For a test run, the interval runs from the
+    ⌊α(n+1)⌋-th smallest of (each model's log prediction − the residuals of the runs it
+    left out) to the ⌈(1−α)(n+1)⌉-th smallest of the same plus the residuals. Coverage is
+    at least 1 − 2α, and close to 1 − α in practice, when test runs are exchangeable with
+    training runs; extrapolation breaks that, which is what the comparison tests. The
+    point prediction is the prototype fitted to every training run.
+    """
+
+    prototype: Baseline
+    target: str = "T"
+    folds: int | None = None
+    alpha: float = INTERVAL_ALPHA
+    n_jobs: int = 1
+    seed: int = 0
+    full: Baseline | None = None
+    members: list = field(default_factory=list)
+    fold_of: np.ndarray | None = None
+    residuals: np.ndarray | None = None
+
+    def fit(self, train):
+        train = train.reset_index(drop=True)
+        n = len(train)
+        k = n if self.folds is None else min(self.folds, n)
+        self.fold_of = np.random.default_rng(self.seed).permutation(np.arange(n) % k)
+        parts = [train[self.fold_of != j] for j in range(k)] + [train]
+        if self.n_jobs == 1:
+            fitted = [copy.deepcopy(self.prototype).fit(part) for part in parts]
+        else:
+            from joblib import Parallel, delayed
+
+            fitted = Parallel(n_jobs=self.n_jobs)(
+                delayed(lambda p: copy.deepcopy(self.prototype).fit(p))(part)
+                for part in parts)
+        self.members, self.full = fitted[:k], fitted[k]
+        held = np.empty(n)
+        for j, member in enumerate(self.members):
+            mask = self.fold_of == j
+            held[mask] = np.log(np.maximum(member.predict(train[mask]), _TINY))
+        self.residuals = np.abs(np.log(train[self.target].to_numpy(float)) - held)
+        return self
+
+    def predict(self, test):
+        return self.full.predict(test)
+
+    def predict_interval(self, test) -> dict[str, np.ndarray]:
+        log_members = np.stack([np.log(np.maximum(m.predict(test), _TINY))
+                                for m in self.members])
+        per_run = log_members[self.fold_of]  # (training runs, test runs)
+        n = len(self.residuals)
+        low = _order_statistic(per_run - self.residuals[:, None],
+                               int(np.floor(self.alpha * (n + 1))))
+        high = _order_statistic(per_run + self.residuals[:, None],
+                                int(np.ceil((1 - self.alpha) * (n + 1))))
+        return {"p50": np.asarray(self.predict(test), float), "lo": np.exp(low),
+                "hi": np.exp(high)}
+
+
+@dataclass
+class QuantileGbm:
+    """LightGBM quantile regression on the black-box GBM's features, in log space.
+
+    Three models, at α/2, 0.5 and 1 − α/2, with the black-box GBM's settings but the
+    quantile objective; crossed quantiles are sorted per run.
+    """
+
+    target: str = "T"
+    alpha: float = INTERVAL_ALPHA
+    exclude: tuple[str, ...] = ()
+    columns: list[str] | None = None
+    boosters: dict = field(default_factory=dict)
+
+    def fit(self, train):
+        self.columns = tier0_columns(train, self.exclude)
+        x = tier0_matrix(train, self.columns)
+        y = np.log(train[self.target].to_numpy(float))
+        self.boosters = {
+            q: lgb.train({**GBM_SETTINGS, "objective": "quantile", "alpha": q},
+                         lgb.Dataset(x, y, params={"verbose": -1}),
+                         num_boost_round=GBM_ROUNDS)
+            for q in (self.alpha / 2, 0.5, 1 - self.alpha / 2)}
+        return self
+
+    def predict(self, test):
+        return self.predict_interval(test)["p50"]
+
+    def predict_interval(self, test) -> dict[str, np.ndarray]:
+        x = tier0_matrix(test, self.columns)
+        low, mid, high = np.sort(np.stack([self.boosters[q].predict(x)
+                                           for q in sorted(self.boosters)]), axis=0)
+        return {"p50": np.exp(mid), "lo": np.exp(low), "hi": np.exp(high)}
+
+
+def interval_scores(p50, low, high, observed, alpha: float = INTERVAL_ALPHA) -> dict:
+    """MAPE, coverage, median relative width and mean relative interval score.
+
+    The interval score (Gneiting and Raftery, 2007) is the width plus 2/α times how far
+    the observation falls outside, so neither narrow intervals that miss nor wide ones
+    that cover win by themselves; here divided by the observation, lower is better.
+    """
+    p50, low, high, y = (np.asarray(v, float) for v in (p50, low, high, observed))
+    outside = np.maximum(low - y, 0.0) + np.maximum(y - high, 0.0)
+    return {"n": float(len(y)), "mape": mape(p50, y), "coverage": coverage(low, high, y),
+            "median_relative_width": float(np.median((high - low) / p50)),
+            "interval_score": float(np.mean(((high - low) + 2.0 / alpha * outside) / y))}
+
+
+def baseline_memory_requirement(
+    model: Baseline,
+    config: pd.DataFrame,
+    floor_bytes: float,
+    tolerance: float = 0.05,
+    points: int = 200,
+) -> float:
+    """A fitted runtime baseline's answer to TCPP's memory-requirement query.
+
+    ``config`` is one run's row. Its runtime is predicted at executor memories on a log
+    grid from ``floor_bytes`` to 16 times its own M_e (standing in for unlimited memory,
+    as `queries.memory_requirement` does) at f_spark 0.6, and the answer is the smallest
+    grid value from which every larger one predicts at most ``tolerance`` above the
+    unlimited-memory runtime. A baseline blind to M_e (Ernest, Bell) answers the floor.
+    """
+    row = config.iloc[[0]]
+    grid = np.geomspace(floor_bytes, 16.0 * float(row["M_e"].iloc[0]), points)
+    rows = pd.concat([row] * points, ignore_index=True).assign(M_e=grid, f_spark=0.6)
+    T = np.asarray(model.predict(rows), float)
+    slow = np.nonzero(~(T <= (1.0 + tolerance) * T[-1]))[0]
+    return float(grid[slow.max() + 1]) if len(slow) else float(grid[0])
 
 
 # The model under test

@@ -81,6 +81,15 @@ BASELINES = ("ernest", "bell", "c3o", "bellamy", "black_box_gbm")
 REPORTED_BASELINES = ("c3o_gbm", "c3o_optimistic")
 # Memory baselines are reported only: milestone 3's memory target is absolute (<= 15%).
 MEMORY_BASELINES = ("ks_plus_regression", "ruya", "ks_plus_segments")
+# Added on 2026-12-08, AFTER every test split was scored, so that the two results no
+# frozen baseline gives have a comparison: 90% intervals (jackknife+ around Ernest and KS+,
+# 10-fold CV+ around C3O, LightGBM quantile regression on the black-box GBM's features) and
+# the memory requirement (the same M_e scan for the runtime baselines that see M_e; Ruya's
+# and KS+'s allocations as published). Reported only, never a split's best baseline; their
+# settings are harness.INTERVAL_ALPHA and CONFORMAL_FOLDS and the black-box GBM's.
+ADDED_BASELINES_ON = "2026-12-08"
+ADDED_BASELINES = ("conformal_ernest", "conformal_c3o", "quantile_gbm", "conformal_ks_plus",
+                   "quantile_gbm_memory")
 
 BASELINE_SETTINGS = {
     "tcpp.eval.harness.GBM_SETTINGS": {

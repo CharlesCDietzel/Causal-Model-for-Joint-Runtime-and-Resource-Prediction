@@ -1203,6 +1203,45 @@ Re-scored (`results/evaluation-scores/20261208-131614` interpolation, `-131617` 
   - Query 25 2.8 GiB at its censored floor (0).
   - The pass rests on two jobs and on bounds chosen after seeing the misses.
 
+**Baselines added after scoring** (2026-12-08, `frozen.ADDED_BASELINES`, `experiments/score_added_baselines.py`, `results/evaluation-scores/20261208-142945-added`). No frozen baseline gives 90% intervals or answers the memory-requirement query, so those results had nothing to be compared with. These baselines were added after every split had been scored and are reported only, never a split's best baseline. TCPP is not refitted: its intervals and answers are the re-scored ones above, and the baselines train on the same runs.
+
+- **Intervals.**
+  - Methods:
+    - Runtime: jackknife+ (Barber et al., 2021) around Ernest; 10-fold CV+ around C3O, whose refits take 12 s per job; LightGBM quantile regression on the black-box GBM's features (`harness.Conformal`, `QuantileGbm`).
+    - Peak memory: jackknife+ around KS+, and quantile regression.
+  - Scoring: coverage, median relative width, and the interval score (Gneiting and Raftery, 2007: width plus 2/α times the miss), relative to the observation (`harness.interval_scores`). Coverage alone rewards wide intervals.
+
+  | Split | Outcome | TCPP coverage · width · score | Best baseline by score | Its coverage · width · score |
+  | --- | --- | --- | --- | --- |
+  | Interpolation | Runtime | 100% · 37% · 0.43 | Conformal C3O | 100% · 19% · 0.48 |
+  | Size | Runtime | 80% · 44% · 1.16 | Conformal Ernest | 50% · 15% · 0.99 |
+  | Regime | Runtime | 80% · 47% · 1.22 | Conformal Ernest | 40% · 15% · 1.52 |
+  | Interpolation | Peak memory | 100% · 50% · 0.61 | Conformal KS+ | 100% · 128% · 1.14 |
+  | Size | Peak memory | 93% · 50% · 0.61 | Quantile GBM | 27% · 95% · 5.65 |
+  | Regime | Peak memory | 97% · 50% · 0.73 | Quantile GBM | 74% · 100% · 1.57 |
+
+  - TCPP has the lowest interval score in five of six, and the coverage nearest 90% in every extrapolation split.
+  - The exception is runtime size extrapolation: conformal Ernest's narrow intervals hold only half the runs, but its point error is small enough that its misses cost less than TCPP's wider intervals.
+  - Conformal C3O's median interpolation interval is half as wide as TCPP's at the same coverage; its mean width is not (a few jobs' folds disagree).
+  - Every baseline's coverage collapses under extrapolation (17–57% for runtime), as exchangeability predicts. The quantile GBM covers 65% even in interpolation.
+- **Memory requirement.**
+  - Methods:
+    - The runtime baselines answer TCPP's query: runtime predicted on a log grid of M_e from the job's user-memory floor to 16 times the generous heap, at f_spark 0.6, the answer being the smallest M_e from which every larger one is within 5% (`harness.baseline_memory_requirement`).
+    - KS+, KS+ segments and Ruya allocate their predicted peak memory at the generous configuration, as published, never below the floor.
+
+  | Model | K-Means | Logistic regression | Sort | Query 25 | Median | Mean |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | TCPP | 28% | 24% | 10% | 0 | 17% | 16% |
+  | KS+ | 28% | 88% | 8.5% | 0 | 18% | 31% |
+  | KS+ segments | 68% | 108% | 8.2% | 0.6% | 38% | 46% |
+  | Ruya | 78% | 129% | 1.2% | 3.5% | 41% | 53% |
+  | Black-box GBM | 66% | 38% | 77% | 0 | 52% | 45% |
+  | Ernest, Bell, C3O | 68% | 43% | 77% | 0 | 55% | 47% |
+
+  - The runtime baselines see no slowdown from less memory, so all but the black-box GBM answer the floor (the GBM 3.0 GiB for K-Means and logistic regression). Their only training runs with less memory are Phase A step 2's, at 2% on one machine.
+  - KS+ is TCPP's closest rival on the median, but it errs the other way: it allocates above the knee (K-Means 11.3 GiB, more than the 9.1 GiB heap a node allows at 4 executors; logistic regression 9.2 GiB), where TCPP is below it for K-Means and Sort.
+  - With four jobs, one censored at the floor where every answer at the floor scores 0, the medians are fragile; the means separate TCPP (16%) from KS+ (31%) more clearly.
+
 **Leases.**
 
 - Start-up took about 20 minutes on `gpu_v100` (0.71 SU for a whole one-node test lease). On an 8-node CPU lease that is about 3 SU, so the loop keeps a lease across batches whenever the refit is shorter than a new lease's start-up, instead of releasing and leasing again.
