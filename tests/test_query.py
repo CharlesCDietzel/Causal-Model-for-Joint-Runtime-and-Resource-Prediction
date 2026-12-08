@@ -155,3 +155,33 @@ def test_guard_unseen_configuration():
 
 def test_guard_residual_off():
     assert "residual_off" in codes(guards.check(config(s=GiB), support(), None, False))
+
+
+def test_stage_noise_keeps_the_mean_and_averages_over_repeats():
+    import jax
+    import jax.numpy as jnp
+
+    from tcpp.query.forward import stage_noise
+
+    sigma = 0.7
+    eps = sigma * jax.random.normal(jax.random.PRNGKey(0), (200_000,))
+    once = jnp.exp(stage_noise(eps, sigma, 1.0))
+    assert float(jnp.mean(once)) == pytest.approx(1.0, abs=0.01)  # the mean, not the median
+    assert float(jnp.median(once)) == pytest.approx(np.exp(-sigma**2 / 2), abs=0.01)
+    # A stage run 16 times: its total's log spread is sigma / 4.
+    sixteen = stage_noise(eps, sigma, 16.0)
+    assert float(jnp.std(sixteen)) == pytest.approx(sigma / 4, rel=0.02)
+    assert float(jnp.mean(jnp.exp(sixteen))) == pytest.approx(1.0, abs=0.01)
+
+
+def test_stage_sigmas_shrink_toward_the_pooled_spread():
+    from tcpp.fit.modular import STAGE_SIGMA_PRIOR_ROWS, stage_sigmas
+
+    rng = np.random.default_rng(0)
+    k = np.repeat([0, 1, 2], [400, 400, 2])
+    within = rng.normal(0.0, np.where(k == 0, 0.1, 0.5))
+    sigma = stage_sigmas(within, k, 3, pooled=0.3, K_eff=1e9)
+    assert sigma[0] == pytest.approx(0.1, rel=0.1) and sigma[1] == pytest.approx(0.5, rel=0.1)
+    # Two rows: mostly the pooled value.
+    assert abs(sigma[2] - 0.3) < abs(sigma[2] - np.sqrt(np.mean(within[k == 2] ** 2)))
+    assert STAGE_SIGMA_PRIOR_ROWS > 2

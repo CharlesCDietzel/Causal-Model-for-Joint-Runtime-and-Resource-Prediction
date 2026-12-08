@@ -57,12 +57,13 @@ def example_params(job: Job) -> dict[str, np.ndarray]:
     th["theta4"][:] = [1.5, 2.0, 1.8]
     th["theta5"][:] = [1.2, 1.5, 1.0]
     th["theta_r"][:] = [4e-8, 3e-7, 1e-7]
+    th["sigma_T"][:] = 0.04  # per stage
     th.update(
         tau=np.array(0.08), g_max=np.array(0.45), gamma1=np.array(2.5), gamma2=np.array(-0.2),
         theta2=np.array(1.5), theta3=np.array(0.15), theta_drv=np.array(6.0),
         M_base=np.array(1.5 * GiB), a_c=np.array(log_gib + 0.2), b_c=np.array(1.0),
         sigma_V=np.array(0.02), sigma_W=np.array(0.08), sigma_S=np.array(0.1),
-        sigma_g=np.array(0.1), sigma_T=np.array(0.04), sigma_task=np.array(0.1),
+        sigma_g=np.array(0.1), sigma_task=np.array(0.1),
         sigma_eta=np.array(0.03), sigma_job=np.array(0.02), sigma_M=np.array(0.03),
     )
     return th
@@ -111,7 +112,10 @@ def simulate_runs(
             repeats = int(round(job.repeats(cfg.p)[k]))
             for iteration in range(repeats):
                 # Later iterations jitter around the pass; the run effect stays shared.
-                jitter = float(np.exp(rng.normal(0.0, params["sigma_T"]))) if iteration else 1.0
+                # Mean-preserving, as the model's stage noise (forward.stage_noise).
+                sigma = float(np.broadcast_to(params["sigma_T"], (len(job.stages),))[k])
+                jitter = (float(np.exp(rng.normal(-0.5 * sigma**2, sigma)))
+                          if iteration else 1.0)
                 T_k = float(out["T_k"][k]) * jitter
                 count = int(min(n, tasks_per_stage))
                 share = rng.lognormal(0.0, 0.1, count)

@@ -61,7 +61,9 @@ def _sample_parameters(data: FitData, fit: ModularFit, prior: FamilyPrior | None
         value = jnp.asarray(fit.params[name], dtype=float)
         free = ~np.asarray(fit.pinned[name], dtype=bool)
         if spec.constraint == "nonneg" and name.startswith("sigma_"):
-            th[name] = numpyro.sample(name, SoftplusHalfNormal(spec.scale))
+            prior_sigma = SoftplusHalfNormal(spec.scale)
+            th[name] = numpyro.sample(
+                name, prior_sigma.expand(list(spec.shape)) if spec.shape else prior_sigma)
             continue
         stage_scoped = spec.shape == (len(job.stages),)
         types = [s.stage_type for s in job.stages] if stage_scoped else None
@@ -206,7 +208,10 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
             B_disk[t_r], B_net[t_r], data.t_first)
         predicted = tier3.task_cost(
             features, {p: th[p][t_k] for p in tier3.TASK_PARAMS.values()}, speed[t_r])
-        _gaussian_log("task", np.log(data.t_duration), jnp.log(jnp.maximum(predicted, LOG_FLOOR)),
+        # Task and stage times are fitted for their means: log-normal around mean m has
+        # its median, the center of the log, at m exp(-sigma^2 / 2).
+        _gaussian_log("task", np.log(data.t_duration),
+                      jnp.log(jnp.maximum(predicted, LOG_FLOOR)) - 0.5 * th["sigma_task"]**2,
                       th["sigma_task"], data.weight[t_r])
 
     # Centered: each run has many stage rows, so eta is well identified, and the non-centered
@@ -219,8 +224,10 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
         data.V_in, data.V_sh, data.S, data.g, r_row, data.n, x["N"][r], x["m"][r], B_disk[r],
         B_net[r], stage_params | job_params, speed[r], x["skew"][r])
     predicted = sum(terms.values())
-    _gaussian_log("T_k", np.log(data.T_k), jnp.log(jnp.maximum(predicted, LOG_FLOOR)) + eta[r],
-                  th["sigma_T"], row_weight)
+    sigma_T = th["sigma_T"][k]
+    _gaussian_log("T_k", np.log(data.T_k),
+                  jnp.log(jnp.maximum(predicted, LOG_FLOOR)) + eta[r] - 0.5 * sigma_T**2,
+                  sigma_T, row_weight)
 
     _gaussian_log("T", np.log(data.T), jnp.log(th["theta_drv"] + data.makespans()),
                   th["sigma_job"], data.weight)

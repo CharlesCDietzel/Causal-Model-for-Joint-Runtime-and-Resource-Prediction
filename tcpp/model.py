@@ -348,6 +348,9 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         ("sigma_M", 0.2),
     ):
         specs[sigma] = ParamSpec((), "nonneg", 0.5, default)
+    # Stage-time noise per stage, per execution: one shared value was set by a job's
+    # noisiest small stages (query 25: 0.69, against 0.13-0.56 for its large ones).
+    specs["sigma_T"] = ParamSpec((K,), "nonneg", 0.5, 0.08)
     return specs
 
 

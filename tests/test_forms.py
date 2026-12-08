@@ -255,7 +255,7 @@ def family():
 @pytest.fixture(scope="module")
 def discovered(family):
     extra = {lib.GC: [GC_TRUE, RegimeExpression("c0 + c1*rho*rho", "logit")]}
-    return select.discover(family, extra, bootstrap=50)
+    return select.discover(family, extra, bootstrap=50, reviews={})
 
 
 def test_terms_in_m_keep_their_reference_status_without_machine_counts():
@@ -309,7 +309,8 @@ def test_inadmissible_candidates_are_rejected_with_a_reason(family):
     fits = {d.job.job_id: modular.fit_modular(d) for d in family}
     # Decreasing for large rho whatever the constants, so no fit can rescue it.
     falling = RegimeExpression("c0 + c1*rho - rho*rho", "logit")
-    unit, rejected = symbolic.select_regime(lib.GC, family, fits, [falling], bootstrap=10)
+    unit, rejected = symbolic.select_regime(lib.GC, family, fits, [falling], bootstrap=10,
+                                            reviews={})
     assert any(text == falling.text and "monotone" in why for text, why in rejected)
     assert all(f.expression != falling for f in unit.forms)
 
@@ -498,7 +499,8 @@ def test_fixed_candidates_compete_and_duplicates_are_dropped(family):
     fits = {d.job.job_id: modular.fit_modular(d) for d in family}
     # The same function as the fixed "c0", written with an extra constant.
     shifted = RegimeExpression("c0 - 3.5", "logit")
-    unit, rejected = symbolic.select_regime(lib.GC, family, fits, [shifted], bootstrap=10)
+    unit, rejected = symbolic.select_regime(lib.GC, family, fits, [shifted], bootstrap=10,
+                                            reviews={})
     assert any(text == shifted.text and "same function as c0" in why
                for text, why in rejected)
     texts = {f.expression.text for f in unit.forms}
@@ -516,3 +518,20 @@ def test_a_job_with_one_executor_memory_is_not_scored_for_gc(family):
     assert symbolic.regime_scorer(lib.GC, data, fit)[0](GC_SEED) is None
     assert symbolic.regime_scorer(lib.GC, family[0], modular.fit_modular(family[0]))[0](
         GC_SEED) is not None
+
+
+def test_a_reviewed_form_replaces_selections_top_when_admissible():
+    from tcpp.forms import symbolic
+    from tcpp.forms.catalog import Form, Unit
+    from tcpp.forms.expression import FIXED_CANDIDATES
+    from tcpp.forms.optypes import JOB_LEVEL
+
+    constant, heap = FIXED_CANDIDATES["gc"][0], FIXED_CANDIDATES["gc"][2]
+    selected = Unit("gc", JOB_LEVEL, (Form(expression=constant, frequency=0.9),
+                                      Form(expression=heap, frequency=0.6)))
+    unit = symbolic.apply_review("gc", selected, [constant, heap])
+    assert [f.label for f in unit.forms] == [heap.text] and unit.top.frequency == 0.6
+    assert "selection's top form was c0" in unit.reason
+    # Not admissible on these data: selection stands, and the review must be repeated.
+    unit = symbolic.apply_review("gc", selected, [constant])
+    assert unit.top.label == "c0" and "review again" in unit.reason

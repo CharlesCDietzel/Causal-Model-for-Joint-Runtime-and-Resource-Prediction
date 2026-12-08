@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 
@@ -32,6 +33,7 @@ from tcpp.forms.expression import (
     fit_constants,
 )
 from tcpp.forms.optypes import JOB_LEVEL
+from tcpp.forms.reviewed import REVIEWED
 from tcpp.forms.select import BOOTSTRAP, Scored, _bic, select_unit
 
 SEEDS = {lib.GC: GC_SEED, lib.SPILL: SPILL_SEED}
@@ -138,8 +140,12 @@ def select_regime(
     extra: Sequence[RegimeExpression] = (),
     seed: int = 0,
     bootstrap: int = BOOTSTRAP,
+    reviews=REVIEWED,
 ) -> tuple[Unit, list[tuple[str, str]]]:
-    """Retained expressions for a regime node, and the candidates rejected with reasons."""
+    """Retained expressions for a regime node, and the candidates rejected with reasons.
+
+    ``reviews`` are the human reviews to honor (`apply_review`); {} for selection alone.
+    """
     seed_expr = SEEDS[node]
     candidates = list(dict.fromkeys([seed_expr, *FIXED_CANDIDATES[node], *extra]))
     rejected = []
@@ -174,7 +180,28 @@ def select_regime(
         return unit, rejected
     unit = select_unit(node, JOB_LEVEL, candidates, {e: e.complexity for e in candidates},
                        scorers, instances, seed_expr, make, seed, bootstrap)
-    return unit, rejected
+    return apply_review(node, unit, candidates, reviews), rejected
+
+
+def apply_review(node: str, unit: Unit, candidates: Sequence[RegimeExpression],
+                 reviews=REVIEWED) -> Unit:
+    """``unit`` with the reviewed form on top, if it is admissible (`reviewed.REVIEWED`).
+
+    The reviewed form keeps the bootstrap frequency it won (0 if it was not retained) and
+    replaces the retained forms. Selection's own top form is named in the reason.
+    """
+    review = reviews.get(node)
+    if review is None or unit.fallback or unit.top.label == review.text:
+        return unit
+    chosen = next((e for e in candidates if e.text == review.text), None)
+    if chosen is None:
+        return replace(unit, reason=f"reviewed form {review.text} ({review.date}) is not "
+                                    "admissible on these data: review again")
+    won = next((f for f in unit.forms if f.label == review.text), None)
+    form = Form(expression=chosen, weight=1.0, frequency=won.frequency if won else 0.0,
+                score=won.score if won else float("nan"))
+    return replace(unit, forms=(form,), reason=f"reviewed {review.date}; selection's top "
+                                               f"form was {unit.top.label}")
 
 
 def _fitted_values(node: str, expr: RegimeExpression, datasets, fits) -> np.ndarray:

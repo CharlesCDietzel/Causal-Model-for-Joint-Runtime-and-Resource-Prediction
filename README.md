@@ -280,7 +280,17 @@ cores (one task slot per hardware thread; SMT is off). 164 runs, each on its pla
 machine count after 15 that a firewall fault confined to one host were rerun. In-sample
 runtime MAPE is 2.6–7% for four jobs and 22% for query 25, which is overpredicted in every
 run; peak memory 6–19% (`results/fit/20261208-014427`). Selection now picks a constant GC
-form and c0 + log(relu(1 − 1/ρ)) for spill, both awaiting review.
+form and c0 + log(relu(1 − 1/ρ)) for spill. On review (2026-12-08) the spill form was
+approved and GC keeps c0 + c2·log(heap); `forms.reviewed.REVIEWED` records reviews, and
+selection puts a reviewed form on top while it stays admissible.
+
+**Query 25's overprediction was the stage noise, not the forms.** Its mean path was
+unbiased, but stage noise was centered on the median of a mean-fitted time, with one σ_T
+(0.69) set by its noisiest small stages, so the median of 17 summed stages ran 22% high.
+Stage noise is now mean-preserving, per stage (shrunk toward the pooled value) and averaged
+over a stage's repeats (`forward.stage_noise`, `modular.stage_sigmas`). In-sample MAPE is
+2.7–5.3% for all five jobs (`results/fit/20261208-021136`), and median interval widths
+fell from 31–157% to 19–92%.
 
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,

@@ -148,7 +148,9 @@ def test_identifiable_stage_parameters_are_recovered(fit, truth, name, tolerance
 
 def test_shared_gc_and_noise_terms_are_recovered(fit, truth):
     assert fit.params["gamma1"] == pytest.approx(truth["gamma1"], rel=0.05)
-    assert fit.params["sigma_T"] == pytest.approx(truth["sigma_T"], rel=0.25)
+    assert fit.params["sigma_T"].shape == truth["sigma_T"].shape  # one per stage
+    assert np.median(fit.params["sigma_T"]) == pytest.approx(np.median(truth["sigma_T"]),
+                                                             rel=0.25)
 
 
 def _peaks(fit, data):

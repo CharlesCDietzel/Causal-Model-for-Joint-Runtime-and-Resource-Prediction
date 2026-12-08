@@ -784,6 +784,29 @@ def _peak_held_out_gaps(data: FitData, observed, peak, solve, predicted) -> np.n
     return gaps
 
 
+# Rows of the pooled stage-time spread each stage's own spread is shrunk toward: a stage
+# seen in a few runs takes mostly the pooled value.
+STAGE_SIGMA_PRIOR_ROWS = 5.0
+
+
+def stage_sigmas(within: np.ndarray, k: np.ndarray, K: int, pooled: float,
+                 K_eff: float) -> np.ndarray:
+    """Each stage's log stage-time spread per execution, shrunk toward ``pooled``.
+
+    ``within`` are stage log residuals less their run's mean; removing the mean takes
+    1/K_eff of each row's variance, which the divisor gives back. One shared value let a
+    job's noisiest small stages set the noise of its large ones.
+    """
+    sigma = np.empty(K)
+    for stage in range(K):
+        rows = within[k == stage]
+        n = rows.size
+        spread = np.sum(rows**2) / max(n * (1.0 - 1.0 / K_eff), 1.0) if n else pooled**2
+        sigma[stage] = np.sqrt((n * spread + STAGE_SIGMA_PRIOR_ROWS * pooled**2)
+                               / (n + STAGE_SIGMA_PRIOR_ROWS))
+    return np.maximum(sigma, SIGMA_FLOOR)
+
+
 def _fit_noise(data: FitData, fit: ModularFit) -> None:
     th = fit.params
     residuals = fit.diagnostics.pop("stage_log_residuals")
@@ -795,7 +818,7 @@ def _fit_noise(data: FitData, fit: ModularFit) -> None:
     K_eff = max(float(np.mean(counts)), 1.0)
     dof = max(within.size - data.n_runs, 1)
     sigma_T = float(np.sqrt(np.sum(within**2) / dof))
-    th["sigma_T"] = np.array(max(sigma_T, SIGMA_FLOOR))
+    th["sigma_T"] = stage_sigmas(within, data.k, len(data.job.stages), sigma_T, K_eff)
     # Correlated stage residuals identify the per-run effect.
     between = float(np.var(run_mean)) - sigma_T**2 / K_eff
     th["sigma_eta"] = np.array(max(np.sqrt(max(between, 0.0)), SIGMA_FLOOR))

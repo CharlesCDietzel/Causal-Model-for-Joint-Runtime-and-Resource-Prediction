@@ -22,6 +22,19 @@ def _regime(expressions, index, inputs, constants):
     return jnp.take(values, jnp.asarray(index).astype(jnp.int32), axis=0)
 
 
+def stage_noise(eps, sigma, repeats):
+    """Log noise on a stage's total time, from one draw ``eps`` ~ N(0, sigma) per stage.
+
+    The fit sets stage times so that the mean is right (`modular.mean_nnls`), so the noise
+    keeps the mean, exp(eps - sigma^2 / 2), where it used to keep the median: with one
+    job-wide sigma of 0.69, query 25's 17 stages summed to a median 22% above its runs.
+    ``sigma`` is per execution, and a stage repeated n times sums n draws, whose log
+    spread is about sigma / sqrt(n).
+    """
+    n = jnp.maximum(repeats, 1.0)
+    return eps / jnp.sqrt(n) - 0.5 * sigma**2 / n
+
+
 def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFERENCE):
     """One forward pass through the tiers for a single parameter draw.
 
@@ -89,7 +102,8 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
     speed = tier3.compute_speed(x["kappa"], x["beta_c"], x["L_node"], x["queueing"])
     terms = tier3.runtime_terms(V_in, V_sh, S, g, r, n, x["N"], x["m"], B_disk, B_net, th, speed,
                                 x["skew"])
-    run_effect = jnp.exp(e.get("eta", zero) + eps("T"))
+    stage = zero if noise is None else stage_noise(e["T"], th["sigma_T"], x["repeats"])
+    run_effect = jnp.exp(e.get("eta", zero) + stage)
     T_k = sum(terms.values()) * run_effect
     u_k = tier3.cpu_utilization(terms, T_k, n, x["N"])
 

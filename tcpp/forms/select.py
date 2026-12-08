@@ -403,12 +403,15 @@ def discover(
     seed: int = 0,
     bootstrap: int = BOOTSTRAP,
     regime: bool = True,
+    reviews=None,
 ) -> Forms:
     """Functional-form discovery over profiling data pooled across jobs.
 
     Pass only training runs: discovery must never see a test split. ``regime_candidates``
     maps "gc" and "spill" to expressions from a symbolic-regression search (see
-    tcpp.forms.symbolic.search); the seeds are always added.
+    tcpp.forms.symbolic.search); the seeds are always added. ``reviews`` are the human
+    reviews of regime forms to honor, by default `reviewed.REVIEWED`; {} for selection
+    alone.
     """
     from tcpp.forms import symbolic
 
@@ -458,8 +461,9 @@ def discover(
     if regime:
         extra = regime_candidates or {}
         for node in (lib.GC, lib.SPILL):
-            unit, rejected = symbolic.select_regime(node, datasets, base, extra.get(node, []),
-                                                    seed, bootstrap)
+            unit, rejected = symbolic.select_regime(
+                node, datasets, base, extra.get(node, []), seed, bootstrap,
+                symbolic.REVIEWED if reviews is None else reviews)
             units.append(unit)
             notes.extend(f"{node}: {text} rejected, {why}" for text, why in rejected)
     return Forms(units=tuple(units), group_by=group_by, notes=tuple(notes))
