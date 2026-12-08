@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -305,6 +306,217 @@ def test_retries_rerun_only_failed_runs_with_their_memory(tmp_path):
     assert [p.run_id for p in again] == [bad.run_id] and again[0].f_spark == 0.05
     assert [p.run_id for p in pl.repeats(tmp_path, [ok.run_id])] == ["sort-2pct-m1-gen-r2"]
     assert [p.run_id for p in pl.repeats(tmp_path, [bad.run_id])] == [bad.run_id + "-r2"]
+
+
+# The evaluation lease (experiments/evaluation_lease.py).
+
+import evaluation_lease as ev  # noqa: E402
+
+
+def test_evaluation_lease_holds_out_unprofiled_grid_points():
+    stored = pd.DataFrame({
+        "job_id": ["sort"] * 4, "machine_type": [mr.NODE_TYPE] * 4,
+        "source": ["profiling", "profiling", "profiling", "evaluation"],
+        "run_id": ["41f8b5d1-sort-1pct-m2-gen", "41f8b5d1-sort-4pct-m8-gen-r2",
+                   "41f8b5d1-sort-25pct-m8-gen", "abcdef12-sort-2pct-m4-gen"]})
+    points = ev.held_out_points(stored, "sort")
+    assert (0.01, 2) not in points and (0.04, 8) not in points
+    assert (0.02, 4) in points  # an evaluation run is no profiling run
+    assert len(points) == len(ev.GRID_FRACTIONS) * len(ev.GRID_MACHINES) - 2
+
+
+def test_evaluation_lease_plan_is_all_test_runs():
+    first = ev.first_wave()
+    ids = [p.run_id for p in first + ev.preview_regime()]
+    assert len(ids) == len(set(ids)) and all(p.evaluation for p in first)
+    for job in mr.V1_JOBS:
+        mine = {(p.fraction, p.m) for p in first if p.job == job and not p.replicate}
+        assert set(ev.SIZE_POINTS) <= mine
+        again = [p for p in first if p.job == job and p.replicate]
+        assert len(again) == 3 and all(p.run_id.endswith("-r2") for p in again)
+        # The bases of the regime runs and the sweep are generous runs of wave 1.
+        assert {mr.Planned(job, f, ev.NODES).run_id for f in ev.REGIME_FRACTIONS} <= set(ids)
+    # Every job's spilling size is planned longer; shrunk runs longer still.
+    a, b = ev.SIZING["pagerank"]
+    assert ev.minutes("pagerank", 1.0, 8) == pytest.approx(ev.SPILL_FACTOR * (1.0 + a + b))
+    assert ev.minutes("pagerank", 0.4, 8) == pytest.approx(1.0 + a + 0.4 * b)
+    assert ev.minutes("sort", 0.4, 8, shrunk=True) == ev.SHRUNK_FACTOR * ev.minutes("sort", 0.4, 8)
+
+
+def test_evaluation_lease_stops_at_a_local_clock_time():
+    from datetime import datetime
+
+    now = datetime(2026, 12, 8, 3, 30, tzinfo=ev.ZONE)
+    stop = datetime.fromtimestamp(ev.stop_time("10:45", now), ev.ZONE)
+    assert (stop.day, stop.hour, stop.minute) == (8, 10, 45)
+    assert datetime.fromtimestamp(ev.stop_time("02:00", now), ev.ZONE).day == 9
+    assert ev.stop_time(None) is None
+    assert ("pagerank", 1.0) not in ev.regime_points()
+    assert len(ev.preview_regime()) == 18
+
+
+def test_regime_memory_takes_the_smallest_heap_the_floors_allow():
+    heap, f_spark = ev.regime_memory("kmeans", 1.5, 1 * GiB, 9325)
+    assert heap == 4096 and 0 < f_spark < 0.6
+    heap, f_spark = ev.regime_memory("kmeans", 1.5, 4 * GiB, 9325)
+    assert heap == 6144 and f_spark <= 0.6  # 4 GiB would need f_spark 0.72
+    assert ev.regime_memory("kmeans", 1.5, 6 * GiB, 9325)[0] is None  # 6 GiB: 0.70
+    with pytest.raises(ValueError, match="f_spark 0.68"):  # past the default even generous
+        ev.regime_memory("kmeans", 1.5, 9 * GiB, 9325)
+    with pytest.raises(ValueError, match="generous"):
+        ev.regime_memory("kmeans", 1.5, 40 * GiB, 9325)
+
+
+def test_regime_demand_counts_the_tasks_a_stage_runs_at_once():
+    stages = pd.DataFrame({"n": [400, 64], "W_p95": [10 * MiB, 2 * GiB],
+                           "C": [3 * GiB, 0.0]})
+    # 400 tasks fill the 4 slots of each of 32 executors; 64 run 2 per executor.
+    assert ev.demand(stages) == max(4 * 10 * MiB + 3 * GiB, 2 * 2 * GiB)
+    assert ev.demand(stages, m=2) == max(4 * 10 * MiB + 3 * GiB, 4 * 2 * GiB)
+
+
+def test_sweep_runs_set_m_e_at_the_default_fraction():
+    p = ev.sweep_run("kmeans", 1.0, 2860)
+    assert p.run_id == "kmeans-100pct-m8-me2860m" and p.evaluation and p.f_spark is None
+    cfg = mr.config(p, mr.Machine("t", 16, 64 * GiB, 0.0, 0.0), 9325, {})
+    assert cfg.M_e == 2860 * MiB
+    # At the floor, user memory per task is the job's floor.
+    user = (1 - ev.DEFAULT_F_SPARK) * (ev.floor_mib("kmeans") * MiB - 300 * MiB) / mr.C_E
+    assert user >= profiling.user_memory_floor("kmeans") > user - MiB
+    assert ev.floor_mib("sort") < ev.floor_mib("kmeans")
+
+
+def test_sweep_bisects_toward_the_knee():
+    entry = {"floor_mib": 2000, "generous_mib": 8000, "runs": [], "low_mib": None,
+             "high_mib": 8000, "done": None, "reference_s": 100.0}
+    assert ev.next_memory(entry) == 2000
+    ev.record_result(entry, 2000, None)  # failed: too slow
+    assert ev.next_memory(entry) == 4000  # the geometric mean
+    ev.record_result(entry, 4000, 104.0)  # within 5%
+    assert entry["high_mib"] == 4000 and ev.next_memory(entry) == 2828
+    ev.record_result(entry, 2828, 120.0)
+    assert entry["low_mib"] == 2828
+    ev.record_result(entry, 3363, 101.0)
+    ev.record_result(entry, 3084, 106.0)
+    assert ev.next_memory(entry) is None and entry["done"] == "bisected 5 times"
+    assert (entry["low_mib"], entry["high_mib"]) == (3084, 3363)
+    low = {**entry, "runs": [], "low_mib": None, "high_mib": 8000, "done": None}
+    ev.record_result(low, 2000, 99.0)
+    assert ev.next_memory(low) is None and "at or below" in low["done"]
+
+
+def test_sweep_step_reads_each_run_from_its_events(tmp_path):
+    def events(run_id, seconds):
+        folder = tmp_path / run_id / "events"
+        folder.mkdir(parents=True)
+        lines = [{"event": "app_start", "time": 1000}, {"event": "app_end",
+                                                         "time": 1000 + seconds * 1000}]
+        (folder / "app.jsonl").write_text("\n".join(json.dumps(e) for e in lines))
+
+    entry = {"floor_mib": 2000, "generous_mib": 8000, "runs": [], "low_mib": None,
+             "high_mib": 8000, "done": None, "reference_s": 100.0, "fraction": 1.0,
+             "pending": {"run_id": "sort-100pct-m8-me2000m", "M_e_mib": 2000}}
+    (tmp_path / "sweep.json").write_text(json.dumps({"sort": entry}))
+    events("sort-100pct-m8-me2000m", 130.0)
+    assert ev.app_seconds(tmp_path, "sort-100pct-m8-me2000m") == 130.0
+    done = [RunRecord("sort-100pct-m8-me2000m", "sort", "B", "l", ("h",), "partitioned", (),
+                      0.0, 1.0, 0, "")]
+    nxt = ev.sweep_step(mr.Progress(tmp_path, done, 1e13, {}, {}, 5.0))
+    assert [p.run_id for p in nxt] == ["sort-100pct-m8-me4000m"]
+    state = json.loads((tmp_path / "sweep.json").read_text())["sort"]
+    assert state["low_mib"] == 2000 and state["runs"][0]["seconds"] == 130.0
+
+
+def test_evaluation_retries_leave_failed_sweep_runs_alone(tmp_path):
+    sweep, regime = ev.sweep_run("sort", 1.0, 1890), ev.planned("sort", 0.4, 8, True, rho=3.0)
+    regime.f_spark = 0.04
+
+    def record(p):
+        return RunRecord(p.run_id, p.job, "B", "lease", ("h",), "partitioned", (), 0.0, 1.0,
+                         1, "")
+
+    mr.save(tmp_path, [sweep, regime], [record(sweep), record(regime)], {"generous_mib": 9325})
+    assert [p.run_id for p in ev.retryable(tmp_path)] == [regime.run_id]
+
+
+def test_regime_retries_move_past_the_default_fraction_to_a_larger_heap():
+    p = ev.planned("kmeans", 1.0, 8, True, rho=1.5, heap_mib=4096, M_e_mib=4096, f_spark=0.62)
+    moved = ev.larger_heap(p, 9325)
+    assert moved.heap_mib == 6144 and moved.run_id == "kmeans-100pct-m8-rho1.5-h6g"
+    assert moved.f_spark * (6144 - 300) == pytest.approx(0.62 * (4096 - 300), rel=1e-3)
+    assert ev.larger_heap(replace(p, f_spark=0.5), 9325) == replace(p, f_spark=0.5)
+
+
+# Scoring the test splits (experiments/evaluate_splits.py).
+
+import evaluate_splits as es  # noqa: E402
+
+
+def _split_runs():
+    ids = ["l-kmeans-1pct-m2-gen", "l-kmeans-2pct-m1-rho2-h4g", "l-kmeans-100pct-m8-gen",
+           "e-kmeans-2pct-m4-gen", "e-kmeans-40pct-m8-gen", "e-kmeans-40pct-m8-rho3-h4g",
+           "e-kmeans-100pct-m8-me2860m", "e-kmeans-100pct-m8-me6000m"]
+    runs = es.describe(pd.DataFrame({"run_id": ids}))
+    runs["job_id"] = "kmeans"
+    runs["source"] = ["profiling"] * 3 + ["evaluation"] * 5
+    runs["phase"] = ["B", "A2", "B", "B", "B", "B", "B", "B"]
+    runs["start_time"] = 2e9
+    runs["rho_max"] = [0.2, 2.0, 0.6, 0.2, 0.3, 2.9, 1.4, 0.5]
+    runs["spilled"] = [False, True, True, False, False, True, True, False]
+    runs["crossed"] = (runs["rho_max"] >= 1) | runs["spilled"]
+    return runs
+
+
+def test_run_ids_say_what_each_test_run_is():
+    runs = _split_runs()
+    assert list(runs["kind"]) == ["gen", "rho", "gen", "gen", "gen", "rho", "me", "me"]
+    assert list(runs["fraction"])[:3] == [0.01, 0.02, 1.0]
+
+
+def test_splits_train_and_test_as_their_claims_need():
+    parts = es.splits(_split_runs())
+    ids = {name: (set(train["run_id"]), set(test["run_id"]))
+           for name, (train, test) in parts.items()}
+    assert ids["interpolation"][1] == {"e-kmeans-2pct-m4-gen"}
+    assert len(ids["interpolation"][0]) == 3  # every profiling run
+    assert ids["size"] == ({"l-kmeans-1pct-m2-gen", "l-kmeans-2pct-m1-rho2-h4g"},
+                           {"e-kmeans-40pct-m8-gen"})
+    # Regime: the spilling full-size profiling run is out of training, step 2 stays in;
+    # the test runs crossed rho = 1 at large input, whatever their kind.
+    assert ids["regime"][0] == {"l-kmeans-1pct-m2-gen", "l-kmeans-2pct-m1-rho2-h4g"}
+    assert ids["regime"][1] == {"e-kmeans-40pct-m8-rho3-h4g", "e-kmeans-100pct-m8-me2860m"}
+
+
+def test_run_pressure_counts_concurrent_tasks_over_the_pool():
+    runs = pd.DataFrame({"run_id": ["a"], "m": [8], "e": [4], "c_e": [4],
+                         "M_e": [300 * MiB + 10 * GiB], "f_spark": [float("nan")]})
+    stages = pd.DataFrame({"run_id": ["a", "a"], "n": [64, 400],
+                           "W_p95": [2 * GiB, 0.0], "C": [0.0, 3 * GiB]})
+    # 64 tasks run 2 per executor: 4 GiB of demand over a 6 GiB pool.
+    assert es.run_pressure(runs, stages).iloc[0] == pytest.approx(4 / 6)
+
+
+def test_a_shrunk_run_is_measured_against_its_generous_demand():
+    runs = pd.DataFrame({"run_id": ["g", "s"], "job_id": ["logreg"] * 2, "fraction": [0.4] * 2,
+                         "kind": ["gen", "rho"], "m": [8, 8], "e": [4, 4], "c_e": [4, 4],
+                         "M_e": [300 * MiB + 10 * GiB, 300 * MiB + 4 * GiB],
+                         "f_spark": [float("nan"), 0.25]})
+    # Under its 1 GiB pool the shrunk run recorded only the 1 GiB of cache that fit.
+    stages = pd.DataFrame({"run_id": ["g", "s"], "n": [400, 400], "W_p95": [0.0, 0.0],
+                           "C": [3 * GiB, 1 * GiB]})
+    rho = es.run_pressure(runs, stages)
+    assert rho.iloc[0] == pytest.approx(0.5) and rho.iloc[1] == pytest.approx(3.0)
+
+
+def test_sweep_truth_reads_the_bracket(tmp_path):
+    entry = {"fraction": 1.0, "reference_s": 90.0, "low_mib": 3000, "high_mib": 6000,
+             "done": "bisected 5 times", "runs": [{"M_e_mib": 3000, "seconds": 200.0}]}
+    (tmp_path / "sweep.json").write_text(json.dumps({"kmeans": entry, "pagerank": {
+        "fraction": None, "runs": []}}))
+    truth = es.sweep_truth([tmp_path])
+    assert list(truth["job_id"]) == ["kmeans"]
+    assert truth["knee_mib"].iloc[0] == pytest.approx((3000 * 6000) ** 0.5)
+    assert not truth["censored"].iloc[0]
 
 
 # External data for the baselines (experiments/external.py).

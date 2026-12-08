@@ -306,7 +306,9 @@ def fit_bayes(
     samples = {}
     for name in names:
         values = by_chain[name]
-        samples[name] = np.asarray(values).reshape(-1, *values.shape[2:])
+        # Explicit, not -1: a job without features has (K, 0) parameters, which are empty.
+        samples[name] = np.asarray(values).reshape(values.shape[0] * values.shape[1],
+                                                   *values.shape[2:])
     checks = {name: values for name, values in by_chain.items()
               if "__" in name or name.startswith("sigma_")}
     stats = summary(checks, group_by_chain=True)

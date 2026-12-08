@@ -228,7 +228,9 @@ class Planned:
 
     @property
     def run_id(self) -> str:
-        memory = "gen" if self.rho is None else f"rho{self.rho:g}"
+        # A run at a set M_e and Spark's default f_spark, as the memory sweep's are.
+        memory = (f"rho{self.rho:g}" if self.rho is not None
+                  else f"me{self.M_e_mib}m" if self.M_e_mib else "gen")
         how = "-exec" if self.rho is not None and self.shrink == EXECUTOR else ""
         heap = f"-h{self.heap_mib / 1024:g}g" if self.heap_mib else ""
         again = f"-r{self.replicate + 1}" if self.replicate else ""
@@ -490,8 +492,8 @@ def batch_plan(wave: list[Planned], nodes: int = NODES, scale: float = 1.0) -> B
     return BatchPlan(NODE_TYPE, nodes, chameleon.CPU_RATE, pack(requests, nodes))
 
 
-def run_wave(cluster, wave: list[Planned], out: Path,
-             generous: int) -> list[chameleon.RunRecord]:
+def run_wave(cluster, wave: list[Planned], out: Path, generous: int,
+             deadline: float | None = None) -> list[chameleon.RunRecord]:
     plan = batch_plan(wave, len(cluster.hosts))
     by_id = {p.run_id: p for p in wave}
     worker_mib = worker_memory_mib(wave, generous)
@@ -506,7 +508,8 @@ def run_wave(cluster, wave: list[Planned], out: Path,
                                     setup=f"bash -c {shlex.quote(setup)}",
                                     teardown=f"bash -c {shlex.quote(teardown)}")
 
-    return chameleon.run_batch(plan, cluster, commands, out, timeout_factor=TIMEOUT_FACTOR)
+    return chameleon.run_batch(plan, cluster, commands, out, timeout_factor=TIMEOUT_FACTOR,
+                               deadline=deadline)
 
 
 def save(out: Path, planned: list[Planned], records: list, extra: dict) -> None:
@@ -680,17 +683,21 @@ class Progress:
     present: dict[str, list[int]]  # data generated so far (`data_needs`)
     inputs: dict  # `measure_inputs` so far
     hours_left: float  # until the lease ends
+    machine: Machine | None = None  # as calibrated on the lease
+    generous: int | None = None  # executor memory of a generous run, MiB
 
 
 def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
-        hours: float = LEASE_HOURS, gate=None, nodes: int = NODES) -> None:
+        hours: float = LEASE_HOURS, gate=None, nodes: int = NODES,
+        stop_by: float | None = None) -> None:
     """Lease ``nodes`` nodes, run ``plan()``'s waves in order, release.
 
     A wave is a list of runs, or a function of the lease's `Progress` returning one, for
     runs planned from earlier waves' results. Each wave's data is generated just before
     it, so a lease stopped early never writes the larger inputs. ``gate(out,
     wave_records)``, if given, runs after each wave and returns a reason to stop the
-    remaining waves, or None to go on.
+    remaining waves, or None to go on. ``stop_by`` (epoch seconds) is a hard stop: no wave
+    starts after it, and runs are cut off by it (`chameleon.run_batch`'s deadline).
     """
     # The listener jar and the Spark tarball, checked (and Spark fetched) before paying.
     chameleon.spark_inputs(".")
@@ -727,11 +734,20 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
         present: dict[str, list[int]] = {}
         measured_inputs: dict = {}
         measured: dict = {}
+        # run_batch keeps 5 minutes before its deadline to copy results back.
+        deadline = stop_by + 300.0 if stop_by else None
         for number, wave in enumerate(plan(), 1):
+            if stop_by and time.time() >= stop_by - 300.0:
+                extra["stopped"] = f"hard stop before wave {number}"
+                print(f"hard stop: wave {number} and later not run", flush=True)
+                break
             if callable(wave):
                 end = cluster.deadline or started + hours * 3600.0
+                if stop_by:
+                    end = min(end, stop_by)
                 wave = wave(Progress(out, records, free_disk(cluster), present,
-                                     measured_inputs, (end - time.time()) / 3600.0))
+                                     measured_inputs, (end - time.time()) / 3600.0,
+                                     machine, generous))
             if not wave:
                 continue
             ready = time.time()
@@ -754,7 +770,7 @@ def run(args, plan=waves, name: str = "tcpp-memregime", results: Path = RESULTS,
                     wave.remove(p)
             planned += wave
             save(out, planned, records, extra)
-            done = run_wave(cluster, wave, out, generous)
+            done = run_wave(cluster, wave, out, generous, deadline)
             records += done
             save(out, planned, records, extra)
             for record in done:
@@ -1032,7 +1048,8 @@ def ingest_store(args) -> None:
             {"source": store.EVALUATION if p.evaluation else store.PROFILING,
              "phase": store_phase(p), "dataset": p.dataset})
     ingested, skipped = chameleon.ingest_batch(
-        records, sources, store.Store(Path(args.store)), id_prefix=manifest["lease_id"][:8] + "-")
+        records, sources, store.Store(Path(args.store)),
+        id_prefix=getattr(args, "prefix", None) or manifest["lease_id"][:8] + "-")
     print(f"ingested {len(ingested)} runs into {args.store}")
     for run_id, reason in sorted(skipped.items()):
         print(f"  skipped {run_id}: {reason}")

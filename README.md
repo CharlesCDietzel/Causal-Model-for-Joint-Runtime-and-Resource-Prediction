@@ -292,6 +292,28 @@ over a stage's repeats (`forward.stage_noise`, `modular.stage_sigmas`). In-sampl
 2.7–5.3% for all five jobs (`results/fit/20261208-021136`), and median interval widths
 fell from 31–157% to 19–92%.
 
+**The evaluation runs are planned** (`experiments/evaluation_lease.py`, for the rest of
+lease 41f8b5d1): interpolation at the Phase B grid points no profiling run used, size
+extrapolation at 16%, 40% and 100% on 8 machines and 100% on 4, replicates of three
+configurations per job, regime runs at 40% and 100% with ρ 1.5 and 3, and a memory sweep
+that bisects each job's M_e at full size (40% for PageRank) toward the knee. All are
+evaluation runs, at most 104, with a hard stop at 10:45 CST on 2026-12-08 (`--stop-by`).
+`experiments/evaluate_splits.py` scores each split against the frozen baselines (or, with
+`--rehearse`, profiling runs as stand-ins), and `experiments/figures.py` draws the
+figures and tables from its results. A full fit with the PySR search
+(`results/fit/20261208-022903`) keeps the reviewed GC and spill forms on top and matches
+the fit without it, though neither reviewed form wins a bootstrap resample against PySR's
+candidates.
+
+**Evaluation results** (2026-12-08; ARCHITECTURE.md, Budget plan): runtime MAPE on held-out
+test runs, TCPP against the best frozen baseline, was 6.5% against 9.2% (interpolation),
+12.2% against 19.1% (size extrapolation, 0.64×) and 17.6% against 18.2% (regime
+extrapolation). Every interpolation and size target passed; regime missed its 0.5× ratio
+and its coverage (69%), the memory sweep its 25% M_req error (39%), and NUTS did not
+converge. The gains are on K-Means (13% against 59% extrapolating size), as the evaluation
+plan expected for jobs that change regime with scale; on the smooth scalers the baselines
+are as good. Figures and tables: results/evaluation-scores/figures-final.
+
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
 they saw five settings and missed `f_spark`, which leases 2 and 3 shrank in 94 of 159 runs.
