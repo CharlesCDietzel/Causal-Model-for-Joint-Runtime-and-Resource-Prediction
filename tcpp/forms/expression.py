@@ -126,6 +126,20 @@ GC_SEED = RegimeExpression("c0 + c1*log(rho) + c2*log(heap)", "logit", origin="s
 SPILL_SEED = RegimeExpression("c0 + log(relu(1 - 1/rho))", "log", origin="seed")
 RECOMPUTE_SEED = RegimeExpression("c0 + log(relu(1 - 1/rho_c))", "log", origin="seed")
 
+# Fixed candidates offered beside the seeds and the search's, whatever the search returns.
+# The GC seed's term subsets: the seed's constants are fitted per stage without sign
+# limits, and one stage with a falling rho slope (21 of 56 did on 2026-12-07) makes it
+# inadmissible for every job, which left selection to pick among whatever PySR offered,
+# a pool that changed with every change to the store. Spill: a flat amount, and one that
+# saturates above rho = 1; the seed falls to zero as rho -> 1+, where the measured spill
+# per byte barely moved with rho (log SD 0.01 for the aggregation, 0.27 for the join).
+FIXED_CANDIDATES = {
+    "gc": tuple(RegimeExpression(text, "logit", origin="reference")
+                for text in ("c0", "c0 + c1*log(rho)", "c0 + c2*log(heap)")),
+    "spill": tuple(RegimeExpression(text, "log", origin="reference")
+                   for text in ("c0", "c0 - c1/rho")),
+}
+
 
 def as_array(constants) -> np.ndarray:
     """Pad constants to MAX_CONSTANTS, the width of the c_gc and c_spill tables."""

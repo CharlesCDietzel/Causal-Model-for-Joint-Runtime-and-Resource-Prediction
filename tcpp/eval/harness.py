@@ -662,7 +662,10 @@ def evaluate(
         scores["tcpp"]["worst_job_mape"] = float(
             pd.Series(errors, index=test.index).groupby(test["job_id"]).mean().max())
     if "M_peak" in predicted and test["M_peak"].notna().all():
-        scores["tcpp"]["memory_mape"] = mape(predicted["M_peak"]["p50"], test["M_peak"])
+        memory = predicted["M_peak"]
+        scores["tcpp"]["memory_mape"] = mape(memory["p50"], test["M_peak"])
+        scores["tcpp"]["memory_coverage"] = coverage(memory["lo"], memory["hi"], test["M_peak"])
+        scores["tcpp"]["memory_n"] = float(len(test))
     for label, model in (baselines or default_baselines()).items():
         fitted = model.fit(train)
         scores[label] = {"mape": mape(fitted.predict(test), observed),

@@ -56,9 +56,11 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
     W = tier2.working_set(V_in, n, x["skew"], th["omega0"], th["omega1"], th["omega2"],
                           th["omega3"], x["dr"])
     C = tier2.cache_per_executor(C_total, x["m"], x["e"])
-    rho = tier2.memory_pressure(x["c_e"], W, C, x["U_e"])
+    concurrent = tier2.concurrent_tasks(n, x["c_e"], x["m"], x["e"])
+    rho = tier2.memory_pressure(concurrent, W, C, x["U_e"])
     base = tier2.spill_base(V_in, V_sh, st["writes_shuffle"])
-    inputs = {"rho": rho, "rho_c": C / x["U_e"], "skew": x["skew"],
+    inputs = {"rho": jnp.maximum(rho, tier2.MIN_PRESSURE), "rho_c": C / x["U_e"],
+              "skew": x["skew"],
               "heap": x["M_e"] / jnp.maximum(th["M_base"], 1.0)}
     spill_forms = forms.expressions(lib.SPILL)
     if spill_forms:
@@ -99,10 +101,13 @@ def structural_pass(job: Job, x, th, noise=None, tasks=None, forms: Forms = REFE
         "T_k": T_k,
         "busy": busy,
         "M_peak": tier3.peak_memory(
-            th["M_base"], x["U_e"], x["c_e"], W, C,
-            tier3.garbage_memory(th["M_garbage"], th["beta_garbage"], x["s_exec"]),
+            th["M_base"], tier3.live_bound(x["M_e"]), concurrent, W, C,
+            tier3.garbage_memory(th["M_garbage"], th["beta_garbage"], x["s_exec"],
+                                 th["gamma_garbage"],
+                                 float(job.cached) * tier2.excess(C / x["U_e"]),
+                                 x["largest_executor"]),
             x["M_e"] + th["M_cap_offset"]) * jnp.exp(e.get("M", zero)),
-        "M_req_zero_spill": tier3.zero_spill_memory(x["c_e"], W, C, x["f_spark"]),
+        "M_req_zero_spill": tier3.zero_spill_memory(concurrent, W, C, x["f_spark"]),
         "S_total": jnp.sum(S * x["repeats"]),
         "u": jnp.sum(u_k * weighted) / jnp.sum(weighted),
         "V_in": V_in,

@@ -164,21 +164,71 @@ def cpu_utilization(terms, T, n, N):
     return xp.clip(occupancy * busy / T, 0.0, 1.0)
 
 
-def garbage_memory(M_garbage, beta_garbage, s_exec):
-    """M_garbage (s_exec / 1 GiB)^beta_garbage: what the JVM has not yet collected at the peak.
+# Within-run spread of executors' peaks, as a log standard deviation: the median over the
+# 16 smoke-lease runs with memory samples (0.15 on 8 machines, 0.18 on one); the GC logs
+# of leases de0a4ca6 and fa881f35 gave 0.146.
+EXECUTOR_PEAK_SPREAD = 0.15
+
+
+def largest_executor_factor(executors, spread=EXECUTOR_PEAK_SPREAD):
+    """Expected largest of ``executors`` peaks over their median: exp(spread z(n)).
+
+    A run's M_peak is its largest executor's, so it grows with the executor count while
+    the model's terms describe a typical executor. z(n) is the expected largest of n
+    standard normals, by Blom's approximation; z(1) = 0. Measured largest-over-median on
+    the smoke lease: 1.21 at 4 executors, 1.34 at 32 (this gives 1.17 and 1.36).
+    """
+    from scipy.special import ndtri
+
+    n = np.asarray(executors, dtype=float)
+    return np.exp(spread * ndtri((n - 0.375) / (n + 0.25)))
+
+
+def garbage_memory(M_garbage, beta_garbage, s_exec, gamma_garbage=0.0, evicted=0.0,
+                   largest=1.0):
+    """M_garbage (s_exec / 1 GiB)^beta_garbage (1 + gamma_garbage evicted): what the JVM has
+    not yet collected at the peak, at the run's largest executor (``largest``, from
+    `largest_executor_factor`).
 
     s_exec = s / (m e) is the input per executor. With heaps of 16 GiB and more, the observed
     peak's excess over the live heap grew as a power of it in every job of leases 1-3 and
     the smoke lease, with exponents 0.28-0.56: more data allocates more before G1 needs a
     collection. Input, total stage volume and the largest stage's volume per executor
     fitted equally well; they move together.
+
+    ``evicted`` is the share of the cache that does not fit, max(0, 1 - 1/rho_c) with
+    rho_c = C / U_e, zero for a job that caches nothing. A job that recomputes evicted
+    partitions every iteration allocates far more: K-Means at rho = 2-5 peaked at
+    18.5-19.7 GiB against 13.9 for the same input at generous memory, and G1 grew its
+    committed heap toward M_e. K-Means on disk, which rereads evicted blocks, fitted
+    gamma_garbage = 0.
     """
     xp = array_namespace(M_garbage, s_exec)
-    return M_garbage * xp.power(xp.maximum(s_exec, 1.0) / GiB, beta_garbage)
+    return (M_garbage * xp.power(xp.maximum(s_exec, 1.0) / GiB, beta_garbage)
+            * (1.0 + gamma_garbage * evicted) * largest)
 
 
-def peak_memory(M_base, U_e, c_e, W, C, garbage=0.0, cap=np.inf):
-    """M_peak = min(cap, M_base + garbage + min(U_e, max_k c_e W_k + C)).
+def live_bound(M_e):
+    """The most live data Spark's tasks and cache can hold, whatever spark.memory.fraction.
+
+    Shrinking f_spark shrinks Spark's pool, U_e, so the tasks spill sooner, but not the
+    heap: the heap metric counts what the tasks want to hold, and the freed heap fills
+    with garbage. Bounding the live term by U_e made every pressure run's predicted peak
+    fall with f_spark (to 0.78-0.98 of the generous run's), where the observed peaks of
+    training runs at 2% held level (aggregation 1.0-1.4 GB against 1.05-1.12). Bounded by
+    the heap, training pressure runs' peak error fell from 8.8% to 8.1% and their bias
+    from +2.0% to +0.4%. The default pool, 0.6 (M_e - 300 MiB), fitted the same: neither
+    bound binds on any stored run.
+    """
+    return M_e
+
+
+def peak_memory(M_base, bound, concurrent, W, C, garbage=0.0, cap=np.inf):
+    """M_peak = min(cap, M_base + garbage + min(bound, max_k concurrent_k W_k + C)).
+
+    ``bound`` is `live_bound` (the heap), not Spark's pool U_e.
+
+    ``concurrent`` is each stage's tasks at once per executor (`tier2.concurrent_tasks`).
 
     M_base is the live memory outside Spark's pools and ``garbage`` what the JVM has not
     yet collected (``garbage_memory``), which heap and RSS metrics count too. ``cap`` is
@@ -188,13 +238,14 @@ def peak_memory(M_base, U_e, c_e, W, C, garbage=0.0, cap=np.inf):
     0.25 and 0.17 GiB under their 2 GiB heaps).
     """
     xp = array_namespace(M_base, W)
-    return xp.minimum(cap, M_base + garbage + xp.minimum(U_e, xp.max(c_e * W, axis=-1) + C))
+    live = xp.max(concurrent * W, axis=-1) + C
+    return xp.minimum(cap, M_base + garbage + xp.minimum(bound, live))
 
 
-def zero_spill_memory(c_e, W, C, f_spark):
-    """The closed-form M_req, needing only Tiers 1 and 2."""
+def zero_spill_memory(concurrent, W, C, f_spark):
+    """The closed-form M_req, needing only Tiers 1 and 2 (``concurrent`` as in peak_memory)."""
     xp = array_namespace(W)
-    return SPARK_RESERVED + (xp.max(c_e * W, axis=-1) + C) / f_spark
+    return SPARK_RESERVED + (xp.max(concurrent * W, axis=-1) + C) / f_spark
 
 
 def nnls_features(V_in, V_sh, S, g, n, N, m, B_disk, B_net) -> np.ndarray:

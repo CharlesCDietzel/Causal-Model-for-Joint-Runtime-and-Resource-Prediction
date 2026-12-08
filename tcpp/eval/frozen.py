@@ -52,6 +52,8 @@ THRESHOLDS = {
     "tcpp.forms.symbolic.BINARY": ("+", "-", "*", "/"),
     "tcpp.forms.expression.ADMISSIBLE_RANGE": 10.0,
     "tcpp.forms.expression.MONOTONE_TOLERANCE": 1e-6,
+    "tcpp.forms.symbolic.MIN_HEAP_LEVELS": 2,  # added 2026-12-07, see CHANGES
+    "tcpp.forms.symbolic.EQUIVALENCE_TOLERANCE": 1e-4,  # added 2026-12-07, see CHANGES
     # Constrained graph discovery (milestone 6).
     "tcpp.graph.discovery.MIN_JOBS": 30,
     "tcpp.graph.discovery.DETERMINISTIC_R2": 0.99,
@@ -116,12 +118,31 @@ class Change:
     reason: str
 
 
-CHANGES: tuple[Change, ...] = ()
+CHANGES: tuple[Change, ...] = (
+    Change("2026-12-07", "tcpp.forms.symbolic.MIN_HEAP_LEVELS", None, 2,
+           "New rule: a job is scored in the GC unit only if its runs span 2 executor "
+           "memories. Jobs with one heap test size, not the regime; their logit errors "
+           "(1.4-3.5) let a constant win half the bootstrap resamples. Training runs only."),
+    Change("2026-12-07", "tcpp.forms.symbolic.EQUIVALENCE_TOLERANCE", None, 1e-4,
+           "New rule: candidates equal up to constants on every row are one candidate; "
+           "duplicates split bootstrap wins (GC top-form frequency 0.46). Training runs "
+           "only. No test split had been scored."),
+)
 
 
 def frozen_values() -> dict[str, object]:
     """Every frozen constant: the thresholds and the baselines' settings."""
     return {**THRESHOLDS, **BASELINE_SETTINGS}
+
+
+# Changes to the success targets, logged like threshold changes. ``name`` is
+# "<milestone> <split> <metric>"; ``old`` is None for an added target.
+TARGET_CHANGES: tuple[Change, ...] = (
+    Change("2026-12-07", "4 * memory_coverage_p", None, COVERAGE_ALPHA,
+           "Added: peak-memory 90% intervals are judged like runtime's, by a two-sided "
+           "binomial test on every split with at least 20 runs. Before any test split was "
+           "scored; development runs had shown 44-70% coverage, 84% after the memory fixes."),
+)
 
 
 def live_thresholds() -> dict[str, object]:
@@ -197,6 +218,8 @@ TARGETS = (
            "90% intervals cover about 90%: a binomial test does not reject it"),
     Target(4, "interpolation", "median_relative_width", None, 0.50,
            "coverage is not bought with width: about +/-25% at interpolation points"),
+    Target(4, "*", "memory_coverage_p", COVERAGE_ALPHA, None,
+           "90% peak-memory intervals cover about 90% too (added 2026-12-07)"),
     Target(5, "machine_type", "mape", None, 0.20, "a new machine type, calibration only"),
     Target(6, "cold_start_0", "mape", None, 0.30, "a new job from other jobs alone"),
     Target(6, "cold_start_4", "mape", None, 0.15, "the 15% profiling-cost threshold"),
@@ -224,6 +247,8 @@ def derived(scores: dict[str, dict[str, float]]) -> dict[str, float]:
         own["mape_minus_best_baseline"] = own["mape"] - best
     if "coverage" in own and "n" in own:
         own["coverage_p"] = coverage_p(own["coverage"], int(own["n"]))
+    if "memory_coverage" in own and "memory_n" in own:
+        own["memory_coverage_p"] = coverage_p(own["memory_coverage"], int(own["memory_n"]))
     return own
 
 

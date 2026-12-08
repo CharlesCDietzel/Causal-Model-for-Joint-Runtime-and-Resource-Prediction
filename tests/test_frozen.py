@@ -40,6 +40,22 @@ def test_targets_name_known_splits_and_bounds():
     assert {2, 3, 4, 5, 6, 7} <= milestones
 
 
+def test_logged_target_changes_name_targets():
+    names = {f"{t.milestone} {t.split} {t.metric}": t for t in frozen.TARGETS}
+    for change in frozen.TARGET_CHANGES:
+        assert change.name in names
+        target = names[change.name]
+        assert change.new in (target.low, target.high)
+
+
+def test_memory_coverage_is_judged_like_runtime_coverage():
+    scores = {"tcpp": {"mape": 0.1, "n": 40.0, "coverage": 0.9, "memory_mape": 0.1,
+                       "memory_n": 40.0, "memory_coverage": 0.6}}
+    verdicts = {v.target.metric: v for v in frozen.check(4, "size", scores)}
+    assert verdicts["coverage_p"].passed
+    assert not verdicts["memory_coverage_p"].passed  # 60% of 40 is not consistent with 90%
+
+
 def test_derived_metrics_compare_against_the_best_baseline():
     scores = {"tcpp": {"mape": 0.12, "n": 40.0, "coverage": 0.9},
               "ernest": {"mape": 0.30}, "black_box_gbm": {"mape": 0.20}}
@@ -58,7 +74,7 @@ def test_check_reports_each_target_of_the_split():
     assert not verdicts["mape_over_best_baseline"].passed  # 0.9: not 30% better
     assert not verdicts["worst_job_mape"].passed
     coverage = frozen.check(4, "size", scores)
-    assert [v.target.metric for v in coverage] == ["coverage_p"]
+    assert [v.target.metric for v in coverage] == ["coverage_p", "memory_coverage_p"]
     assert not coverage[0].passed  # 60% of 40 runs is not consistent with 90%
 
 

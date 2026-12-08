@@ -39,6 +39,12 @@ MAX_EXPANSION = 64.0  # largest plausible in-memory expansion factor omega_1
 PEAK_LOG_SCALE = 0.2
 BETA_GARBAGE_PRIOR = (0.5, 0.25)
 CAP_OFFSET_PRIOR = (0.0, 2 * GiB)
+GAMMA_GARBAGE_PRIOR = (0.0, 1.0)
+# The least sigma_M: the root mean square of every job's leave-one-configuration-out log
+# gaps (`_peak_held_out_gaps`), pooled over the 136 training runs of 8 jobs in the store
+# on 2026-12-07. A job with 2-4 configurations (TPC-DS query 25: in sample 0.019) cannot
+# estimate its own spread.
+PEAK_SIGMA_FLOOR = 0.15
 
 
 @dataclass
@@ -322,7 +328,13 @@ def observed_pressure(data: FitData, th: dict) -> np.ndarray:
     r = data.r
     W = working_set_rows(data, th)
     C = cached_per_executor(data, th)[r]
-    return xp.asarray(tier2.memory_pressure(data.x["c_e"][r], W, C, data.x["U_e"][r]))
+    return xp.asarray(tier2.memory_pressure(concurrent_rows(data), W, C, data.x["U_e"][r]))
+
+
+def concurrent_rows(data: FitData) -> np.ndarray:
+    """Each stage execution's tasks at once per executor, from its observed task count."""
+    r = data.r
+    return tier2.concurrent_tasks(data.n, data.x["c_e"][r], data.x["m"][r], data.x["e"][r])
 
 
 def working_set_rows(data: FitData, th: dict):
@@ -338,6 +350,9 @@ def regime_inputs(data: FitData, th: dict, rho=None) -> dict:
     r = data.r
     xp = array_namespace(*th.values())
     rho = observed_pressure(data, th) if rho is None else rho
+    # Floored as tier2's mechanisms floor it: a stage with no working set (rho = 0, 216
+    # of 1,088 GC rows) otherwise reads log(rho) as log(1e-300).
+    rho = xp.maximum(rho, tier2.MIN_PRESSURE)
     C = cached_per_executor(data, th)[r]
     return {"rho": rho, "rho_c": C / data.x["U_e"][r], "skew": data.x["skew"][r],
             "heap": data.x["M_e"][r] / xp.maximum(th["M_base"], 1.0)}
@@ -673,22 +688,31 @@ def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
     pinned["M_base"] = np.array(True)
     observed = data.M_peak > 0
     if not observed.any():
-        for name in ("M_garbage", "beta_garbage", "M_cap_offset"):
+        for name in ("M_garbage", "beta_garbage", "M_cap_offset", "gamma_garbage"):
             pinned[name] = np.array(True)
         return
+    if not data.job.cached:
+        pinned["gamma_garbage"] = np.array(True)
     W = working_set_rows(data, th)
     largest = np.zeros(data.n_runs)
-    np.maximum.at(largest, data.r, W * data.x["c_e"][data.r])
+    np.maximum.at(largest, data.r, W * concurrent_rows(data))
     C = cached_per_executor(data, th)
-    floor = (float(th["M_base"]) + np.minimum(data.x["U_e"], largest + C))[observed]
+    live = np.minimum(tier3.live_bound(data.x["M_e"]), largest + C)
+    floor = (float(th["M_base"]) + live)[observed]
     M_e = data.x["M_e"][observed]
     volume = np.maximum(data.x["s_exec"][observed], 1.0) / GiB
+    evicted = (float(data.job.cached) * tier2.excess(C / data.x["U_e"]))[observed]
+    largest_executor = data.x["largest_executor"][observed]
     peak = data.M_peak[observed]
+
+    def garbage(z):
+        log_scale, beta, _, gamma = z
+        return (np.exp(log_scale) * volume**beta * (1.0 + gamma * evicted)
+                * largest_executor)
 
     # The cap's offset is in GiB: in bytes, a finite-difference step at zero moves nothing.
     def predicted(z):
-        log_scale, beta, offset = z
-        return np.minimum(M_e + offset * GiB, floor + np.exp(log_scale) * volume**beta)
+        return np.minimum(M_e + z[2] * GiB, floor + garbage(z))
 
     def residuals(z):
         gaps = np.log(peak) - np.log(np.maximum(predicted(z), 1.0))
@@ -696,6 +720,7 @@ def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
             gaps / PEAK_LOG_SCALE,
             [(z[1] - BETA_GARBAGE_PRIOR[0]) / BETA_GARBAGE_PRIOR[1]],
             [(z[2] * GiB - CAP_OFFSET_PRIOR[0]) / CAP_OFFSET_PRIOR[1]],
+            [(z[3] - GAMMA_GARBAGE_PRIOR[0]) / GAMMA_GARBAGE_PRIOR[1]],
         ])
 
     # Start from the runs far below their heap, where the cap cannot bind.
@@ -703,18 +728,60 @@ def _fit_memory_base(data: FitData, fit: ModularFit) -> None:
     excess = np.maximum((peak - floor)[free] if free.any() else peak - floor, MiB)
     start = np.log(float(np.median(excess / np.sqrt(volume[free] if free.any() else volume))))
     low, high = np.log(MiB), np.log(1024 * GiB)
-    result = least_squares(
-        residuals, [float(np.clip(start, low + 1, high - 1)), BETA_GARBAGE_PRIOR[0], 0.0],
-        bounds=([low, 0.0, -0.9 * float(M_e.min()) / GiB], [high, 1.0, 4.0]))
-    log_scale, beta, offset = result.x
+
+    def solve(rows):
+        """The four constants, fitted on the observed runs ``rows`` selects."""
+        def kept(z):
+            return residuals_on(z, rows)
+        # gamma_garbage is held at zero where nothing is evicted (no cache, no pressure).
+        gamma_high = 10.0 if evicted[rows].any() else 1e-9
+        return least_squares(
+            kept, [float(np.clip(start, low + 1, high - 1)), BETA_GARBAGE_PRIOR[0], 0.0, 0.0],
+            bounds=([low, 0.0, -0.9 * float(M_e.min()) / GiB, 0.0],
+                    [high, 1.0, 4.0, gamma_high])).x
+
+    def residuals_on(z, rows):
+        full = residuals(z)
+        return np.concatenate([full[:peak.size][rows], full[peak.size:]])
+
+    z = solve(np.ones(peak.size, dtype=bool))
+    log_scale, beta, offset, gamma = z
     th["M_garbage"] = np.array(float(np.exp(log_scale)))
     th["beta_garbage"] = np.array(float(beta))
     th["M_cap_offset"] = np.array(float(offset) * GiB)
-    gaps = np.log(peak) - np.log(np.maximum(predicted(result.x), 1.0))
-    dof = max(gaps.size - 3, 1)
-    th["sigma_M"] = np.array(max(float(np.sqrt(np.sum(gaps**2) / dof)), SIGMA_FLOOR))
-    fit.diagnostics["memory_capped_runs"] = int(np.sum(
-        M_e + offset * GiB < floor + np.exp(log_scale) * volume**beta))
+    th["gamma_garbage"] = np.array(float(gamma) if evicted.any() else 0.0)
+    gaps = np.log(peak) - np.log(np.maximum(predicted(z), 1.0))
+    dof = max(gaps.size - 3 - int(evicted.any()), 1)
+    in_sample = float(np.sqrt(np.sum(gaps**2) / dof))
+    held_out = _peak_held_out_gaps(data, observed, peak, solve, predicted)
+    out_of_sample = float(np.sqrt(np.mean(held_out**2))) if held_out.size else 0.0
+    th["sigma_M"] = np.array(max(in_sample, out_of_sample, PEAK_SIGMA_FLOOR))
+    fit.diagnostics["memory_capped_runs"] = int(np.sum(M_e + offset * GiB < floor + garbage(z)))
+    fit.diagnostics["memory_sigma"] = {"in_sample": in_sample, "out_of_sample": out_of_sample}
+
+
+# What makes two runs one configuration, for leaving configurations out.
+CONFIGURATION = ("s", "m", "e", "c_e", "M_e", "f_spark")
+
+
+def _peak_held_out_gaps(data: FitData, observed, peak, solve, predicted) -> np.ndarray:
+    """Log gaps of each configuration's peaks, predicted from a fit without it.
+
+    The in-sample spread understated the error at new configurations: 90% intervals from
+    it covered 44-70% of the development runs' peaks. Configurations, not runs, are left
+    out, so a replicate cannot stand in for its twin.
+    """
+    keys = np.column_stack([data.x[name] for name in CONFIGURATION])[observed]
+    _, group = np.unique(keys, axis=0, return_inverse=True)
+    group = group.ravel()
+    if np.unique(group).size < 3:
+        return np.empty(0)
+    gaps = np.empty(peak.size)
+    for g in np.unique(group):
+        out = group == g
+        z = solve(~out)
+        gaps[out] = np.log(peak[out]) - np.log(np.maximum(predicted(z)[out], 1.0))
+    return gaps
 
 
 def _fit_noise(data: FitData, fit: ModularFit) -> None:

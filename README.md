@@ -332,13 +332,13 @@ enforces this, and reports each milestone target as passed, failed or not measur
 
 - The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
   K-Means, failing at about 128 MiB. Other jobs may need more or less.
-- Peak memory is `M_base` plus garbage growing as a power of the input per executor, capped
-  near the heap (ARCHITECTURE.md, Tier 3). Peak MAPE is 8–16% on training runs and 15–22%
-  held out, but K-Means' heap-filling runs are underpredicted by up to 27%, Sort at 100% on
-  8 machines is overpredicted by 85% (the working set, not the garbage), and the 90%
-  intervals cover only 44–70% of held-out peaks.
-- Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection, and the
-  heap-only forms that do are unstable.
+- Peak memory (ARCHITECTURE.md, Tier 3) is 9% off on training runs and 14.1% on the 37
+  development held-out runs, with 84% of them inside their 90% intervals. Identical
+  held-out configurations differ by 25–38%, so the 15% target sits near the noise floor;
+  the aggregation (18.5%) and Sort (17.7%) are above it.
+- Step 2 runs barely raise GC, so no GC form with a `ρ` term survives selection. Selection
+  is now stable (GC `c0 + c2·log(heap)`, spill `c0 − c1/ρ`); both drop a reference term
+  and were approved on review (2026-12-07).
 - The aggregation's deepest-spill held-out runs are overpredicted by 25–41%; its spill cost
   `θ_4` comes from 2.8 GB runs whose spill stayed in the page cache.
 - A stage's wait for an earlier sibling's slots is inferred, not measured, for the first two

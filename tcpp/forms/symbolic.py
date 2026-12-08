@@ -23,6 +23,7 @@ from tcpp.forms import library as lib
 from tcpp.forms.catalog import Form, Unit
 from tcpp.forms.expression import (
     CONSTANTS,
+    FIXED_CANDIDATES,
     GC_SEED,
     INPUTS,
     SPILL_SEED,
@@ -36,6 +37,17 @@ from tcpp.forms.select import BOOTSTRAP, Scored, _bic, select_unit
 SEEDS = {lib.GC: GC_SEED, lib.SPILL: SPILL_SEED}
 TARGETS = {lib.GC: "logit", lib.SPILL: "log"}
 MAX_COMPLEXITY = 15
+# A job is scored in the GC unit only if its GC rows span this many executor memories.
+# Its GC fraction's heap term is identified only between heaps, and Phase A step 2 moves
+# rho by shrinking spark.memory.fraction, which leaves the heap alone: GC fraction's slope
+# on log rho within a stage was about 0 (|c1| <= 0.15). Jobs with one heap (logistic
+# regression, PageRank, query 25 on 2026-12-07) test size, not the regime, and their tiny
+# g made logit errors of 1.4-3.5 that let the one-SE rule admit a constant half the time.
+MIN_HEAP_LEVELS = 2
+# Candidates whose fitted values agree on every row within this relative tolerance are
+# one function written two ways ("c0" and "c0 - 3.569"); the simpler is kept. Duplicates
+# split bootstrap wins: the GC unit's top form had frequency 0.46 on 2026-12-07.
+EQUIVALENCE_TOLERANCE = 1e-4
 
 
 def regime_rows(node: str, data: FitData, fit: ModularFit):
@@ -72,12 +84,18 @@ def _predict(expr, constants, stages, inputs, rows):
     return values
 
 
+def heap_levels(data: FitData, rows: np.ndarray) -> int:
+    """Distinct executor memories among the runs of ``rows``."""
+    return int(np.unique(data.x["M_e"][data.r[rows]]).size)
+
+
 def regime_scorer(node: str, data: FitData, fit: ModularFit):
     rows, y, inputs = regime_rows(node, data, fit)
     stages, runs = data.k[rows], data.r[rows]
+    varies = node != lib.GC or heap_levels(data, rows) >= MIN_HEAP_LEVELS
 
     def score(expr: RegimeExpression) -> Scored | None:
-        if np.unique(runs).size < 2:
+        if np.unique(runs).size < 2 or not varies:
             return None
         peak = np.zeros(data.n_runs)
         np.maximum.at(peak, runs, inputs["rho"])
@@ -123,7 +141,7 @@ def select_regime(
 ) -> tuple[Unit, list[tuple[str, str]]]:
     """Retained expressions for a regime node, and the candidates rejected with reasons."""
     seed_expr = SEEDS[node]
-    candidates = [seed_expr] + [e for e in extra if e != seed_expr]
+    candidates = list(dict.fromkeys([seed_expr, *FIXED_CANDIDATES[node], *extra]))
     rejected = []
     for expr in list(candidates):
         if expr.target != TARGETS[node]:
@@ -137,6 +155,9 @@ def select_regime(
                 continue
             rejected.append((expr.text, reason))
         candidates.remove(expr)
+
+    candidates, duplicates = _distinct(node, candidates, datasets, fits)
+    rejected.extend(duplicates)
 
     scorers, instances = {}, 0
     for data in datasets:
@@ -154,6 +175,37 @@ def select_regime(
     unit = select_unit(node, JOB_LEVEL, candidates, {e: e.complexity for e in candidates},
                        scorers, instances, seed_expr, make, seed, bootstrap)
     return unit, rejected
+
+
+def _fitted_values(node: str, expr: RegimeExpression, datasets, fits) -> np.ndarray:
+    """``expr`` with per-stage constants fitted on all rows, over every job's rows."""
+    values = []
+    for data in datasets:
+        rows, y, inputs = regime_rows(node, data, fits[data.job.job_id])
+        if not rows.any():
+            continue
+        stages = data.k[rows]
+        constants = _per_stage_fit(expr, stages, inputs, y, np.ones(rows.sum(), dtype=bool))
+        values.append(_predict(expr, constants, stages, inputs, np.ones(rows.sum(), dtype=bool)))
+    return np.concatenate(values) if values else np.empty(0)
+
+
+def _distinct(node: str, candidates: list, datasets, fits) -> tuple[list, list]:
+    """Candidates with duplicates up to constants removed, the simplest of each kept.
+
+    The seed and the fixed candidates win ties of complexity, by their place in the list.
+    """
+    fitted = {e: _fitted_values(node, e, datasets, fits) for e in candidates}
+    kept, dropped = [], []
+    for expr in sorted(candidates, key=lambda e: (e.complexity, candidates.index(e))):
+        twin = next((k for k in kept if fitted[k].shape == fitted[expr].shape and np.allclose(
+            fitted[expr], fitted[k], rtol=EQUIVALENCE_TOLERANCE,
+            atol=EQUIVALENCE_TOLERANCE)), None)
+        if twin is None:
+            kept.append(expr)
+        else:
+            dropped.append((expr.text, f"the same function as {twin.text} on every row"))
+    return [e for e in candidates if e in kept], dropped
 
 
 # PySR search. One expression shared by all jobs, with up to three constants per job and

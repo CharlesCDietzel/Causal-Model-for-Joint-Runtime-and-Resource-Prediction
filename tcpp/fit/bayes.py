@@ -21,6 +21,7 @@ from tcpp.fit.data import FitData
 from tcpp.fit.modular import (
     ModularFit,
     cached_per_executor,
+    concurrent_rows,
     fit_modular,
     recompute_fraction,
     regime_inputs,
@@ -158,7 +159,8 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
 
     W = working_set_rows(data, th)
     C = cached_per_executor(data, th)
-    rho = tier2.memory_pressure(x["c_e"][r], W, C[r], x["U_e"][r])
+    concurrent = concurrent_rows(data)
+    rho = tier2.memory_pressure(concurrent, W, C[r], x["U_e"][r])
 
     # Spill is zero-inflated (decision 1).
     logits = (rho - 1.0) / th["tau"]
@@ -225,10 +227,13 @@ def model(data: FitData, fit: ModularFit, prior: FamilyPrior | None = None):
 
     observed_peak = data.M_peak > 0
     if observed_peak.any():
-        largest = jax.ops.segment_max(x["c_e"][r] * W, jnp.asarray(r), num_segments=data.n_runs)
-        garbage = tier3.garbage_memory(th["M_garbage"], th["beta_garbage"], x["s_exec"])
+        largest = jax.ops.segment_max(concurrent * W, jnp.asarray(r), num_segments=data.n_runs)
+        garbage = tier3.garbage_memory(
+            th["M_garbage"], th["beta_garbage"], x["s_exec"], th["gamma_garbage"],
+            float(job.cached) * tier2.excess(C / x["U_e"]), x["largest_executor"])
         peak = jnp.minimum(x["M_e"] + th["M_cap_offset"],
-                           th["M_base"] + garbage + jnp.minimum(x["U_e"], largest + C))
+                           th["M_base"] + garbage
+                           + jnp.minimum(tier3.live_bound(x["M_e"]), largest + C))
         _gaussian_log("M_peak", np.log(data.M_peak[observed_peak]),
                       jnp.log(jnp.maximum(peak[observed_peak], 1.0)), th["sigma_M"],
                       data.weight[observed_peak])

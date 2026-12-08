@@ -330,6 +330,7 @@ def param_specs(job: Job) -> dict[str, ParamSpec]:
         # the peak's cap, M_e + M_cap_offset (tier3.garbage_memory and peak_memory).
         M_garbage=ParamSpec((), "nonneg", 4 * GiB, 0.0),
         beta_garbage=ParamSpec((), "unit", 1.0, 0.5),
+        gamma_garbage=ParamSpec((), "nonneg", 1.0, 0.0),
         M_cap_offset=ParamSpec((), "real", 1 * GiB, 0.0),
         a_c=ParamSpec((), "real", 8.0, log_bytes, loc=log_bytes),
         b_c=ParamSpec((), "nonneg", 1.5, 1.0),
@@ -357,6 +358,12 @@ def default_params(job: Job) -> dict[str, np.ndarray]:
     }
 
 
+def _largest_executor_factor(executors: float) -> float:
+    from tcpp.mechanisms.tier3 import largest_executor_factor  # tier3 imports this module
+
+    return float(largest_executor_factor(executors))
+
+
 def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> dict[str, np.ndarray]:
     """A Config as floats, the form the jitted forward pass and the fitters take."""
     hardware = hardware or Hardware()
@@ -367,6 +374,7 @@ def config_arrays(job: Job, cfg: Config, hardware: Hardware | None = None) -> di
         "log_s": np.log(cfg.s / MAX_LOG_S_REF),
         "s": float(cfg.s),
         "s_exec": float(cfg.s) / (cfg.m * cfg.e),
+        "largest_executor": _largest_executor_factor(cfg.m * cfg.e),
         "file_bytes": float(cfg.file_bytes),
         # Per stage: the bytes and file size its scan splits (`Config.scan`).
         "scan_bytes": np.array([size for size, _ in scans]),

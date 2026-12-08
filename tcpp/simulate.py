@@ -12,7 +12,7 @@ import pandas as pd
 
 from tcpp.collect.store import STAGE_COLUMNS, TASK_COLUMNS, run_row
 from tcpp.forms.catalog import REFERENCE, Forms
-from tcpp.mechanisms import tier3
+from tcpp.mechanisms import tier2, tier3
 from tcpp.model import Config, GiB, Hardware, Job, Machine, MiB, Stage, default_params
 from tcpp.query.forward import Posterior, run
 
@@ -129,7 +129,8 @@ def simulate_runs(
                           + float(params["omega3"][k]) * keys
                           ) * rng.lognormal(0.0, float(params["sigma_W"]), count)
                 if out["S"][k] > 0:
-                    memory = np.minimum(memory, cfg.U_e / cfg.c_e)
+                    running = tier2.concurrent_tasks(float(n), cfg.c_e, cfg.m, cfg.e)
+                    memory = np.minimum(memory, cfg.U_e / running)
                 features = tier3.task_features(v_in, v_sh, spill, g, r, cfg.m, B_disk, B_net)
                 stage_params = {p: float(params[p][k]) for p in tier3.TASK_PARAMS.values()}
                 duration = tier3.task_cost(features, stage_params, speed) * rng.lognormal(

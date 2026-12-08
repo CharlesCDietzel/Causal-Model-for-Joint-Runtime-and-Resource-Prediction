@@ -131,9 +131,11 @@ def score(data: FitData, fit: ModularFit, held_out: pd.DataFrame, stages: pd.Dat
     diagnostics["memory_base"] = {
         "M_base": float(fit.params["M_base"]), "M_garbage": float(fit.params["M_garbage"]),
         "beta_garbage": float(fit.params["beta_garbage"]),
+        "gamma_garbage": float(fit.params["gamma_garbage"]),
         "M_cap_offset": float(fit.params["M_cap_offset"]),
         "sigma_M": float(fit.params["sigma_M"]),
         "capped_runs": fit.diagnostics.get("memory_capped_runs", 0),
+        **{f"sigma_M_{k}": v for k, v in fit.diagnostics.get("memory_sigma", {}).items()},
         "measured": bool(np.isfinite(data.M_base_measured).any())}
     return {**summary, **diagnostics}, pd.DataFrame(rows)
 

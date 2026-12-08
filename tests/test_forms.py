@@ -17,6 +17,7 @@ from tcpp.forms import library as lib
 from tcpp.forms import optypes, rediscover, select, stacking, symbolic
 from tcpp.forms.catalog import REFERENCE, Form, Forms, Unit
 from tcpp.forms.expression import (
+    FIXED_CANDIDATES,
     GC_SEED,
     SPILL_SEED,
     RegimeExpression,
@@ -491,3 +492,27 @@ def test_pysr_search_returns_parsable_expressions(family):
     fits = {d.job.job_id: modular.fit_modular(d) for d in family}
     found = symbolic.search(lib.GC, family, fits, niterations=5, populations=4)
     assert found and all(e.target == "logit" for e in found)
+
+
+def test_fixed_candidates_compete_and_duplicates_are_dropped(family):
+    fits = {d.job.job_id: modular.fit_modular(d) for d in family}
+    # The same function as the fixed "c0", written with an extra constant.
+    shifted = RegimeExpression("c0 - 3.5", "logit")
+    unit, rejected = symbolic.select_regime(lib.GC, family, fits, [shifted], bootstrap=10)
+    assert any(text == shifted.text and "same function as c0" in why
+               for text, why in rejected)
+    texts = {f.expression.text for f in unit.forms}
+    fixed = {e.text for e in FIXED_CANDIDATES[lib.GC]}
+    assert texts <= fixed | {GC_SEED.text}
+
+
+def test_a_job_with_one_executor_memory_is_not_scored_for_gc(family):
+    one_heap = [c for c in family_configs() if c.M_e == 24 * GiB]
+    job = family[0].job
+    data = build_fit_data(job, *simulate_runs(job, example_params(job), one_heap, seed=60))
+    fit = modular.fit_modular(data)
+    rows, _, _ = symbolic.regime_rows(lib.GC, data, fit)
+    assert symbolic.heap_levels(data, rows) == 1 < symbolic.MIN_HEAP_LEVELS
+    assert symbolic.regime_scorer(lib.GC, data, fit)[0](GC_SEED) is None
+    assert symbolic.regime_scorer(lib.GC, family[0], modular.fit_modular(family[0]))[0](
+        GC_SEED) is not None

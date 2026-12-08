@@ -15,7 +15,7 @@ from tcpp.fit.data import (
 )
 from tcpp.model import Config, GiB
 from tcpp.query import forward as fwd
-from tcpp.simulate import DEFAULT_MACHINE, simulate_runs
+from tcpp.simulate import DEFAULT_MACHINE, example_job, simulate_runs
 
 
 @pytest.fixture(scope="module")
@@ -175,7 +175,13 @@ def test_garbage_growth_and_the_cap_are_recovered(job, truth):
     # The 1.7 and 3 GiB runs sit at the cap.
     assert fit.params["M_cap_offset"] == pytest.approx(0.5 * GiB, abs=0.1 * GiB)
     assert fit.diagnostics["memory_capped_runs"] == 2
-    assert fit.params["sigma_M"] == pytest.approx(0.03, abs=0.02)
+    # The spread is estimated in sample and leaving configurations out; sigma_M is the
+    # larger, and never under the floor pooled over the store's jobs.
+    spread = fit.diagnostics["memory_sigma"]
+    assert spread["in_sample"] == pytest.approx(0.03, abs=0.02)
+    assert spread["out_of_sample"] >= 0.5 * spread["in_sample"]
+    assert fit.params["sigma_M"] == max(spread["in_sample"], spread["out_of_sample"],
+                                        modular.PEAK_SIGMA_FLOOR)
     assert fit.pinned["M_base"] and not fit.pinned["M_garbage"]
     # Without the plugin M_base is the pooled measurement and the garbage takes the rest,
     # so the peaks are still predicted.
@@ -196,6 +202,37 @@ def test_without_capped_runs_the_cap_stays_at_the_heap(job, truth):
     fit = modular.fit_modular(build_fit_data(job, runs, stages, tasks))
     assert abs(fit.params["M_cap_offset"]) < 0.05 * GiB
     assert fit.diagnostics["memory_capped_runs"] == 0
+
+
+def test_garbage_from_evicted_cache_is_recovered(job, truth):
+    # The example job caches; shrinking spark.memory.fraction evicts part of its cache.
+    from tcpp.model import MiB
+
+    base = dict(machine=DEFAULT_MACHINE, c_e=4, e=2, p={"k": 8, "max_iter": 10},
+                d={"skew": 0.1})
+    cfgs = [Config(s=s * GiB, m=1, M_e=48 * GiB, f_spark=f, **base)
+            for s in (1, 2, 4, 8) for f in (0.6, 0.03, 0.015, 0.008)]
+    garbage = {**truth, "M_base": np.array(300.0 * MiB), "M_garbage": np.array(2.0 * GiB),
+               "beta_garbage": np.array(0.5), "gamma_garbage": np.array(1.0)}
+    # 9 of the 16 runs evict; with 3 of 9, gamma's prior (0 +/- 1) held it at 0.6.
+    runs, stages, tasks = simulate_runs(job, garbage, cfgs, seed=4)
+    data = build_fit_data(job, runs.assign(M_base=300.0 * MiB), stages, tasks)
+    fit = modular.fit_modular(data)
+    assert fit.params["gamma_garbage"] == pytest.approx(1.0, abs=0.25)
+    np.testing.assert_allclose(_peaks(fit, data), runs["M_peak"], rtol=0.1)
+
+
+def test_the_largest_executor_sets_the_peak():
+    from tcpp.mechanisms import tier3
+    from tcpp.model import config_arrays
+
+    factors = tier3.largest_executor_factor([1, 4, 32])
+    assert factors[0] == pytest.approx(1.0)
+    assert 1.0 < factors[1] < factors[2]
+    job = example_job()
+    cfg = Config(s=GiB, m=8, M_e=32 * GiB, machine=DEFAULT_MACHINE, c_e=8, e=4,
+                 p={"k": 8, "max_iter": 10})
+    assert config_arrays(job, cfg)["largest_executor"] == pytest.approx(factors[2])
 
 
 def test_censoring_keeps_the_working_set_unbiased(job, truth):

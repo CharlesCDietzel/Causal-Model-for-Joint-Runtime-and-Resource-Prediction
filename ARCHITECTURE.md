@@ -172,8 +172,10 @@ W_k = \omega_{0,k} + \omega_{1,k} \, \frac{V_k}{n_k} \left(1 + \omega_{2,k} \, \
 Memory pressure is the ratio of demand to usable execution memory:
 
 ```latex
-\rho_k = \frac{c_e \, W_k + C}{U_e}
+\rho_k = \frac{a_k \, W_k + C}{U_e}, \qquad a_k = \min\!\left(c_e, \left\lceil \frac{n_k}{m \, e} \right\rceil\right)
 ```
+
+a_k is the number of stage k's tasks running at once on one executor: c_e, unless the stage has fewer tasks than slots. Spark's execution pool gives each active task up to 1/N of the pool, N the tasks active. Until December 2026 the model used c_e. Sort's 64 reduce tasks on 8 machines of 4 executors ran 2 per executor, not 8, so its ρ was overstated fourfold and its peak memory at 100% by 84%.
 
 Spill and recomputation switch on smoothly once pressure exceeds 1. With σ the logistic function and τ a learned smoothness:
 
@@ -227,11 +229,19 @@ Job runtime is the makespan of the stage DAG plus driver overhead, T = θ_drv + 
 ### Tier 3: resource outcomes
 
 - **CPU utilization** follows from the runtime decomposition: u_k = compute time / T_k, using the compute term above. It is derived, not separately fitted.
-- **Peak executor memory:** M_peak = min(M_e + M_cap_offset, M_base + M_garbage · (s_exec / 1 GiB)^β_garbage + min(U_e, max over k of c_e · W_k + C)), with s_exec = s / (m · e), the input per executor. M_base is the live memory outside Spark's pools (JVM and user memory), measured per run by the listener's plugin (see Instrumentation). The garbage term is what the JVM has not yet collected at the peak, which the observed M_peak (heap and RSS metrics) counts too. M_base cannot be read from peak heap metrics at generous memory, because the JVM leaves garbage uncollected until the heap fills: at 32 GiB executors, even the heap in use after G1's young collections ranged from 3.6 to 26 GiB for one K-Means job. The cap is the heap, shifted by M_cap_offset. RSS counts the process's memory outside the heap, so K-Means at 2 GiB executors peaked at M_e + 0.7 GiB. A small heap's collections can also hold the peak below the heap: the fitted caps of the join and Sort sit 0.25 and 0.17 GiB under it. All five parameters are per job. The modular fit takes M_base as the median of the job's measurements, or 48.9 MiB without any (the median of the 16 stored smoke-lease runs, 43–63 MiB over five jobs; leases 1–3 had no plugin), and pins it. It then fits M_garbage, β_garbage and M_cap_offset by least squares on the log peaks, with weak priors: β_garbage ~ 0.5 ± 0.25 and M_cap_offset ~ 0 ± 2 GiB, so the cap stays at the heap until some run is held below the garbage's growth. σ_M, the spread of the log residuals, gives the predicted peak its interval. Until December 2026 the garbage was a constant per job, and an unmeasured M_base absorbed it; peak-memory MAPE was 21–137% on training runs and 46–56% held out. With this form it was 8–16% on training runs (PageRank 22%, from 4 runs) and 15–22% held out.
+- **Peak executor memory:** M_peak = min(M_e + M_cap_offset, M_base + garbage + min(M_e, max over k of a_k · W_k + C)), with garbage = M_garbage · (s_exec / 1 GiB)^β_garbage · (1 + γ_garbage · evicted) · L(m·e). Here s_exec = s / (m · e) is the input per executor, evicted = max(0, 1 − 1/ρ_c) is the share of the cache that does not fit (zero for a job that caches nothing), and L(n) = exp(0.15 · z(n)) is the expected largest of n executors' peaks over their median, z(n) being the expected largest of n standard normals (Blom's approximation).
+  - **M_base** is the live memory outside Spark's pools (JVM and user memory), measured per run by the listener's plugin (see Instrumentation). It cannot be read from peak heap metrics at generous memory, because the JVM leaves garbage uncollected until the heap fills: at 32 GiB executors, even the heap in use after G1's young collections ranged from 3.6 to 26 GiB for one K-Means job.
+  - **The garbage** is what the JVM has not yet collected at the peak, which the observed M_peak (heap and RSS metrics) counts too. It grows as a power of the input per executor (exponents 0.28–0.56 across jobs). A job that recomputes evicted cache partitions every iteration allocates far more, and G1 grows its committed heap toward M_e: K-Means at ρ = 2–5 peaked at 18.5–19.7 GiB against 13.9 for the same input at generous memory. K-Means on disk, which rereads evicted blocks, fits γ_garbage = 0.
+  - **The live term is bounded by the heap, not by Spark's pool U_e.** Shrinking f_spark shrinks the pool, so tasks spill sooner, but the freed heap fills with garbage: training runs under pressure at 2% peaked level with generous ones (aggregation 1.0–1.4 GB against 1.05–1.12). Bounded by U_e, the model predicted their peaks falling with f_spark.
+  - **The largest executor sets the peak.** A run's M_peak is its largest executor's. Within a run, executors' peaks have a log standard deviation of 0.15 (the 16 smoke-lease runs with memory samples; the GC logs of leases de0a4ca6 and fa881f35 gave 0.146). The largest over the median was 1.21 at 4 executors and 1.34 at 32; L gives 1.17 and 1.36.
+  - **The cap** is the heap, shifted by M_cap_offset. RSS counts the process's memory outside the heap, so K-Means at 2 GiB executors peaked at M_e + 0.7 GiB. A small heap's collections can also hold the peak below the heap: the fitted caps of the join and Sort sit 0.25 and 0.17 GiB under it.
+  - **Fit.** The parameters are per job. The modular fit takes M_base as the median of the job's measurements, or 48.9 MiB without any (the median of the 16 stored smoke-lease runs, 43–63 MiB over five jobs; leases 1–3 had no plugin), and pins it. It fits M_garbage, β_garbage, γ_garbage and M_cap_offset by least squares on the log peaks, with weak priors: β_garbage ~ 0.5 ± 0.25, γ_garbage ~ 0 ± 1 and M_cap_offset ~ 0 ± 2 GiB. So the cap stays at the heap until some run is held below the garbage's growth, and γ_garbage stays at zero without evicting runs.
+  - **Interval.** σ_M, the log spread, gives the predicted peak its interval. It is the largest of the in-sample spread, the spread leaving each configuration out (replicates left out together), and a floor of 0.15: the leave-one-configuration-out spread pooled over the 136 training runs of 8 jobs, which jobs with 2–4 configurations cannot estimate for themselves.
+  - **History.** Until December 2026 the garbage was a constant per job and an unmeasured M_base absorbed it: peak-memory MAPE was 21–137% on training runs and 46–56% on development held-out runs. With a power law in input alone, 8–16% and 15–22%, with 90% intervals covering 44–70%. With the concurrency a_k, the heap bound, eviction, the largest executor and the interval floor: 9% on training runs and 14.1% on the 37 development held-out runs (aggregation 18.5%, join 14.2%, K-Means 5.4%, Sort 17.7%), with 84% of them inside their 90% intervals at a median width of 50% of the prediction. Each change was justified on training runs; the held-out runs only scored them.
 - **Memory requirement** is a counterfactual query on the fitted model: the smallest M_e whose predicted runtime is within a tolerance ε (default 5%) of the runtime with unlimited memory. This tolerance version is the primary answer once Phase A step 2 has fitted the spill and GC terms. The zero-spill version (the closed form below) needs only Tiers 1–2 and is reported alongside it, as an early estimate available after Phase A step 1. Zero spill can err both ways: too high when cheap spills are avoided at a large memory cost, too low when GC overhead rises with ρ just under 1.
 
 ```latex
-M_{req} = 300\,\mathrm{MB} + \frac{\max_k (c_e W_k) + C}{f_{spark}}
+M_{req} = 300\,\mathrm{MB} + \frac{\max_k (a_k W_k) + C}{f_{spark}}
 ```
 
 ### GPU jobs
@@ -358,13 +368,16 @@ The spill amount and GC fraction have no published functional form, so they are 
   - logit g_k
   - log(S_k/V_k^sh) on stages that spilled at ρ > 1. P(S_k > 0) stays logistic in ρ, as in the zero-inflated spill model, and spill at ρ ≤ 1 (a hot partition, or W underestimated) is left to it. An amount fitted there would read log 0 for forms that vanish at ρ = 1, which on Chameleon dragged the constants and inflated σ_S from 0.4 to 254.
 - **Operators:** +, −, ×, ÷, log, exp and max(·, 0), with complexity capped at 15. The reference forms, rewritten for these targets, are always added to the candidate list, so a search can replace them only by beating them.
+- **Fixed candidates** are offered beside the seeds and the search's (`expression.FIXED_CANDIDATES`): the GC seed's term subsets, c0, c0 + c1 log ρ and c0 + c2 log heap, and for spill a flat amount, c0, and one saturating above ρ = 1, c0 − c1/ρ. Until December 2026 only the seeds were fixed. The GC seed's constants are fitted per stage without sign limits, and one stage with a falling ρ slope (21 of 56 had one) makes it inadmissible for every job, so selection picked among whatever PySR offered. That pool changed with every change to the store: GC's top form changed between all three fits of 2026-12-06 and 12-07, at top-form frequencies of 0.46–0.94.
+- **Duplicates.** Candidates whose fitted values agree on every row within a relative 10⁻⁴ (`symbolic.EQUIVALENCE_TOLERANCE`) are one function written two ways, such as c0 and c0 − 3.569; the simplest is kept. Duplicates split bootstrap wins.
 - **Admissibility.** Fit each candidate's constants per job and stage, then reject it if, for any of them, over ρ ∈ (0, 10 × the largest observed ρ], it:
   - is not monotone non-decreasing in ρ
   - is not finite
 
   A spill amount need not fall to zero as ρ → 1⁺: a step at ρ = 1 is admissible, because Spark's spill is close to one (see Tier 2). The threshold model P(S_k > 0), logistic in (ρ − 1)/τ, already keeps predicted spill near zero at ρ ≤ 1, so the amount is checked over ρ > 1 only. The first design required the amount to vanish at 1⁺, which rejected the step that PySR found on Chameleon data.
 - **Data.** Pool stage executions with GC time, and those that spilled, from all jobs' runs. The Phase A step 2 runs are the only training runs with ρ > 1, so they remain required. Their grid spans both sides of ρ = 1 and two executor memories, so the threshold and the heap ratio are identifiable (see Profiling and experiment design). Spill in Spark 3.5 is close to a step at ρ = 1 (see Tier 2), a shape the reference form cannot take, so this search is where the reference spill form is most likely to be replaced.
-- **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries.
+- **Selection.** Choose among admissible candidates by forward-chaining validation that holds out each job's highest-ρ run, then apply the same stability rule as for libraries. A job is scored in the GC unit only if its GC rows span at least 2 executor memories (`symbolic.MIN_HEAP_LEVELS`). The heap term is identified only between heaps, and a job with one heap tests input size, not the regime: logistic regression, PageRank and query 25 had held-out logit errors of 1.4–3.5 from their tiny GC shares, which let the one-standard-error rule admit a constant in half the resamples. ρ is floored at 10⁻⁹ in the expressions' inputs, as the mechanisms floor it; 216 of 1,088 GC rows had ρ = 0 and read log ρ as log 10⁻³⁰⁰.
+- **Result on 2026-12-07** (the store with the smoke lease, all fixes): GC c0 + c2 log(heap) at frequency 0.93, spill c0 − c1/ρ at 1.0. Before the concurrency change to ρ, the same fixes gave the same top forms with each of the three PySR candidate pools of 2026-12-06 and 12-07. Both drop a term of their reference form (GC its ρ term; spill its vanishing at ρ → 1⁺), so selection step 6 called for a human review: both were approved on 2026-12-07. Without a ρ term, the GC fraction rises only with a smaller heap, not with pressure on Spark's pool; whether it should rise with ρ waits for runs that shrink the heap itself at more executor memories (4 and 8 GiB besides 2 and 32).
 
 ### Form uncertainty
 
@@ -404,7 +417,7 @@ A new job with no history gets three profiling phases, about 20 runs in total, m
 1. Run on one machine at 3 input fractions (default 0.5%, 1%, 2% of s_target) with generous executor memory. This fits Tier 1 (a_k, b_k), the expansion factor ω_1 and the working set W_k.
 2. Repeat the largest fraction at predicted ρ of about 0.8, 1.25, 2 and 4, at two executor memories: the generous one and a smaller one (4 GiB). This fits the spill threshold and amount and the GC parameters, so the threshold behavior is observed rather than assumed. The point below 1 pins the threshold from the no-spill side. The two executor memories let ρ and the heap ratio M_e/M_base vary independently, since the GC form depends on both.
 
-**How step 2 reaches ρ.** Shrink spark.memory.fraction f_spark at fixed M_e, so that U_e = f_spark (M_e − 300 MB) = (c_e W + C)/ρ. Do not shrink M_e. Shrinking M_e also shrinks user memory, (1 − f_spark)(M_e − 300 MB), which ρ does not count. User memory holds what the unified pool does not, such as the Parquet row group each task is reading. On Chameleon, 12 of 13 runs that shrank M_e died of OutOfMemoryError in Spark's Parquet reader (256 MiB row groups) before the pool could spill. With 8 MiB row groups, 3 of 4 still failed. f_spark is a Tier 0 variable, so these runs need no new model terms. Two floors bound how far ρ can be pushed:
+**How step 2 reaches ρ.** Shrink spark.memory.fraction f_spark at fixed M_e, so that U_e = f_spark (M_e − 300 MB) = (a W + C)/ρ, with a = c_e on one machine. Do not shrink M_e. Shrinking M_e also shrinks user memory, (1 − f_spark)(M_e − 300 MB), which ρ does not count. User memory holds what the unified pool does not, such as the Parquet row group each task is reading. On Chameleon, 12 of 13 runs that shrank M_e died of OutOfMemoryError in Spark's Parquet reader (256 MiB row groups) before the pool could spill. With 8 MiB row groups, 3 of 4 still failed. f_spark is a Tier 0 variable, so these runs need no new model terms. Two floors bound how far ρ can be pushed:
 
 - **Page floor.** A sorter cannot run without one memory page and its pointer array. When a task's share of the pool, U_e / c_e, falls below about 4 pages, Spark fails the task ("Unable to acquire memory") instead of spilling. Keep per-task data well above a page: fix spark.buffer.pageSize (1 MiB) and choose shuffle partitions so that reduce tasks hold tens of MiB at the step 2 fraction. A run below the floor is skipped, not run.
 - **User-memory floor.** User memory must hold every concurrent task's objects outside the pool. K-Means at c_e = 8 needed more than about 1 GiB of it: 3 of 12 runs at M_e = 2 GiB died of heap exhaustion, even at ρ = 0.8. This floor sets the smaller executor memory.
@@ -740,13 +753,13 @@ profile:
 
 **Deferred to implementation:**
 
-- Unified memory: Spark lets execution memory evict cached storage, so c_e · W_k + C overstates pressure. Start with the sum; refine if residuals show bias.
+- Unified memory: Spark lets execution memory evict cached storage, so a_k · W_k + C overstates pressure. Start with the sum; refine if residuals show bias.
 - Experiment design: linearize the model at the prior for D-optimal selection; estimate Phase C information gain from posterior samples.
 - GPU details: FLOPs per sample from PyTorch's flop counter; z for ZeRO stages 1–2.
 - Overlap ω: the reference form fits one ω per job, but on 4× V100 it was 0.39 at 2 GPUs and 0.50 at 4. Both versions are in the T_step library, so selection across the 4 GPU models decides between them.
 - Term libraries: finalize the candidate lists above once the first profiling data shows which terms are identifiable at all. Adding a term needs a stated mechanism.
 - Memory-sweep ground truth: one target configuration per job, about 5 runs bisecting toward the knee (see Budget plan). Sweep f_spark as well as M_e: the deployment question is still the smallest M_e, but the knee in M_e mixes the pool with user memory.
-- Peak memory, after the December 2026 garbage form: held-out runs still miss in three ways. K-Means' cache-pressure runs at 8–16% of s_target reach the 32 GiB heap, but β_garbage = 0.30 from the smaller runs predicts 23–24 GiB (−23 to −27%). Sort at 100% on 8 machines is overpredicted 85%: its 64 shuffle partitions make each reduce task's predicted working set fill Spark's pool, while the observed peak was 13 GiB, so the live-heap term (Tier 2's W) is wrong there, not the garbage. The 90% intervals covered 44–70% of held-out peaks, because σ_M is fitted in sample. Input per executor is the garbage's only driver; Phase B's 4- and 8-machine runs will show whether the machine count matters beyond it.
+- Peak memory, after the December 2026 changes: identical configurations still differ by 25–38% in held-out peaks at 16% of s_target (11% log SD over 14 training pairs), about twice the training runs' spread, so the 15% target sits near the noise floor. Training runs do not show the spread growing with input, so σ_M does not grow with it; Phase B's larger runs and the evaluation replicates will show whether it should. The smoke runs on 8 machines mix the machine count with the idle full-GC probes (`MaxHeapFreeRatio=100`), so whether either lowers peaks is open until Phase B, which runs both on 2, 4 and 8 machines. The 0.5% K-Means run is 40% high; very short runs may not give G1 time to grow the heap. Concurrency a_k assumes tasks spread evenly over executors and counts stages one at a time, so stages running side by side are undercounted.
 - Slot waits before December 2026: the listener now records task launch and finish times, and ingest measures each stage's wait for earlier stages' slots from them. Events from the first two leases have no launch times, so their waits are still inferred from busy slot-time spread evenly over the earlier stage's window. Compare the two on the next two-machine lease.
 - Warm-up order: the first-wave warm-up belongs to whichever sibling runs first, which varies between runs of one join, so the per-stage θ_w averages it. A job-level warm-up paid by the first stage to run may fit better once more SQL jobs are profiled.
 - Recompute at scale, beyond these jobs: the recompute tail and the mean-unbiased task fit took K-Means' held-out recompute runs (8–16% of s_target) from 0.52–0.64× to 0.94–1.00×. Logistic regression cannot check it: MLlib caches its blocks at MEMORY_AND_DISK whatever the job asks, so evicted blocks are reread from disk, not recomputed. PageRank with `--storage MEMORY_ONLY` recomputes its links; run a few such runs before milestone 3 evaluates regime extrapolation.
@@ -818,14 +831,17 @@ def forward(job, x, params, eta_run):
         n = tier1.tasks(k, V_in, x)
         W = tier2.working_set(V_in, n, x.d.skew, params[k])
         C = tier2.cache_per_executor(job, x, params)
-        rho = (x.c_e * W + C) / x.U_e
+        a = min(x.c_e, ceil(n / (x.m * x.e)))  # tasks at once per executor
+        rho = (a * W + C) / x.U_e
         S = params[k].lam * V_sh * tier2.h(rho, params.tau)
         g = tier2.gc_fraction(rho, x.M_e, params[k])
         T = tier3.stage_runtime(V_in, V_sh, S, g, n, x, params[k]) * exp(eta_run)
-        out[k] = dict(V_in=V_in, V_sh=V_sh, n=n, W=W, rho=rho, S=S, g=g, T=T)
+        out[k] = dict(V_in=V_in, V_sh=V_sh, n=n, a=a, W=W, rho=rho, S=S, g=g, T=T)
     T_job = params.theta_drv + job.makespan(lambda k: out[k]["T"], lambda k: out[k]["busy"])
-    garbage = params.M_garbage * (x.s / (x.m * x.e) / GiB) ** params.beta_garbage
-    live = min(x.U_e, max(x.c_e * o["W"] for o in out.values()) + C)
+    evicted = job.cached * max(0, 1 - x.U_e / C)
+    garbage = (params.M_garbage * (x.s / (x.m * x.e) / GiB) ** params.beta_garbage
+               * (1 + params.gamma_garbage * evicted) * largest_executor(x.m * x.e))
+    live = min(x.M_e, max(o["a"] * o["W"] for o in out.values()) + C)
     M_peak = min(x.M_e + params.M_cap_offset, params.M_base + garbage + live)
     return T_job, M_peak, out
 ```
@@ -994,7 +1010,7 @@ Form discovery is part of training in every split: it is rerun per split on that
   - at most 5 forms per unit
   - at most 2 coordination terms
 
-  Symbolic regression: complexity at most 15, the operators listed above, and admissibility checked up to 10 × the largest observed ρ. Graph discovery: 30 jobs, α = 0.05, 70% stability over 200 resamples. Also frozen, because targets are measured against them: the M_req tolerance (5% of unlimited-memory runtime), Phase C's ±20% stopping rule and the 10× size guard. A test fails if any live value differs from the frozen one.
+  Symbolic regression: complexity at most 15, the operators listed above, admissibility checked up to 10 × the largest observed ρ, at least 2 executor memories for a job to be scored in the GC unit, and candidates equal within 10⁻⁴ on every row counted once (the last two added on 2026-12-07, before any test split was scored; `frozen.CHANGES`). Graph discovery: 30 jobs, α = 0.05, 70% stability over 200 resamples. Also frozen, because targets are measured against them: the M_req tolerance (5% of unlimited-memory runtime), Phase C's ±20% stopping rule and the 10× size guard. A test fails if any live value differs from the frozen one.
 - **Baselines** (frozen 2026-12-07, `frozen.BASELINES`). A split's best baseline is whichever of Ernest, Bell, C3O, Bellamy and the black-box GBM has the lowest MAPE over the split: one method for every job, as a practitioner would choose, not the best per job. Each runs as published:
   - Ernest and Bell are fitted to each job's runs alone (`harness.PerJob`). Fitted to several jobs at once, they would average the jobs.
   - C3O makes its own leave-one-out choice among its four models.
@@ -1003,7 +1019,7 @@ Form discovery is part of training in every split: it is rerun per split on that
 
   C3O's GBM and optimistic models alone (`frozen.REPORTED_BASELINES`) are scored beside the set but never chosen as the best baseline. Choosing among them by test error is a choice C3O cannot make, and with about 20 test runs per split the lowest of several noisy errors is biased low. The memory baselines (KS+ regression, Ruya, KS+ segments) are reported only, because milestone 3's memory target is absolute. Every setting and seed is frozen (`frozen.BASELINE_SETTINGS`, under the thresholds' drift test), and a test checks the fast baselines' predictions against values recorded at the freeze. `harness.evaluate(final=True)` refuses a baseline set that lacks one of the frozen baselines or configures one differently (`harness.frozen_baselines(c3o_corpus())`).
 - **Test data.** Only evaluation runs that start after the freeze are scored as test data; `harness.evaluate(final=True)` refuses any other run. The 37 held-out runs of leases de0a4ca6 and fa881f35 shaped the rule changes above, so they are development data.
-- **Changes.** Model code may still change, on evidence from training and development runs only. A threshold change is logged in `frozen.CHANGES` and here, with its reason. If it comes after a test split was scored, the scores before and after it are both reported.
+- **Changes.** Model code may still change, on evidence from training and development runs only. A threshold change is logged in `frozen.CHANGES` and here, with its reason; a target change in `frozen.TARGET_CHANGES`. On 2026-12-07, before any test split was scored, milestone 4 gained peak-memory interval coverage, judged like runtime's. If it comes after a test split was scored, the scores before and after it are both reported.
 
 **Success targets.** Each is judged once, on test runs, at the end of its milestone. A missed target is reported, not tuned away.
 
@@ -1014,7 +1030,7 @@ Form discovery is part of training in every split: it is rerun per split on that
 | 2 | Size extrapolation | Runtime MAPE ≤ 20%; at most 0.7 × the best baseline's; no job above 35% |
 | 3 | Regime extrapolation | Runtime MAPE ≤ 25%, at most 0.5 × the best baseline's; peak-memory MAPE ≤ 15% |
 | 3 | Memory sweep | Median M_req error ≤ 25% against the bisected knee |
-| 4 | Every split | 90% interval coverage not rejected by a two-sided binomial test at α = 0.05 (with 40 runs: 80–98%); at least 20 runs |
+| 4 | Every split | 90% interval coverage of runtime, and of peak executor memory, each not rejected by a two-sided binomial test at α = 0.05 (with 40 runs: 80–98%); at least 20 runs |
 | 4 | Interpolation | Median 90% interval width ≤ 50% of the median prediction |
 | 5 | Machine-type transfer | Runtime MAPE ≤ 20%, with calibration only |
 | 6 | Cold start | Runtime MAPE ≤ 30% with 0 runs of the job, ≤ 15% with 4 |

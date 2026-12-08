@@ -20,8 +20,22 @@ def cache_per_executor(C_total, m, e):
     return C_total / (m * e)
 
 
-def memory_pressure(c_e, W, C, U_e):
-    return (c_e * W + C) / U_e
+def concurrent_tasks(n, c_e, m, e):
+    """Tasks of one stage running at once on an executor: min(c_e, ceil(n / (m e))).
+
+    A stage with fewer tasks than slots leaves slots idle: Sort's 64 reduce tasks on 8
+    machines of 4 executors ran 2 per executor, not c_e = 8, and Spark's execution pool
+    gives each active task up to 1/N of the pool, N the tasks active. Counting c_e there
+    overpredicted Sort's peak at 100% on 8 machines by 84% and its rho fourfold. Tasks
+    are taken as spread evenly over executors, as the listener saw (8 per host).
+    """
+    xp = array_namespace(n, c_e)
+    return xp.minimum(c_e, xp.ceil(n / (m * e)))
+
+
+def memory_pressure(concurrent, W, C, U_e):
+    """rho = (concurrent W + C) / U_e, ``concurrent`` from `concurrent_tasks`."""
+    return (concurrent * W + C) / U_e
 
 
 def excess(rho):

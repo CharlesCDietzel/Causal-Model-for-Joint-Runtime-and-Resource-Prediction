@@ -204,3 +204,12 @@ def test_residual_respects_the_monotone_constraint():
     grid = np.column_stack([np.linspace(0.05, 0.95, 30), np.full((30, 4), 0.5)])
     values = [learner.predict(row) for row in grid]
     assert np.all(np.diff(values) >= -1e-9)
+
+
+def test_a_stage_with_fewer_tasks_than_slots_runs_fewer_per_executor():
+    # Sort's 64 reduce tasks on 8 machines of 4 executors with 8 cores: 2 per executor.
+    assert tier2.concurrent_tasks(64.0, 8.0, 8.0, 4.0) == 2.0
+    assert tier2.concurrent_tasks(65.0, 8.0, 8.0, 4.0) == 3.0  # spread evenly, rounded up
+    assert tier2.concurrent_tasks(1200.0, 8.0, 8.0, 4.0) == 8.0  # every slot busy
+    W = np.array([2 * GiB])
+    assert tier3.peak_memory(0.0, 20 * GiB, 2.0, W, 0.0) == pytest.approx(4 * GiB)
