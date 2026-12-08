@@ -18,12 +18,27 @@ from tcpp.model import SPARK_RESERVED, GiB, MiB
 DEFAULT_FRACTIONS = (0.005, 0.01, 0.02)
 # Step 2 pressures: one point below 1 pins the spill threshold from the no-spill side.
 PRESSURE_TARGETS = (0.8, 1.25, 2.0, 4.0)
-SMALL_EXECUTOR_MEMORY = 4 * GiB  # step 2's second heap, so rho and M_e/M_base vary apart
+# Step 2's smaller heaps, besides the generous one, so rho and M_e/M_base vary apart. Two
+# heaps (32 and 2 GiB) could not tell whether GC rises with rho or only with a smaller
+# heap: four levels can. A level below a job's user-memory floor is skipped.
+SMALL_EXECUTOR_MEMORIES = (8 * GiB, 4 * GiB, 2 * GiB)
 PAGE_SIZE = 1 * MiB  # spark.buffer.pageSize, fixed so measured W ignores memory settings
 MIN_TASK_PAGES = 4  # pool share per task below which sorters fail instead of spilling
-# User memory, (1 - f_spark)(M_e - 300 MB), per concurrent task. K-Means at c_e = 8 died
-# of heap exhaustion with about 1 GiB per executor (128 MiB per task); this doubles that.
+# User memory, (1 - f_spark)(M_e - 300 MB), per concurrent task, below which a job's step 2
+# runs die of heap exhaustion instead of spilling. The default is K-Means': at 2 GiB
+# executors (lease de0a4ca6) it died at 133 and 196 MiB per task and survived at 164-205,
+# so its floor is 1.3 x the largest failure. A job with no failures has the smallest user
+# memory it ran with, rounded down: a floor the evidence supports, though the true one may
+# be lower.
 MIN_USER_MEMORY_PER_TASK = 256 * MiB
+USER_MEMORY_FLOORS = {
+    "kmeans": 256 * MiB,
+    "kmeans_disk": 256 * MiB,  # MLlib's K-Means as well; died at 133 MiB per task
+    "sort": 159 * MiB,  # every run at 159.7-209 MiB per task succeeded
+    "aggregate": 182 * MiB,  # 182.3-213
+    "aggregate_zipf": 182 * MiB,  # the same job on another key, not run at 2 GiB
+    "join": 150 * MiB,  # 151.0-208
+}
 INTERVAL_TARGET = 0.20  # stop Phase C once the 90% interval is within +/-20%
 GPU_WARMUP_STEPS = 10
 GPU_MEASURED_STEPS = 50
@@ -77,6 +92,11 @@ def fraction_for_pressure(rho: float, W: float, C: float, c_e: int, M_e: float) 
     return fraction
 
 
+def user_memory_floor(job: str) -> float:
+    """User memory per concurrent task a job's step 2 runs need (`USER_MEMORY_FLOORS`)."""
+    return USER_MEMORY_FLOORS.get(job, MIN_USER_MEMORY_PER_TASK)
+
+
 def step2_floor(
     f_spark: float,
     M_e: float,
@@ -109,22 +129,23 @@ def phase_a_step2(
     C: float,
     c_e: int,
     generous_memory: float,
-    small_memory: float = SMALL_EXECUTOR_MEMORY,
+    small_memories: Sequence[float] = SMALL_EXECUTOR_MEMORIES,
     targets: Sequence[float] = PRESSURE_TARGETS,
     page_size: float = PAGE_SIZE,
     min_task_pages: int = MIN_TASK_PAGES,
     min_user_memory_per_task: float = MIN_USER_MEMORY_PER_TASK,
 ) -> list[PlannedRun]:
-    """Repeat the largest fraction at each target rho, at two executor memories.
+    """Repeat the largest fraction at each target rho, at several executor memories.
 
-    rho is reached by shrinking spark.memory.fraction at fixed M_e. The two executor
-    memories let rho and the heap ratio M_e/M_base vary independently, as the GC form
-    needs. W (per-task working set) and C (cached bytes per executor) come from step 1's
-    run at this fraction. A run that would need f_spark above 1, or that falls below the
-    page or user-memory floor (`step2_floor`), is skipped with a warning, not planned.
+    rho is reached by shrinking spark.memory.fraction at fixed M_e. The executor memories
+    (the generous one and ``small_memories``) let rho and the heap ratio M_e/M_base vary
+    independently, as the GC form needs. W (per-task working set) and C (cached bytes per
+    executor) come from step 1's run at this fraction. A run that would need f_spark above
+    1, or that falls below the page or user-memory floor (`step2_floor`), is skipped with a
+    warning, not planned.
     """
     runs = []
-    for M_e in (generous_memory, small_memory):
+    for M_e in (generous_memory, *small_memories):
         for rho in targets:
             try:
                 f_spark = fraction_for_pressure(rho, W, C, c_e, M_e)
@@ -147,12 +168,20 @@ def _log_det(rows: np.ndarray, ridge: float = 1e-6) -> float:
     return float(np.linalg.slogdet(information)[1])
 
 
-def ernest_features(fractions: np.ndarray, machines: np.ndarray) -> np.ndarray:
-    """The Tier 3 NNLS columns, linearized at the prior: 1, s/m, log m, m."""
+def ernest_features(fractions: np.ndarray, machines: np.ndarray,
+                    scale: np.ndarray | None = None) -> np.ndarray:
+    """The Tier 3 NNLS columns, linearized at the prior: 1, s/m, log m, m.
+
+    Each column is divided by ``scale``, by default its largest magnitude in these rows.
+    Rows scored one at a time need a shared scale (`phase_b` uses the candidate grid's):
+    scaled by itself, every row would be all ones.
+    """
     fractions, machines = np.asarray(fractions, float), np.asarray(machines, float)
     columns = [np.ones_like(fractions), fractions / machines, np.log(machines), machines]
-    scaled = np.column_stack(columns)
-    return scaled / np.maximum(np.abs(scaled).max(axis=0), 1e-12)
+    raw = np.column_stack(columns)
+    if scale is None:
+        scale = np.abs(raw).max(axis=0)
+    return raw / np.maximum(scale, 1e-12)
 
 
 def phase_b(
@@ -161,22 +190,26 @@ def phase_b(
     cost=None,
     min_runs: int = 4,
     max_runs: int = 6,
-    prior_rows: np.ndarray | None = None,
+    prior: Sequence[tuple[float, int]] = (),
 ) -> list[PlannedRun]:
     """Cost-weighted D-optimal design over the fraction x machines grid.
 
     ``cost(fraction, m)`` is the estimated SU of a candidate, defaulting to fraction * rate
     of use (a bigger input and more machines cost more). Runs are added in pairs at one
     fraction with different m, which enforces the constraint that keeps theta_2 and theta_3
-    identifiable: at least two distinct m values per input fraction.
+    identifiable: at least two distinct m values per input fraction. ``prior`` lists the
+    (fraction, m) of runs the job already has, whose information the design starts from.
     """
     cost = cost or (lambda fraction, m: max(fraction / m, 1e-3) * m)
-    width = ernest_features(np.array([0.01]), np.array([2.0])).shape[1]
-    rows = np.zeros((0, width)) if prior_rows is None else np.asarray(prior_rows)
+    grid = [(f, m) for f in fractions for m in machines]
+    scale = np.abs(ernest_features(*np.array(grid + list(prior), float).T, scale=1.0)).max(axis=0)
+    width = len(scale)
     chosen: list[tuple[float, int]] = []
 
     def row(fraction, m):
-        return ernest_features(np.array([fraction]), np.array([float(m)]))
+        return ernest_features(np.array([fraction]), np.array([float(m)]), scale)
+
+    rows = np.vstack([np.zeros((0, width))] + [row(f, m) for f, m in prior])
 
     while len(chosen) < min_runs:
         best, best_score = None, -np.inf

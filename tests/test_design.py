@@ -22,11 +22,13 @@ def test_phase_a_step1_uses_three_fractions_on_one_machine():
     assert all(r.machines == 1 and r.memory_fraction is None for r in runs)
 
 
-def test_step2_shrinks_the_pool_to_each_target_at_two_heaps():
+def test_step2_shrinks_the_pool_to_each_target_at_every_heap():
     W, C, c_e = 32 * MiB, 256 * MiB, 4
-    plan = profiling.phase_a_step2(0.02, W, C, c_e, generous_memory=32 * GiB)
-    assert {r.executor_memory for r in plan} == {32 * GiB, profiling.SMALL_EXECUTOR_MEMORY}
-    assert len(plan) == 2 * len(profiling.PRESSURE_TARGETS)
+    small = (8 * GiB, 4 * GiB)
+    plan = profiling.phase_a_step2(0.02, W, C, c_e, generous_memory=32 * GiB,
+                                   small_memories=small)
+    assert {r.executor_memory for r in plan} == {32 * GiB, *small}
+    assert len(plan) == 3 * len(profiling.PRESSURE_TARGETS)
     for run_ in plan:
         assert run_.machines == 1 and run_.input_fraction == 0.02
         U_e = run_.memory_fraction * (run_.executor_memory - SPARK_RESERVED)
@@ -38,16 +40,26 @@ def test_step2_skips_runs_below_the_floors():
     # A tiny working set at the generous heap: rho = 4 leaves under 4 pages per task.
     with pytest.warns(UserWarning, match="pages"):
         plan = profiling.phase_a_step2(0.02, 1 * MiB, 0.0, c_e, generous_memory=32 * GiB,
-                                       small_memory=32 * GiB, targets=(4.0,))
+                                       small_memories=(), targets=(4.0,))
     assert plan == []
     # A large cache at the small heap: rho = 0.8 needs f_spark above 1.
     with pytest.warns(UserWarning, match="spark.memory.fraction"):
         plan = profiling.phase_a_step2(0.02, 64 * MiB, 4 * GiB, c_e, generous_memory=32 * GiB,
-                                       targets=(0.8,))
+                                       small_memories=(4 * GiB,), targets=(0.8,))
     assert [r.executor_memory for r in plan] == [32 * GiB]
     # Close to f_spark = 1, the pool leaves too little user memory for 8 tasks.
     assert "user memory" in profiling.step2_floor(0.9, 4 * GiB, c_e)
     assert profiling.step2_floor(0.3, 4 * GiB, c_e) is None
+
+
+def test_user_memory_floors_are_per_job_with_a_conservative_default():
+    assert profiling.user_memory_floor("kmeans") == profiling.MIN_USER_MEMORY_PER_TASK
+    assert profiling.user_memory_floor("join") < profiling.MIN_USER_MEMORY_PER_TASK
+    assert profiling.user_memory_floor("a_new_job") == profiling.MIN_USER_MEMORY_PER_TASK
+    # Sort's floor allows 2 GiB executors at f_spark 0.2; K-Means' does not.
+    sort = profiling.user_memory_floor("sort")
+    assert profiling.step2_floor(0.2, 2 * GiB, 8, min_user_memory_per_task=sort) is None
+    assert "user memory" in profiling.step2_floor(0.2, 2 * GiB, 8)
 
 
 def test_phase_b_keeps_two_machine_counts_per_fraction():
@@ -57,6 +69,21 @@ def test_phase_b_keeps_two_machine_counts_per_fraction():
     for run_ in plan:
         by_fraction.setdefault(run_.input_fraction, set()).add(run_.machines)
     assert all(len(machines) >= 2 for machines in by_fraction.values())
+
+
+def test_phase_b_scores_candidates_on_a_shared_scale():
+    # Scaled one row at a time, every candidate was all ones and only cost mattered.
+    rows = {(f, m): profiling.ernest_features([f], [m], scale=np.ones(4)) for f, m in
+            [(0.01, 2), (0.08, 8)]}
+    assert not np.allclose(rows[(0.01, 2)], rows[(0.08, 8)])
+    # At equal cost the design spreads s/m: the smallest and largest inputs.
+    plan = profiling.phase_b(cost=lambda f, m: 1.0)
+    assert {r.input_fraction for r in plan} >= {0.01, 0.08}
+    assert {r.machines for r in plan} == {2, 4, 8}
+    # A configuration already run is not chosen again before others.
+    again = profiling.phase_b(cost=lambda f, m: 1.0, min_runs=2, max_runs=2,
+                              prior=[(0.01, 2), (0.08, 8)])
+    assert not {(r.input_fraction, r.machines) for r in again} & {(0.01, 2), (0.08, 8)}
 
 
 def test_phase_b_prefers_cheap_runs_when_costs_differ():

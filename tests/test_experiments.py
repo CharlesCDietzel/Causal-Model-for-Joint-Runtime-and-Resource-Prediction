@@ -202,6 +202,75 @@ def test_runs_record_what_their_data_is_beyond_its_size():
     assert fit_store.job_features(rows) == ()  # constant within a job: not model features
 
 
+# The profiling lease (experiments/profiling_lease.py).
+
+import profiling_lease as pl  # noqa: E402
+
+from tcpp.design import profiling  # noqa: E402
+from tcpp.model import MiB  # noqa: E402
+
+
+def test_profiling_lease_covers_phase_a_and_b_for_every_v1_job():
+    first, second = pl.step1() + pl.phase_b(), pl.step2()
+    ids = [p.run_id for p in first + second]
+    assert len(ids) == len(set(ids))
+    step1 = {(p.job, p.fraction) for p in first if p.m == 1}
+    assert {("logreg", 0.005), ("pagerank", 0.01), ("tpcds_q25", 0.02)} <= step1
+    for job in mr.V1_JOBS:
+        b = [p for p in first if p.job == job and p.m > 1 and p.probe == mr.GC_PROBE]
+        assert {p.m for p in b} == {2, 4, 8}  # coordination forms need 3 machine counts
+        configurations = {(p.fraction, p.m) for p in b}
+        assert len(b) == pl.REPLICATES * len(configurations)
+    # Step 2 needs each job's generous 2% run from wave 1, on the same lease.
+    assert {p.basis for p in second} <= set(ids)
+    heaps = {(p.job, p.heap_mib) for p in second}
+    assert {("kmeans", 8192), ("kmeans", 4096), ("pagerank", None)} <= heaps
+    assert ("kmeans", None) not in heaps  # lease 2 ran it
+    assert ("logreg", 2048) not in heaps  # under the default user-memory floor at any f_spark
+    assert all(p.hours_p75 > 0 for p in first + second)
+
+
+def test_probe_check_runs_without_idle_probes_and_lets_the_heap_shrink():
+    check = [p for p in pl.phase_b() if p.probe != mr.GC_PROBE]
+    assert {(p.job, p.probe) for p in check} == {("kmeans", "start"), ("sort", "start")}
+    command = mr.submit_command(check[0], ["a", "b"], mr.GENEROUS_MIB)
+    assert "spark.tcpp.gcProbe=start" in command and mr.NO_SHRINK not in command
+    # Its counterpart with idle probes is in the plan too.
+    twins = {p.run_id for p in pl.phase_b()}
+    assert check[0].run_id.replace("-startprobe", "") in twins
+
+
+def test_replicates_and_probes_survive_the_manifest():
+    p = mr.Planned("sort", 0.04, 2, replicate=1, probe="start")
+    assert p.run_id == "sort-4pct-m2-gen-startprobe-r2"
+    entry = {**{k: getattr(p, k) for k in mr._PLANNED_FIELDS}, "run_id": p.run_id}
+    assert mr.planned_from(entry).run_id == p.run_id
+    old = {k: v for k, v in entry.items() if k not in ("replicate", "probe")}
+    assert mr.planned_from(old).run_id == "sort-4pct-m2-gen"
+
+
+def test_step2_runs_below_a_jobs_user_memory_floor_are_skipped(tmp_path):
+    measured = {"kmeans-2pct-m1-gen": (1 * MiB, 512 * MiB), "sort-2pct-m1-gen": (40 * MiB, 0.0)}
+
+    def at(job, rho, heap):
+        p = mr.Planned(job, 0.02, 1, rho, mr.FRACTION, heap)
+        mr.set_memory(p, tmp_path, None, mr.GENEROUS_MIB, {}, measured)
+        return p
+
+    assert at("sort", 0.8, 2048).f_spark < 0.3  # Sort's floor allows 2 GiB executors
+    with pytest.raises(ValueError, match="user memory"):
+        at("kmeans", 0.8, 2048)  # K-Means' does not
+    assert profiling.user_memory_floor("sort") < profiling.user_memory_floor("kmeans")
+
+
+def test_phase_b_prior_runs_count_toward_the_design():
+    stored = pd.DataFrame({"job_id": ["kmeans"] * 4, "run_id": [
+        "de0a4ca6-kmeans-4pct-m2-gen", "7f97c133-kmeans-8pct-m8-gen",
+        "7f97c133-kmeans-25pct-m8-gen", "fa881f35-kmeans-4pct-m2-rho1.5"]})
+    # Shrunk runs and runs past the training range are not Phase B configurations.
+    assert pl.prior_configurations(stored, "kmeans") == [(0.04, 2), (0.08, 8)]
+
+
 # External data for the baselines (experiments/external.py).
 
 import hashlib  # noqa: E402

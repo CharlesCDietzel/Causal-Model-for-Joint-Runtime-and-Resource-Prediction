@@ -265,6 +265,14 @@ three ways: each run stops its Spark cluster when it ends, setup no longer share
 time limit (which a short run's setup outlasted), and Spark is uploaded from a local copy
 (`chameleon.fetch_spark`) rather than downloaded on the head.
 
+**The profiling lease is planned, not yet run** (`experiments/profiling_lease.py`;
+ARCHITECTURE.md, Budget plan): Phase A for logistic regression, PageRank and query 25,
+Phase B for all five jobs (each configuration twice, on 2, 4 and 8 machines), step 2 at
+8 and 4 GiB executors for K-Means and Sort, and a check of the idle GC probes. 128 runs,
+about 2.2 hours and 17 SU at most on 8 nodes; `plan` prints them. Phase B's D-optimal
+design had scaled each candidate by itself, so it chose by cost alone; it now scales over
+the candidate grid and counts the runs a job already has.
+
 **Baseline audit (findings 1 and 3 fixed).** The black-box GBM, C3O's models and the
 generic-functions ablation now see every Tier 0 column (`harness.tier0_columns`). Before,
 they saw five settings and missed `f_spark`, which leases 2 and 3 shrank in 94 of 159 runs.
@@ -319,9 +327,10 @@ enforces this, and reports each milestone target as passed, failed or not measur
   ResNet, BERT or GPT-2 runs, no FSDP.
 - Interference: `interference_fields` and `store.io_rates` fill the `L` columns from measured
   rates, but no node-shared Spark runs exist to fit the β values.
-- The loop from design to data: nothing yet turns experiment-design runs into `RunRequest`s,
-  or triggers a refit once a batch is in the store. `chameleon.ingest_batch` covers the
-  step from batch to store rows.
+- The loop from design to data: Phase A and B designs become runs in
+  `experiments/profiling_lease.py`, but nothing yet turns Phase C's picks into runs or
+  triggers a refit once a batch is in the store. `chameleon.ingest_batch` covers the step
+  from batch to store rows.
 
 **Known gaps:**
 
@@ -330,8 +339,9 @@ enforces this, and reports each milestone target as passed, failed or not measur
 - Logistic regression's repeated stages run 12–14 times for 10 iterations (L-BFGS line
   searches), so their count is the observed mean, not a job parameter.
 
-- The user-memory floor in `profiling.phase_a_step2` (256 MiB per task) comes from one job,
-  K-Means, failing at about 128 MiB. Other jobs may need more or less.
+- User-memory floors (`profiling.USER_MEMORY_FLOORS`) come from lease 2's 2 GiB runs: K-Means
+  failed at 133 and 196 MiB per task, the others never failed. Jobs not run there get
+  K-Means' 256 MiB, which may be more than they need.
 - Peak memory (ARCHITECTURE.md, Tier 3) is 9% off on training runs and 14.1% on the 37
   development held-out runs, with 84% of them inside their 90% intervals. Identical
   held-out configurations differ by 25–38%, so the 15% target sits near the noise floor;

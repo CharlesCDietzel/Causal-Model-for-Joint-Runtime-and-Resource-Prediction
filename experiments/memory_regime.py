@@ -201,6 +201,10 @@ class Planned:
     C: float | None = None
     clamped: bool = False
     hours: float | None = None  # planned run time, when known better than `hours_p75`'s rule
+    replicate: int = 0  # a repeat of the same configuration in one lease, from 1
+    # spark.tcpp.gcProbe. Without idle probes the heap may shrink again (no NO_SHRINK), as
+    # in leases 1-3: the setting the probe check compares against.
+    probe: str = GC_PROBE
 
     def __post_init__(self) -> None:
         if self.dataset is None:
@@ -218,7 +222,10 @@ class Planned:
         memory = "gen" if self.rho is None else f"rho{self.rho:g}"
         how = "-exec" if self.rho is not None and self.shrink == EXECUTOR else ""
         heap = f"-h{self.heap_mib / 1024:g}g" if self.heap_mib else ""
-        return f"{self.job}-{self.fraction * 100:g}pct-m{self.m}-{memory}{how}{heap}"
+        again = f"-r{self.replicate + 1}" if self.replicate else ""
+        probe = f"-{self.probe}probe" if self.probe != GC_PROBE else ""
+        return (f"{self.job}-{self.fraction * 100:g}pct-m{self.m}-{memory}{how}{heap}"
+                f"{probe}{again}")
 
     @property
     def basis(self) -> str:
@@ -367,6 +374,11 @@ def input_args(p: Planned) -> list[str]:
     return ["--input", data.path, unit, str(p.files)]
 
 
+def java_options(p: Planned) -> str:
+    """Executor JVM options: the GC log, and a heap kept from shrinking under idle probes."""
+    return f"{GC_LOG} {NO_SHRINK}" if p.probe == "idle" else GC_LOG
+
+
 def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
     """The run, on the partition's first host; executor logs are fetched afterwards."""
     job = JOBS[p.job]
@@ -381,8 +393,8 @@ def submit_command(p: Planned, hosts: list[str], generous: int) -> str:
         "--conf", f"spark.driver.memory={DRIVER_MIB}m",
         "--conf", f"spark.buffer.pageSize={PAGE_SIZE}",
         "--conf", f"spark.sql.shuffle.partitions={SHUFFLE_PARTITIONS}",
-        "--conf", f"spark.executor.extraJavaOptions={GC_LOG} {NO_SHRINK}",
-        "--conf", f"spark.tcpp.gcProbe={GC_PROBE}",
+        "--conf", f"spark.executor.extraJavaOptions={java_options(p)}",
+        "--conf", f"spark.tcpp.gcProbe={p.probe}",
         "--conf", f"spark.tcpp.output={results}/events",
         "--conf", f"spark.pyspark.python={PYTHON}",
         "--conf", f"spark.pyspark.driver.python={PYTHON}", *fraction,
@@ -446,6 +458,14 @@ def set_memory(p: Planned, out: Path, machine: Machine, generous: int, skew: dic
         wanted = profiling.memory_for_pressure(p.rho, p.W, p.C, C_E) / MiB
         p.M_e_mib = max(math.ceil(wanted), MIN_EXECUTOR_MIB)
         p.clamped = wanted < MIN_EXECUTOR_MIB
+    if p.shrink == FRACTION:
+        # Both floors: the pool share per task, and the job's user memory per task.
+        reason = profiling.step2_floor(p.f_spark, (p.M_e_mib or generous) * MiB, C_E,
+                                       PAGE_BYTES, MIN_TASK_PAGES,
+                                       profiling.user_memory_floor(p.job))
+        if reason:
+            raise ValueError(reason)
+        return
     share = (p.f_spark or 0.6) * ((p.M_e_mib or generous) - 300) * MiB / C_E
     if share < MIN_TASK_PAGES * PAGE_BYTES:
         raise ValueError(f"pool share per task {share / MiB:.1f} MiB is under "
@@ -821,10 +841,11 @@ def live_heap_mib(run_dir: Path) -> list[float]:
 
 
 _PLANNED_FIELDS = ("job", "fraction", "m", "rho", "shrink", "heap_mib", "evaluation",
-                   "dataset", "M_e_mib", "f_spark", "W", "C", "clamped", "hours")
-# The first lease's manifest predates these fields.
+                   "dataset", "M_e_mib", "f_spark", "W", "C", "clamped", "hours", "replicate",
+                   "probe")
+# The first lease's manifest predates these fields; replicates came with the profiling lease.
 _FIRST_LEASE = {"shrink": EXECUTOR, "dataset": "rg256", "f_spark": None, "heap_mib": None,
-                "evaluation": False}
+                "evaluation": False, "replicate": 0, "probe": GC_PROBE}
 
 
 def planned_from(entry: dict) -> Planned:
