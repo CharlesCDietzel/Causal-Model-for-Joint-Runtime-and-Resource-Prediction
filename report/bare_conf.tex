@@ -1,0 +1,1342 @@
+%% bare_conf.tex
+%% V1.4b
+%% 2015/08/26
+%% by Michael Shell
+%% See:
+%% http://www.michaelshell.org/
+%% for current contact information.
+%%
+%% This is a skeleton file demonstrating the use of IEEEtran.cls
+%% (requires IEEEtran.cls version 1.8b or later) with an IEEE
+%% conference paper.
+%%
+%% Support sites:
+%% http://www.michaelshell.org/tex/ieeetran/
+%% http://www.ctan.org/pkg/ieeetran
+%% and
+%% http://www.ieee.org/
+
+%%*************************************************************************
+%% Legal Notice:
+%% This code is offered as-is without any warranty either expressed or
+%% implied; without even the implied warranty of MERCHANTABILITY or
+%% FITNESS FOR A PARTICULAR PURPOSE! 
+%% User assumes all risk.
+%% In no event shall the IEEE or any contributor to this code be liable for
+%% any damages or losses, including, but not limited to, incidental,
+%% consequential, or any other damages, resulting from the use or misuse
+%% of any information contained here.
+%%
+%% All comments are the opinions of their respective authors and are not
+%% necessarily endorsed by the IEEE.
+%%
+%% This work is distributed under the LaTeX Project Public License (LPPL)
+%% ( http://www.latex-project.org/ ) version 1.3, and may be freely used,
+%% distributed and modified. A copy of the LPPL, version 1.3, is included
+%% in the base LaTeX documentation of all distributions of LaTeX released
+%% 2003/12/01 or later.
+%% Retain all contribution notices and credits.
+%% ** Modified files should be clearly indicated as such, including  **
+%% ** renaming them and changing author support contact information. **
+%%*************************************************************************
+
+
+% *** Authors should verify (and, if needed, correct) their LaTeX system  ***
+% *** with the testflow diagnostic prior to trusting their LaTeX platform ***
+% *** with production work. The IEEE's font choices and paper sizes can   ***
+% *** trigger bugs that do not appear when using other class files.       ***                          ***
+% The testflow support page is at:
+% http://www.michaelshell.org/tex/testflow/
+
+
+
+\documentclass[conference]{IEEEtran}
+% Some Computer Society conferences also require the compsoc mode option,
+% but others use the standard conference format.
+%
+% If IEEEtran.cls has not been installed into the LaTeX system files,
+% manually specify the path to it like:
+% \documentclass[conference]{../sty/IEEEtran}
+
+
+
+
+
+% Some very useful LaTeX packages include:
+% (uncomment the ones you want to load)
+
+
+% *** MISC UTILITY PACKAGES ***
+%
+%\usepackage{ifpdf}
+% Heiko Oberdiek's ifpdf.sty is very useful if you need conditional
+% compilation based on whether the output is pdf or dvi.
+% usage:
+% \ifpdf
+%   % pdf code
+% \else
+%   % dvi code
+% \fi
+% The latest version of ifpdf.sty can be obtained from:
+% http://www.ctan.org/pkg/ifpdf
+% Also, note that IEEEtran.cls V1.7 and later provides a builtin
+% \ifCLASSINFOpdf conditional that works the same way.
+% When switching from latex to pdflatex and vice-versa, the compiler may
+% have to be run twice to clear warning/error messages.
+
+
+
+
+
+
+% *** CITATION PACKAGES ***
+%
+\usepackage{cite}
+% cite.sty was written by Donald Arseneau
+% V1.6 and later of IEEEtran pre-defines the format of the cite.sty package
+% \cite{} output to follow that of the IEEE. Loading the cite package will
+% result in citation numbers being automatically sorted and properly
+% "compressed/ranged". e.g., [1], [9], [2], [7], [5], [6] without using
+% cite.sty will become [1], [2], [5]--[7], [9] using cite.sty. cite.sty's
+% \cite will automatically add leading space, if needed. Use cite.sty's
+% noadjust option (cite.sty V3.8 and later) if you want to turn this off
+% such as if a citation ever needs to be enclosed in parenthesis.
+% cite.sty is already installed on most LaTeX systems. Be sure and use
+% version 5.0 (2009-03-20) and later if using hyperref.sty.
+% The latest version can be obtained at:
+% http://www.ctan.org/pkg/cite
+% The documentation is contained in the cite.sty file itself.
+
+
+
+
+
+
+% *** GRAPHICS RELATED PACKAGES ***
+%
+\ifCLASSINFOpdf
+  % \usepackage[pdftex]{graphicx}
+  % declare the path(s) where your graphic files are
+  % \graphicspath{{../pdf/}{../jpeg/}}
+  % and their extensions so you won't have to specify these with
+  % every instance of \includegraphics
+  % \DeclareGraphicsExtensions{.pdf,.jpeg,.png}
+\else
+  % or other class option (dvipsone, dvipdf, if not using dvips). graphicx
+  % will default to the driver specified in the system graphics.cfg if no
+  % driver is specified.
+  % \usepackage[dvips]{graphicx}
+  % declare the path(s) where your graphic files are
+  % \graphicspath{{../eps/}}
+  % and their extensions so you won't have to specify these with
+  % every instance of \includegraphics
+  % \DeclareGraphicsExtensions{.eps}
+\fi
+% graphicx was written by David Carlisle and Sebastian Rahtz. It is
+% required if you want graphics, photos, etc. graphicx.sty is already
+% installed on most LaTeX systems. The latest version and documentation
+% can be obtained at: 
+% http://www.ctan.org/pkg/graphicx
+% Another good source of documentation is "Using Imported Graphics in
+% LaTeX2e" by Keith Reckdahl which can be found at:
+% http://www.ctan.org/pkg/epslatex
+%
+% latex, and pdflatex in dvi mode, support graphics in encapsulated
+% postscript (.eps) format. pdflatex in pdf mode supports graphics
+% in .pdf, .jpeg, .png and .mps (metapost) formats. Users should ensure
+% that all non-photo figures use a vector format (.eps, .pdf, .mps) and
+% not a bitmapped formats (.jpeg, .png). The IEEE frowns on bitmapped formats
+% which can result in "jaggedy"/blurry rendering of lines and letters as
+% well as large increases in file sizes.
+%
+% You can find documentation about the pdfTeX application at:
+% http://www.tug.org/applications/pdftex
+
+
+
+
+
+% *** MATH PACKAGES ***
+%
+\usepackage{amsmath,amssymb}
+% A popular package from the American Mathematical Society that provides
+% many useful and powerful commands for dealing with mathematics.
+%
+% Note that the amsmath package sets \interdisplaylinepenalty to 10000
+% thus preventing page breaks from occurring within multiline equations. Use:
+%\interdisplaylinepenalty=2500
+% after loading amsmath to restore such page breaks as IEEEtran.cls normally
+% does. amsmath.sty is already installed on most LaTeX systems. The latest
+% version and documentation can be obtained at:
+% http://www.ctan.org/pkg/amsmath
+
+
+
+
+
+% *** SPECIALIZED LIST PACKAGES ***
+%
+%\usepackage{algorithmic}
+% algorithmic.sty was written by Peter Williams and Rogerio Brito.
+% This package provides an algorithmic environment fo describing algorithms.
+% You can use the algorithmic environment in-text or within a figure
+% environment to provide for a floating algorithm. Do NOT use the algorithm
+% floating environment provided by algorithm.sty (by the same authors) or
+% algorithm2e.sty (by Christophe Fiorio) as the IEEE does not use dedicated
+% algorithm float types and packages that provide these will not provide
+% correct IEEE style captions. The latest version and documentation of
+% algorithmic.sty can be obtained at:
+% http://www.ctan.org/pkg/algorithms
+% Also of interest may be the (relatively newer and more customizable)
+% algorithmicx.sty package by Szasz Janos:
+% http://www.ctan.org/pkg/algorithmicx
+
+
+
+
+% *** ALIGNMENT PACKAGES ***
+%
+\usepackage{array,booktabs}
+% Frank Mittelbach's and David Carlisle's array.sty patches and improves
+% the standard LaTeX2e array and tabular environments to provide better
+% appearance and additional user controls. As the default LaTeX2e table
+% generation code is lacking to the point of almost being broken with
+% respect to the quality of the end results, all users are strongly
+% advised to use an enhanced (at the very least that provided by array.sty)
+% set of table tools. array.sty is already installed on most systems. The
+% latest version and documentation can be obtained at:
+% http://www.ctan.org/pkg/array
+
+
+% IEEEtran contains the IEEEeqnarray family of commands that can be used to
+% generate multiline equations as well as matrices, tables, etc., of high
+% quality.
+
+
+
+
+% *** SUBFIGURE PACKAGES ***
+%\ifCLASSOPTIONcompsoc
+%  \usepackage[caption=false,font=normalsize,labelfont=sf,textfont=sf]{subfig}
+%\else
+%  \usepackage[caption=false,font=footnotesize]{subfig}
+%\fi
+% subfig.sty, written by Steven Douglas Cochran, is the modern replacement
+% for subfigure.sty, the latter of which is no longer maintained and is
+% incompatible with some LaTeX packages including fixltx2e. However,
+% subfig.sty requires and automatically loads Axel Sommerfeldt's caption.sty
+% which will override IEEEtran.cls' handling of captions and this will result
+% in non-IEEE style figure/table captions. To prevent this problem, be sure
+% and invoke subfig.sty's "caption=false" package option (available since
+% subfig.sty version 1.3, 2005/06/28) as this is will preserve IEEEtran.cls
+% handling of captions.
+% Note that the Computer Society format requires a larger sans serif font
+% than the serif footnote size font used in traditional IEEE formatting
+% and thus the need to invoke different subfig.sty package options depending
+% on whether compsoc mode has been enabled.
+%
+% The latest version and documentation of subfig.sty can be obtained at:
+% http://www.ctan.org/pkg/subfig
+
+
+
+
+% *** FLOAT PACKAGES ***
+%
+%\usepackage{fixltx2e}
+% fixltx2e, the successor to the earlier fix2col.sty, was written by
+% Frank Mittelbach and David Carlisle. This package corrects a few problems
+% in the LaTeX2e kernel, the most notable of which is that in current
+% LaTeX2e releases, the ordering of single and double column floats is not
+% guaranteed to be preserved. Thus, an unpatched LaTeX2e can allow a
+% single column figure to be placed prior to an earlier double column
+% figure.
+% Be aware that LaTeX2e kernels dated 2015 and later have fixltx2e.sty's
+% corrections already built into the system in which case a warning will
+% be issued if an attempt is made to load fixltx2e.sty as it is no longer
+% needed.
+% The latest version and documentation can be found at:
+% http://www.ctan.org/pkg/fixltx2e
+
+
+%\usepackage{stfloats}
+% stfloats.sty was written by Sigitas Tolusis. This package gives LaTeX2e
+% the ability to do double column floats at the bottom of the page as well
+% as the top. (e.g., "\begin{figure*}[!b]" is not normally possible in
+% LaTeX2e). It also provides a command:
+%\fnbelowfloat
+% to enable the placement of footnotes below bottom floats (the standard
+% LaTeX2e kernel puts them above bottom floats). This is an invasive package
+% which rewrites many portions of the LaTeX2e float routines. It may not work
+% with other packages that modify the LaTeX2e float routines. The latest
+% version and documentation can be obtained at:
+% http://www.ctan.org/pkg/stfloats
+% Do not use the stfloats baselinefloat ability as the IEEE does not allow
+% \baselineskip to stretch. Authors submitting work to the IEEE should note
+% that the IEEE rarely uses double column equations and that authors should try
+% to avoid such use. Do not be tempted to use the cuted.sty or midfloat.sty
+% packages (also by Sigitas Tolusis) as the IEEE does not format its papers in
+% such ways.
+% Do not attempt to use stfloats with fixltx2e as they are incompatible.
+% Instead, use Morten Hogholm'a dblfloatfix which combines the features
+% of both fixltx2e and stfloats:
+%
+% \usepackage{dblfloatfix}
+% The latest version can be found at:
+% http://www.ctan.org/pkg/dblfloatfix
+
+
+
+
+% *** PDF, URL AND HYPERLINK PACKAGES ***
+%
+\usepackage{url}
+% url.sty was written by Donald Arseneau. It provides better support for
+% handling and breaking URLs. url.sty is already installed on most LaTeX
+% systems. The latest version and documentation can be obtained at:
+% http://www.ctan.org/pkg/url
+% Basically, \url{my_url_here}.
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+% *** Do not adjust lengths that control margins, column widths, etc. ***
+% *** Do not use packages that alter fonts (such as pslatex).         ***
+% There should be no need to do such things with IEEEtran.cls V1.6 and later.
+% (Unless specifically asked to do so by the journal or conference you plan
+% to submit to, of course. )
+\usepackage{array,booktabs}
+
+
+% correct bad hyphenation here
+\hyphenation{op-tical net-works semi-conduc-tor Cham-e-leon Spark-Listener}
+
+\newcommand{\Vin}{V^{\mathrm{in}}}
+\newcommand{\Vsh}{V^{\mathrm{sh}}}
+\newcommand{\Vout}{V^{\mathrm{out}}}
+\newcommand{\fsp}{f_{\mathrm{spark}}}
+\newcommand{\Bdisk}{B_{\mathrm{disk}}}
+\newcommand{\Bnet}{B_{\mathrm{net}}}
+\newcommand{\Mreq}{M_{\mathrm{req}}}
+\newcommand{\Mpeak}{M_{\mathrm{peak}}}
+\newcommand{\Tstep}{T_{\mathrm{step}}}
+\newcommand{\dox}{\mathrm{do}(x)}
+\newcommand{\todo}[1]{\textbf{[TODO: #1]}}
+
+\begin{document}
+%
+% paper title
+% Titles are generally capitalized except for words such as a, an, and, as,
+% at, but, by, for, in, nor, of, on, or, the, to and up, which are usually
+% not capitalized unless they are the first or last word of the title.
+% Linebreaks \\ can be used within to get better formatting as desired.
+% Do not put math or special symbols in the title.
+\title{Causal Modeling for Joint Runtime and Resource Prediction}
+
+
+% author names and affiliations
+% use a multiple column layout for up to three different
+% affiliations
+\author{\IEEEauthorblockN{Charles Dietzel}
+\IEEEauthorblockA{CS 555\\
+Research Project Final Report}
+}
+
+% conference papers do not typically use \thanks and this command
+% is locked out in conference mode. If really needed, such as for
+% the acknowledgment of grants, issue a \IEEEoverridecommandlockouts
+% after \documentclass
+
+% for over three affiliations, or if they all won't fit within the width
+% of the page, use this alternative format:
+% 
+%\author{\IEEEauthorblockN{Michael Shell\IEEEauthorrefmark{1},
+%Homer Simpson\IEEEauthorrefmark{2},
+%James Kirk\IEEEauthorrefmark{3}, 
+%Montgomery Scott\IEEEauthorrefmark{3} and
+%Eldon Tyrell\IEEEauthorrefmark{4}}
+%\IEEEauthorblockA{\IEEEauthorrefmark{1}School of Electrical and Computer Engineering\\
+%Georgia Institute of Technology,
+%Atlanta, Georgia 30332--0250\\ Email: see http://www.michaelshell.org/contact.html}
+%\IEEEauthorblockA{\IEEEauthorrefmark{2}Twentieth Century Fox, Springfield, USA\\
+%Email: homer@thesimpsons.com}
+%\IEEEauthorblockA{\IEEEauthorrefmark{3}Starfleet Academy, San Francisco, California 96678-2391\\
+%Telephone: (800) 555--1212, Fax: (888) 555--1212}
+%\IEEEauthorblockA{\IEEEauthorrefmark{4}Tyrell Inc., 123 Replicant Street, Los Angeles, California 90210--4321}}
+
+
+
+
+% use for special paper notices
+%\IEEEspecialpapernotice{(Invited Paper)}
+
+
+
+
+% make the title area
+\maketitle
+
+% As a general rule, do not put math, special symbols or citations
+% in the abstract
+\begin{abstract}
+When a job is submitted to a compute cluster, a decision must be made about which hardware resources to assign to it.
+To make this determination, it is useful to know how a job's runtime and resource usage vary with input size, machine count, machine type, and memory allocation.
+Unfortunately, this sort of determination must often be made for jobs that have never been run at full scale.
+Prior works have attempted to solve this problem either by fitting a single scaling law to the job's runtime on small-scale runs or by learning correlations from historical run data.
+However, both methods extrapolate poorly beyond the configurations they were trained on.
+Also, most prior work only attempts to predict runtime, even though predictions of resource consumption would be useful. 
+Our approach, called Tiered Causal Performance Prediction (TCPP), leverages a causal model to address both limitations.
+Various performance and resource-consumption parameters are profiled during each job run, and each parameter is treated as a variable in the causal model. 
+The structural equations between variables are either accounting identities, chosen from a library of scaling mechanisms, or discovered from constrained symbolic regression. 
+By leveraging known scaling laws, the number of learned parameters is reduced, the amount of data required to learn them is reduced, and the model's extrapolation performance is improved. 
+On five Spark jobs, TCPP's runtime error was 42\% lower than the best baseline's when extrapolating to inputs 12.5 times larger than any profiling run and 35\% lower past the memory limit, while its peak-memory error was 74--83\% lower.
+\end{abstract}
+
+\IEEEpeerreviewmaketitle
+
+\section{Title, authors, and project type}
+
+The title of my project is ``Causal Modeling for Joint Runtime and Resource Prediction''. 
+I, Charles Dietzel, will be completing this project individually, without any other group members.
+This is a research project, not an implementation project.
+
+\section{Introduction}
+
+One challenging research problem in large-scale computing today is how best to predict the runtime and resource requirements of a specified job before it runs. 
+Within any given compute cluster, limited compute resources must be divided among many users and many jobs.
+Often, users will submit never-before-seen jobs, for which no prior runtime data is available. 
+Given a submitted job with some input data and configuration parameters, cluster operators and users would like to know how much of each hardware resource to allocate, and how long the job will take with that allocation.
+
+Four properties of modern compute clusters make this task difficult.
+First, modern clusters have a variety of servers with different types of hardware, and different jobs are bottlenecked by different hardware components.
+Second, some jobs may simply fail to run without sufficient resources, yet allocating excess resources is wasteful and may slow down other jobs or even prevent them from running. 
+Third, job performance can change sharply when resource limits are reached, such as running out of memory to cache data, forcing that data to be repeatedly recomputed. 
+For example, in our measurements, K-Means ran 1.7--3$\times$ slower under memory pressure than it did with ample memory.
+Fourth and finally, the job runs practical for profiling are much smaller than the full-scale job run, so models often need to make accurate predictions on inputs far larger than those they were trained on.
+Thus, there is a great need to develop an approach that enables cluster operators to predict job runtime and resource requirements in a way that addresses all four difficulties.
+
+A novel research technique to solve this problem should, ideally, satisfy the following goals.
+The approach should make accurate predictions for unseen jobs using a small number of cheap profiling runs, while also reusing prior job runs and leveraging other jobs' runs when possible.
+The approach should also jointly predict not only job runtime, but memory, spill, CPU and GPU use, and answer decision questions such as the smallest memory a job needs.
+The approach should accurately extrapolate job behavior beyond the domain of its training data and quantify the confidence of its predictions. 
+Finally, the approach should be interpretable, so an operator can see why a job is predicted to be slow.
+
+To achieve these goals, our primary contribution is the Tiered Causal Performance Prediction (TCPP) algorithm, which models the causal mechanisms that drive a job's behavior rather than the correlations observed in its runs.
+TCPP leverages a tiered structural causal model (SCM)~\cite{pearl_causality_2009} with four tiers: job configuration, data volumes, resource state, and outcomes.
+The variables of the SCM are captured and modeled at the granularity level of individual Spark job stages or individual phases of a training step.
+By defining the tiered SCM at this granularity and by constraining the structural functions between nodes as much as possible based on domain knowledge, TCPP can be fitted from only a few dozen runs. 
+Additionally, TCPP simulates memory pressure during small-scale job profiling by deliberately shrinking Spark's memory fraction, allowing memory regime effects to be measured and modeled.
+TCPP also has a query interface in which job questions are modeled as interventions on the causal graph, enabling complex performance queries to be answered quickly and accurately.
+On five Spark jobs on Chameleon Cloud, TCPP's runtime error was 53\%, 42\% and 35\% lower than the best baseline's in interpolation, size extrapolation and regime extrapolation, respectively, with the largest gain on K-Means, whose cache stops fitting in memory as it scales. Its peak-memory error was 74--83\% lower than the best memory baseline's (Section~\ref{sec:results}).
+The evaluation covers runtime, peak memory, the memory requirement and prediction intervals for Spark jobs; the GPU path, transfer across jobs and machine types, and the remaining queries are implemented but not yet evaluated.
+
+\subsection{Related Work}\label{sec:related_work}
+
+Various prior approaches have been developed in similar domains. 
+
+\subsubsection{Scaling-Law Runtime Models}
+One of the most foundational approaches in this area is Ernest~\cite{venkataraman_ernest_2016}, which models job runtime as a non-negative combination of terms in input size and machine count, $\theta_0 + \theta_1 s/m + \theta_2 \log m + \theta_3 m$. 
+It does this using profiling data collected from small runs selected by optimal experiment design.
+Hemingway~\cite{pan_hemingway_2017} extends this idea to the convergence of distributed optimization.
+Another important related work is Bell~\cite{thamsen_selecting_2016}, which models job scaling behavior based on prior runs of that job and chooses between parametric and nonparametric models. 
+Two separate works \cite{maros_machine_2019, lattuada_gray-box_2019} have shown that Ernest extrapolates poorly to larger inputs or jobs with irregular performance patterns.
+Gray-box and hybrid models that add analytical features to machine learning~\cite{lattuada_gray-box_2019, ataie_hybrid_2022} have been shown to reduce that error.
+PerfOrator~\cite{rajan_perforator_2016} builds resource-to-performance prediction models that leverage profile runs, calibration queries, and analytical framework models to achieve high accuracy.
+The key limitation of all these approaches is that they only predict runtime performance, not resource utilization.
+Therefore, they cannot predict the performance cliffs that appear under resource constraints, such as when memory limits are reached.
+
+\subsubsection{Collaborative and Historical Models}
+Another set of prior approaches~\cite{thamsen_collaborative_2022, will_towards_2020} attempt to improve accuracy by pooling job runs across users and contexts. 
+The C3O approach~\cite {will_c3o_2021} makes predictions using machine learning models trained on observed data from other users' job runs. 
+The Bellamy approach~\cite{scheinert_bellamy_2021} does something similar, except it also collects additional job-context data for each run.
+It then pretrains a neural network on all run data for a specified job, and then fine-tunes it on only the desired context.
+Finally, the Enel approach~\cite{scheinert_enel_2021} trains a GNN to make predictions based on the job's dataflow graph. 
+This sort of approach suffers from two main problems. 
+First, historical data is observational, making it biased.
+This is because users choose machine size based on job size, and jobs may run at different speeds depending on cluster load. 
+This sort of biased data can conflate scaling behavior with user machine selection, leading to inaccurate estimates of each job's scaling behavior.
+Also, these approaches rely on gathering large amounts of job data from multiple users to work, which fails whenever a truly never-before-seen job is submitted. 
+
+\subsubsection{Memory Prediction}
+Another, more advanced category of approaches, such as Tsai et al.~\cite{tsai_learning-based_2018}, model memory regimes to estimate the effective memory threshold for Spark applications. 
+By doing this, they can identify the point below which performance degrades sharply.
+Another approach, Ruya~\cite{will_ruya_2022}, utilizes small-scale memory profiling to constrain a Bayesian optimization search for optimal cluster settings.
+The approach from Will et al.~\cite{will_selecting_2023} uses a similar approach to evaluate the cost-effectiveness of in-memory execution.
+In the context of scientific workflows, k-Segments~\cite{bader_predicting_2023} and KS+~\cite{bader_ks_2024} forecast temporal memory consumption based on input volume.
+Bader et al.~\cite{bader_predicting_2025} presents a survey of this area. 
+However, these approaches focus solely on memory estimation, neglecting the impact of memory scarcity on runtime.
+
+\subsubsection{GPU Training}
+The DNNPerf~\cite{gao_runtime_2023} approach employs a graph neural network on a model's computation graph to forecast both training time and GPU memory usage. 
+TraPPM~\cite{selvam_can_2024} is a similar approach that applies semi-supervised graph learning to these identical objectives.
+The GPUMemNet~\cite{yousefzadeh-asl-miandoab_gpu_2026} approach instead categorizes peak GPU memory into discrete bins based on layer statistics. 
+One major limitation of all three approaches is that they all focus only on a single GPU.
+Additionally, none of them estimates how step time varies as training expands across multiple GPUs or machines.
+
+\textbf{Causal performance models.}
+As far as the authors are aware, Unicorn~\cite{iqbal_unicorn_2022} is the only prior work to apply an SCM to the task of workload performance prediction. 
+Unicorn analyzes the effect of workload configuration options by performing causal discovery on system events and configuration options. 
+The work demonstrates that such causal models exhibit superior transferability to novel environments compared to predictive counterparts. 
+While TCPP aligns with the perspective that causal structure is the key element for transfer, it diverges in three respects. 
+First, the majority of its structure is dictated by domain knowledge rather than being inferred, thereby requiring minimal execution runs.
+Second, its structural equations rely on mechanistic scaling laws, enabling extrapolation across scales. 
+Finally, it specifically addresses distributed jobs in which resource usage and runtime jointly require prediction. 
+To our knowledge, TCPP represents the first method to integrate a structural causal model with mechanism-based scaling laws for the simultaneous forecasting of distributed job runtimes and resource demands.
+
+\section{Background and Motivation}\label{sec:background}
+
+\subsection{Spark Execution and Memory}
+
+A Spark job~\cite{zaharia_resilient_2012} executes as a directed acyclic graph comprising one or more \emph{stages}, which are divided by shuffle operations. 
+Within a stage, one task is assigned to each data partition across $N = m \cdot e \cdot c_e$ available task slots, where $m$ denotes the number of machines, $e$ the executors per machine, and $c_e$ the cores per executor.
+Consequently, a stage containing $n_k$ tasks requires approximately $n_k/N$ \emph{waves} to complete. 
+The $M_e$-byte heap allocated to each executor maintains a unified memory pool of size $U_e = \fsp(M_e - 300\,\mathrm{MiB})$, with $\fsp$ representing \texttt{spark.memory.fraction} (set to 0.6 by default). 
+This pool is shared between execution memory (for hash tables and sort buffers) and storage memory (for cached data), while any remaining heap space serves as user memory for objects external to the pool. 
+Should execution memory become exhausted, aggregations and sorts \emph{spill} their buffers to disk for subsequent merging. 
+Conversely, if cached data exceeds the available storage capacity, partitions are evicted and must later be recomputed via lineage or reread from disk. 
+Both scenarios lead to significant runtime shifts, yet neither occurs during executions with sufficient memory resources.
+
+\subsection{Structural Causal Models}
+
+Within a structural causal model (SCM)~\cite{pearl_causality_2009}, every variable $Y_i$ is defined by a structural equation $Y_i = f_i(\mathrm{pa}(Y_i), \varepsilon_i)$ that depends on its parents within a DAG. 
+An intervention $\dox$ operates by substituting the equations associated with variables in $x$ with constants.
+The resulting outcome distribution, $P(Y \mid \dox)$, is required for resource allocation decisions, specifically to answer questions of the form ``what happens if I run this job with this configuration''. 
+If an operator determines the configuration, such as during profiling runs, $\dox$ corresponds to a straightforward forward pass through the graph. 
+Conversely, when users selected the configuration, as seen in historical runs, the data is confounded by the factors that influenced that choice. 
+Thus, the effect can only be identified after adjusting for these confounders (Section~\ref{sec:fit}).
+
+\subsection{Why Correlational Models Fail to Extrapolate}
+
+Fitting a model exclusively to runs that reside entirely within memory captures a relationship valid only for that specific regime. 
+As a result, extrapolations will yield a smooth extension even at the point where the job's actual behavior shifts. 
+While executing full-size runs under low memory conditions would rectify this issue, the computational expense would be comparable to that of the full-scale jobs themselves. 
+The central insight of TCPP is that the governing factor is not the input size per se, but rather \emph{memory pressure}, defined as the ratio between a stage's memory requirement and its available memory. 
+By performing a smaller run with proportionally reduced memory, one attains the same memory pressure and thus the same memory regime at a significantly lower cost.
+This allows a model that explicitly accounts for memory pressure to learn these regimes from small efficient runs.
+This holds for Spark's unified memory pool, but not for costs that depend on how full the whole heap is, such as garbage collection when cached data fills the heap, which shrinking the pool alone does not reproduce (Section~\ref{sec:discussion}).
+
+\section{Tiered Causal Performance Prediction}\label{sec:tcpp}
+
+By leveraging causal modeling techniques, our Tiered Causal Performance Prediction (TCPP) approach offers several advantages over prior work. 
+One key innovation is that job scaling laws can be derived from domain knowledge rather than learned entirely from data. 
+This enables TCPP to learn each program's scaling behavior with far less data than a pure ML approach would require.
+However, this alone is not novel; various approaches have done so before, including Ernest itself \cite{venkataraman_ernest_2016}. 
+
+Thus, another major innovation of TCPP is the inclusion of various intermediate job-profiling data in our model.
+More specifically, TCPP leverages either the multi-stage job structure of jobs run as Spark tasks, or the multi-stage structure of data-parallel PyTorch training on GPUs. 
+By doing this, TCPP can forecast the execution time and resource consumption of a job across combinations of input size, number of machines, machine type, and memory allocation, providing predictions both per stage and for the job as a whole.
+This enables TCPP to capture a more complete picture of how each job behaves throughout execution, leading to improved accuracy. 
+The GPU path is implemented but was not evaluated in this paper (Section~\ref{sec:discussion}).
+
+\begin{figure*}[!htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  tier/.style={draw, rounded corners=2pt, align=left, text width=3.75cm,
+               minimum height=2.85cm, anchor=north, inner sep=4pt},
+  head/.style={font=\footnotesize\bfseries, align=center, anchor=south},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+]
+\node[tier] (t0) at (0,0) {%
+  Input size $s$, data traits $d$\\
+  Job parameters $p$\\
+  Machines $m$, machine type $h$\\
+  \quad($c_h$, $R_h$, $\Bdisk$, $\Bnet$)\\
+  Executors $e$, cores $c_e$\\
+  Memory $M_e$, fraction $\fsp$\\
+  Co-location load $L$\\
+  GPU: $n_g$, batch $b$, params $P$,\\
+  \quad sharding, checkpointing};
+\node[tier] (t1) at (4.65,0) {%
+  Stage input, shuffle and\\
+  \quad output volumes\\
+  \quad $\Vin_k$, $\Vsh_k$, $\Vout_k$\\
+  Task count $n_k$\\
+  Cached data $C$\\[4pt]
+  \emph{Depend on $s$, $d$, $p$ only:}\\
+  \emph{$m$, $M_e$, $h \not\to V$}};
+\node[tier] (t2) at (9.3,0) {%
+  Working set $W_k$\\
+  Memory pressure $\rho_k$\\
+  Spill $S_k$\\
+  GC fraction $g_k$\\
+  Recomputed share $r_k$\\
+  GPU working set $G_k$\\
+  GPU pressure $\rho_{\mathrm{gpu}}$\\[4pt]
+  \emph{Edges among these: open}\\
+  \emph{for constrained discovery}};
+\node[tier] (t3) at (13.95,0) {%
+  Stage runtime $T_k$\\
+  Job runtime $T$ (makespan)\\
+  CPU utilization $u_k$\\
+  Peak memory $\Mpeak$\\
+  Memory requirement $\Mreq$\\
+  GPU step time $\Tstep$\\
+  Peak GPU memory, OOM risk\\
+  GPU utilization};
+\node[head] at (t0.north) {Tier 0: Configuration $x$};
+\node[head] at (t1.north) {Tier 1: Volumes};
+\node[head] at (t2.north) {Tier 2: Resource state};
+\node[head] at (t3.north) {Tier 3: Outcomes};
+\draw[arr] (t0.east) -- (t1.west);
+\draw[arr] (t1.east) -- (t2.west);
+\draw[arr] (t2.east) -- (t3.west);
+\draw[arr, dashed] (t0.south) -- ++(0,-0.3) -| node[pos=0.25, below, font=\scriptsize]{configuration also enters Tiers 2 and 3 directly} (t2.south);
+\draw[arr, dashed] ($(t2.south)+(0,-0.3)$) -| (t3.south);
+\end{tikzpicture}
+\caption{The tiered causal skeleton. 
+Edges point only from lower to higher tiers, and nothing points into Tier~0, so an intervention $\dox$ on the configuration is a forward pass. 
+Variables with subscript $k$ are per stage (or per phase of a training step).}
+\label{fig:skeleton}
+\end{figure*}
+
+The final innovation of TCPP is the use of a tiered structural causal model to predict job behavior from various job-profiling data, the structure of which is illustrated in Figure~\ref{fig:skeleton}. 
+The use of a causal model provides three main advantages.
+First, it provides an interpretable and customizable structure that allows a cluster operator to understand how job predictions are being made. 
+Second, causal models support a much wider variety of prediction queries than traditional ML approaches. 
+An ML model can only answer questions of the form "predict an output Y based on a set of input features X".
+With causal modeling, TCPP can also answer questions with different forms.
+One example of such a question is: "What is the smallest hardware configuration that will run a specified job in a specified runtime?"
+Another example is: "Given a hardware configuration and job, determine what hardware component is limiting job performance the most?"
+The final advantage is that causal models can leverage active experiment design to determine which job configurations to test to most efficiently minimize model uncertainty.
+
+To achieve these advantages, the TCPP workflow comprises four steps.
+First, profiling runs are selected via experiment design (Section~\ref{sec:profiling}).
+Second, functional-form discovery is applied to the aggregated runs (Section~\ref{sec:forms}).
+Third, a fitting process is applied to each individual job (Section~\ref{sec:fit}).
+Lastly, query resolution is performed through interventions and forward passes (Section~\ref{sec:queries}).
+
+\subsection{Variables and Causal Skeleton}
+\label{sec:skeleton}
+
+The configuration $x$ resides in Tier~0, encompassing the on-disk input size $s$ alongside file size. 
+It includes data characteristics $d$, which in the current implementation are the input generator's fixed settings, such as record size, key domain, key skew, and graph parameters. 
+The tier also captures job parameters $p$, such as iteration counts, as well as the machine count $m$ and type $h$, which are broken down into cores, memory, disk, and network bandwidth. 
+Additionally, it accounts for executor layout and memory ($e$, $c_e$, $M_e$, $\fsp$, shuffle partitions) and the co-location load $L$ when executions share hardware. 
+For GPU workloads, the configuration further specifies the number of GPUs per machine $n_g$, the per-GPU batch size $b$, the parameter count $P$, the precision, the sharding mode, and activation checkpointing. 
+Each stage's data volumes and task counts are stored in Tier~1, while Tier~2 retains its resource state and Tier~3 records the outcomes. 
+Volumes and times are represented logarithmically to ensure errors remain relative.
+
+How Spark executes a job dictates the necessary edges of the skeleton. 
+Input, data characteristics, and parameters govern volumes, which together with partitioning establish task counts. 
+Volumes, task counts, and skew then define the working set, while the working set, cache, and memory settings dictate pressure. 
+This pressure dictates spill and garbage collection. 
+Subsequently, volumes, spill, GC, tasks, machines, and hardware determine the stage runtime, which is aggregated along the stage DAG to form the overall job runtime. 
+Three categories of edges are prohibited: any edge entering Tier~0, any edge descending from a higher tier to a lower one, and edges from $m$, $M_e$ or $h$ into volumes. 
+This is because machines and memory do not alter what a job computes. 
+Unfortunately, Spark's adaptive query execution violates this rule by modifying plans according to data size.
+Thus, TCPP is forced to disable this Spark feature.
+
+The remaining unresolved connections are links between Tier~2 mediators and those extending from Tier~2 to Tier~3, excluding the mandatory edges. 
+To identify these, TCPP aggregates data across multiple jobs and applies the PC algorithm~\cite{spirtes_causation_2001} to perform causal discovery subject to tier constraints. 
+Prior to this step, nodes exhibiting near-deterministic behavior (specifically, those with $R^2 > 0.99$ relative to their fixed parents) are removed, and variables are residualized with respect to Tiers~0 and~1.
+An edge is retained only if it appears in 70\% of 200 bootstrap resamples drawn from complete jobs. 
+This requires data from approximately 30 distinct jobs. 
+Without enough jobs, the original default skeleton remains unmodified, which corresponds to the current project configuration.
+
+\subsection{Structural Equations}\label{sec:equations}
+
+Unless otherwise specified, each node uses a parametric representation with non-negative, interpretable parameters fitted per job and per stage. 
+The formulas presented below serve as \emph{reference forms}. 
+These consist of three categories: 
+The first category is accounting identities that remain invariant (such as the memory pool, pressure defined as demand relative to capacity, waves, stage makespan, and GPU state bytes). 
+The second is established scaling laws (including Ernest's terms and ring all-reduce).
+The final category comprises heuristics selected for their specific shape or constraints (e.g., the smoothing of the spill threshold and the GC equation), which may be overwritten by form discovery (see Section~\ref{sec:forms}).
+
+\textbf{Tier 1 - volumes and task counts:}
+Volumes follow a power law in input size, adjusted by data characteristics and parameters $z(d,p)$ (log distinct keys, log $k$):
+\begin{equation}
+  \log V_k = a_k + b_k \log s + \phi_k^{\top} z(d,p), \qquad b_k \ge 0.
+  \label{eq:volume}
+\end{equation}
+A stage repeated per iteration shares one set of parameters.
+Task counts are deterministic.
+Shuffle stages run the configured shuffle partitions.
+Stages that read input files follow Spark's file-split rule: with $F$ files, maximum partition size $B_{\mathrm{part}}$ and per-file open cost $o$, splits are $\min(B_{\mathrm{part}}, \max(o, (s + Fo)/N))$ bytes, and file remainders are packed together.
+Small inputs therefore get about one task per core.
+This file-split rule reproduces every task count we have measured, including the number of scans for each table in a TPC-DS query.
+
+\textbf{Tier 2 - memory and resource state:}
+A task's working set grows with its partition, inflated by deserialization and skew, and memory pressure is the ratio of demand vs the unified memory pool:
+\begin{equation}
+  W_k = \omega_{0,k} + \omega_{1,k} \frac{V_k}{n_k}\left(1 + \omega_{2,k}\,\mathrm{skew}\right), \quad
+  \rho_k = \frac{a_k W_k + C}{U_e},
+  \label{eq:pressure}
+\end{equation}
+where $C$ is the cached data per executor and $a_k = \min(c_e, \lceil n_k/(m e) \rceil)$ is the number of the stage's tasks running at once on an executor.
+Spill is zero-inflated: a stage spills with probability $\sigma((\rho_k - 1)/\tau)$, and the amount, when it spills, is
+\begin{equation}
+  S_k = \lambda_k \tilde{V}_k \max\!\left(0,\ 1 - \frac{1}{\rho_k}\right),
+  \label{eq:spill}
+\end{equation}
+This is the share of demand that does not fit, where $\tilde{V}_k = \Vsh_k$ for stages that write shuffle data and $\Vin_k$ otherwise (a final sort also spills).
+The same threshold function $h(\rho) = \max(0, 1 - 1/\rho)\,\sigma((\rho-1)/\tau)$, applied to cache pressure, gives the share of cached partitions recomputed by a stage that reads cached data, $r_k = h(C/U_e)$. 
+For other stages, the rule is $r_k = 0$.
+The GC fraction of task time is bounded, increasing with pressure and decreasing with heap size:
+\begin{equation}
+  g_k = g_{\max}\, \sigma\!\left(\gamma_{0,k} + \gamma_1 \log \rho_k + \gamma_2 \log M_e\right), \quad \gamma_1 \ge 0.
+  \label{eq:gc}
+\end{equation}
+
+\textbf{Tier 3 - stage runtime:}
+Stage runtime extends Ernest~\cite{venkataraman_ernest_2016} from ``input over machines'' to the stage's own volumes, waves, and memory regime.
+With waves $w_k = \max(n_k/N, 1)$ and per-task, GC-inflated input $\tilde{v}_k = \Vin_k / (n_k(1-g_k))$,
+\begin{multline}
+  T_k = \theta_{0,k} + \theta_{w,k} + w_k \Big[\theta_{t,k} + (\theta_{1,k} + \theta_{r,k} r_k)\,\tilde{v}_k \\
+  + \theta_{4,k}\frac{S_k}{n_k \Bdisk} + \theta_{5,k}\frac{\Vsh_k}{n_k \Bnet}\cdot\frac{m-1}{m}\Big] \\
+  + \theta_{r,k}\, q(r_k)\, \tilde{v}_k + \theta_2 \log m + \theta_3 m.
+  \label{eq:stage}
+\end{multline}
+$\theta_0$ is stage scheduling overhead. 
+$\theta_w$ is the first-wave warm-up (code generation, class loading), paid once per stage. 
+$\theta_t$ is a fixed cost per task. 
+$\theta_1$ is compute per byte. 
+$\theta_r$ is the cost of recomputing an evicted cached partition. 
+$\theta_4$ is spill write and reread. 
+$\theta_5$ is the remote share $(m-1)/m$ of shuffle reads.
+$\theta_2$ and $\theta_3$ are Ernest's aggregation and per-machine coordination terms, which are shared across a job's stages.
+Waves are fractional rather than whole, because Spark gives a freed slot the next task at once, meaning that 48 unequal tasks on 32 slots take 1.5 task times instead of 2.
+The recompute tail $q(r) = (1-r)\,(1 - (1-r)^{\min(n_k,N)})$ accounts for a stage ending with its slowest task. With a share $r$ of the cache evicted, the last task is a miss with probability $1-(1-r)^{\min(n_k,N)}$.
+Each of these terms corrected a miss of an earlier, simpler form on real runs during development.
+Hardware is modeled only through physical quantities and a per-type compute speed factor $\kappa_h$ that scales $\theta_1$. 
+Co-location reduces bandwidth and compute by factors of $1 + \beta L$, with $\beta$ shared across jobs.
+
+\textbf{Job runtime:}
+Stage times are combined into job runtime along the stage DAG.
+A stage starts when its predecessors finish.
+Its predecessors are its Spark parents and the stages the driver ran before submitting it. 
+Drivers run Spark jobs one after another (a listing job, a sorting sampling job, each K-Means iteration) without Spark recording any dependencies between them.
+Stages with the same predecessors, such as a join's two scans, are submitted together and share the $N$ slots, so, under FIFO scheduling, a later sibling waits out the busy slot time $b_j$ of each earlier one.
+Stage $k$ therefore finishes at
+\begin{equation}
+  F_k = \max_{j \in \mathrm{pred}(k)} F_j + \sum_{j \in \mathrm{sib}_{<}(k)} b_j + T_k, \qquad
+  T = \theta_{\mathrm{drv}} + \max_k F_k,
+  \label{eq:makespan}
+\end{equation}
+$b_j$ is stage $j$'s per-task time multiplied by its slot occupancy $n_j/(w_j N)$.
+Without siblings, this is the longest path through the DAG.
+
+\textbf{Resource outcomes:}
+CPU utilization $u_k$ is derived rather than fitted, representing the compute share of $T_k$ scaled by the slot share filled by a wave.
+Peak executor memory is defined as $\Mpeak = \min(M_e + \delta,\ M_{\mathrm{base}} + M_{\mathrm{garb}} + \min(M_e, \max_k a_k W_k + C))$, where $M_{\mathrm{base}}$ denotes the live JVM and user memory outside Spark's pools, $M_{\mathrm{garb}}$ the garbage not yet collected at the peak, and $\delta$ the process memory outside the heap, all fitted on a per-job basis.
+$\Mreq$ is determined via a counterfactual query on the fitted model: it is the minimum $M_e$ for which the predicted runtime remains within 5\% of the unlimited-memory runtime, leveraging the concept of effective memory from Tsai et al.~\cite{tsai_learning-based_2018}, and it is never below the zero-spill closed form below or the user-memory floor at which the job fails with an out-of-memory error.
+An early estimate, given by the closed form $300\,\mathrm{MiB} + (\max_k a_k W_k + C)/\fsp$ (the memory level at which no spilling occurs), is reported in parallel, relying solely on Tiers~1-2.
+
+\textbf{GPU training (implemented, not evaluated):}
+For data-parallel training, a ``stage'' is a phase of the training step, and GPU memory is the scarce resource.
+Per GPU, the working set is the model state plus activations,
+\begin{equation}
+  G = \frac{P(\beta_w + \beta_g + \beta_o)}{z} + b A + G_0,
+  \label{eq:gpumem}
+\end{equation}
+$\beta$ is the bytes per parameter for the weights, gradients, and optimizer state fixed by precision and optimizer (2, 2 and 12 for mixed-precision Adam). 
+$z$ is the sharding divisor (1 for DDP, the GPU count for FSDP or ZeRO stage~3~\cite{rajbhandari_zero_2020}).
+$A$ is the activation bytes per sample. 
+$G_0$ is the CUDA context and fragmentation.
+GPU training differs from Spark jobs in that exceeding GPU memory limits causes an out-of-memory error rather than memory spilling. 
+As a result, TCPP predicts out-of-memory risk, $\sigma((G/R_{\mathrm{gpu}} - 1)/\tau_g)$, rather than spill.
+Step time on $N$ GPUs is
+\begin{multline}
+  \Tstep = \theta_0 + \max\!\Big(\theta_c \frac{b\Phi}{F_{\mathrm{gpu}}}(1 + \kappa\,\mathrm{ckpt}),\ \theta_d \frac{b}{N_{\mathrm{load}}}\Big) \\
+  + (1-\omega)\Big[\theta_a \frac{2(N-1)}{N}\frac{P\beta_g}{B_{ic}(n_g, m)} + \theta_l \log N\Big],
+  \label{eq:step}
+\end{multline}
+This is the larger of the roofline compute ($\Phi$ FLOPs per sample) and input loading, plus the share $1-\omega$ of the ring all-reduce~\cite{patarasuk_bandwidth_2009} that is not overlapped with backward computation.
+$B_{ic}(n_g, m)$ is a bus bandwidth measured per node type at each GPU count, not derived from one link. 
+On Chameleon's 4$\times$V100 nodes, NCCL reached 40\,GB/s with 2 GPUs but 121\,GB/s with 4 GPUs. 
+Because each GPU uses its NVLink links to all three others in the 4-GPU case, extrapolating from one pair predicts a 4-GPU all-reduce that is 2.5$\times$ slower than measured.
+Across machines, the network bounds $B_{ic}$, producing a scaling cliff when training reduces to a single node.
+
+\subsection{Functional-Form Discovery}\label{sec:forms}
+
+The causal model skeleton determines the variables used to predict each node's value, while form discovery identifies the function used to combine them. 
+This ensures that all non-trivial structural functions are verified against the data, meaning that no model form relies solely on a guessed prior form.
+Nodes are categorized into three groups.
+Identities are known in advance, and their fixed identities are therefore excluded from the discovery process.
+\emph{Library-selected} forms are assigned to stage runtime, coordination, working set, volumes, step time, activations, and interference.
+\emph{Symbolic regression} is employed to derive the forms for spill amount and GC fraction, as no published expressions exist for these metrics.
+Hardware is never used as a free variable in the search because the set of profiled machine types is insufficient to identify functional forms for bandwidth or cores.
+
+\textbf{Unit of discovery:}
+Forms are universal to a specific \emph{operator type} throughout all stages and jobs, whereas constants remain distinct for each job and stage. 
+Spark stages derive their types from the underlying operators, such as joins, aggregations, sorts, iteration bodies, shuffle maps, scans, or outputs.
+GPU phases are classified as data loading, forward and backward passes, communication, or optimizer steps. Because operator types repeat across jobs and any new job inevitably recombines these known types, forms transfer seamlessly to new jobs without requiring explicit job labeling.
+
+\textbf{Term libraries:}
+A candidate model consists of a non-negative linear combination of candidate terms, including some anchor terms.
+Each library provides these candidate terms, all associated with a specific mechanism. 
+This approach is taken from the Performance Model Normal Form of Extra-P~\cite{calotoiu_using_2013, calotoiu_fast_2016} except limited to terms with a specified mechanism.
+Because all terms enter the model linearly, the standard non-negative least squares (NNLS) and Bayesian fitting procedures apply to all candidates.
+Regarding stage runtime, optional extensions to~\eqref{eq:stage} include an in-task sort, $\tilde{v}\log(1 + \Vin/(n\cdot 1\,\mathrm{MiB}))$, a local shuffle write $\Vsh/(n\Bdisk)$, and a skew-based straggler term, in addition to optional per-task, warm-up, and remote-shuffle terms.
+For coordination, the candidates are $\log m$, $m$, $m \log m$, and $m^2$, with no more than two included simultaneously.
+The working set may include a hash table that maps each task's share of distinct keys. 
+Data volumes may saturate at one record per distinct key. 
+Step time may account for ring latency, a memory-bound optimizer update, additive loading (rather than overlapped), and an $N$-dependent overlap $\omega$. 
+Interference may be modeled by the queueing expression $1/(1-\beta L)$ rather than $1 + \beta L$.
+
+\textbf{Term Selection:}
+The term library mechanism selection process enumerates all term subsets that include the anchors for each node and operator type, fitting them separately for every job and stage. 
+\emph{Forward-chaining} validation is employed to assign scores: models are trained on all runs except those corresponding to the job's maximum input fraction and machine count. 
+All models are subsequently evaluated on the held-out runs, thereby favoring forms capable of extrapolation. 
+If multiple forms fall within one standard error of the optimal score, the form with fewer terms is preferred; in the case of exact ties, BIC determines the winner. 
+To ensure robustness, this selection process is conducted across 200 bootstrap resamples of entire jobs. 
+Any subset that emerges as the winner in at least 10\% of these resamples is retained, up to a cap of five selected mechanisms. 
+Operator types associated with fewer than 3 jobs or 20 stage instances retain their reference form. 
+Furthermore, terms within $m$ are assessed only after 3 jobs exhibit runs on 3 different machine counts.
+Otherwise, the training fold is limited to a single machine count, which would cause the selection mechanism to improperly eliminate the unobserved scaling behavior.
+
+\textbf{Regime functions via symbolic regression:}
+PySR~\cite{cranmer_interpretable_2023} is employed to identify the spill amount and GC fraction by searching through symbolic functions that fit within a specific template. 
+This template consists of a single expression utilizing the dimensionless inputs $\rho$, cache pressure, skew, and the heap ratio $M_e/M_{\mathrm{base}}$, which remains consistent across all jobs. 
+Each job and stage may contain up to three constants. 
+By relying on dimensionless inputs, unit consistency is guaranteed for every candidate. 
+The available operators are $+$, $-$, $\times$, $\div$, $\log$, $\exp$, and $\max(\cdot,0)$, with a complexity limit of 15. 
+As a result, the reference forms are always included in the candidate set. 
+A candidate is deemed admissible only if, after fitting its constants, it remains finite and exhibits monotone non-decreasing behavior with respect to $\rho$ up to ten times the maximum observed pressure. 
+The final selection is performed via forward chaining for each job's run with the highest $\rho$, using the same stability rule as for the term libraries.
+
+\textbf{Form uncertainty:}
+Rather than being averaged out, the retained forms are individually fitted. 
+Their predictions are then integrated via Bayesian stacking~\cite{yao_using_2018}, where weights are calibrated to the held-out log predictive density. 
+Consequently, each Monte Carlo draw of the forward pass selects a single form for each unit based on these weights. 
+This mechanism causes intervals to broaden in regions where plausible functional forms diverge, a phenomenon illustrated by the divergence between $\log m$ and $m \log m$ as machine counts increase.
+In the evaluated configuration, which uses the modular point fit (Section~\ref{sec:fit}), only each unit's top form is used, so the reported intervals do not include this form uncertainty.
+
+\subsection{Profiling Design}\label{sec:profiling}
+
+In the absence of prior records, a newly introduced job undergoes roughly 25 profiling executions, distributed across three stages. 
+The majority of these are completed in one minute on one machine.
+
+\textbf{Phase A, single machine (up to 19 runs):}
+In Step~1, three input fractions (defaulting to 0.5\%, 1\%, and 2\% of the target input $s_{\mathrm{target}}$) are computed with ample memory, providing data to fit Tier~1 and the working set.
+Step~2 re-executes the largest input fraction at up to four executor memory levels and predicted memory pressures near 0.8, 1.25, 2, and 4. 
+This configuration provides data to fit the spill amount, spill threshold, and GC parameters. 
+The sub-1 point establishes the threshold from the no-spill side, while the multiple heaps provide independent variations of the heap ratio and $\rho$.
+To attain a target $\rho$, Step~2 reduces $\fsp$ while holding $M_e$ constant.
+Two lower limits restrict how low $\rho$ can go. 
+First, a task's portion of the memory pool must accommodate multiple memory pages. 
+Otherwise, Spark aborts the sorter rather than spilling. 
+Also, user memory must be sufficient to hold the objects of all concurrent tasks that reside outside the pool.
+
+\textbf{Phase B, multiple machines (4-6 runs):}
+The candidate set comprises input fractions ranging from 1-8\%, evaluated across configurations of 2, 4, and 8 machines. 
+Run selection follows a D-optimal design strategy, mirroring Ernest's approach. 
+The design strategy is applied to stage-runtime features and weighted according to each run's anticipated cost. To ensure the identifiability of $\theta_2$ and $\theta_3$, at least two distinct machine counts must be represented for every fraction.
+
+\textbf{Phase C, active refinement (0-4 runs, not used in the evaluation):}
+For a specified target region (such as the full input on 8-64 machines), TCPP selects the candidate run offering the maximum expected decrease in the posterior predictive variance of runtime and $\Mreq$ per unit cost.
+TCPP then refits and repeats this process until the 90\% interval at the target falls within $\pm 20\%$ or the budget is exhausted.
+
+\textbf{GPU jobs (not evaluated):} 
+When TCPP is run on GPU jobs, it performs a limited evaluation sequence comprising 10 warm-up and 50 measured steps rather than completing full training. 
+In Phase~A, a single GPU is tested at three batch sizes, alongside an additional run with constrained GPU memory. 
+This helps identify the out-of-memory limit, which serves as the GPU analog to the memory-shrink runs. 
+Phase~B then examines varying GPU counts within a single machine, followed by configurations spanning two machines.
+
+\textbf{Profiling Job Allocation:}
+TCPP has been set up with a job scheduler that schedules runs across cluster hardware to maximize the amount of profiling information collected per unit of time. 
+It does this via disjoint partitions, back-to-back executions, or, in Phase~A, multiple runs per node.
+If a batch of profiling runs exceeds its cost budget, it eliminates candidates with the lowest information gain per unit cost. 
+Co-location is treated as a randomized intervention and tracked accordingly. 
+Its impact on performance is captured by the load variables $L$, ensuring it is modeled and accounted for rather than being treated as noise.
+
+\subsection{Fitting, Uncertainty and Transfer}\label{sec:fit}
+
+The model assigns multiplicative log-normal noise to each stochastic node, expressed as $\log Y_i = \log f_i(\mathrm{pa}(Y_i);\theta_i) + \varepsilon_i$. 
+A common per-run effect $\eta_{\mathrm{run}}$ applied to all $\log T_k$ terms accounts for runs that exhibit consistent slowness. 
+The estimation procedure follows a modular, topological order, where each node is calibrated using its observed parents. 
+Specifically, Tier~1 (volume) parameters are estimated via robust log-linear regression. 
+The working set is derived from per-task peak execution memory, with tasks of spilling stages entering as lower bounds in a censored likelihood (their memory is capped by the pool).
+Spill and GC parameters are obtained through bounded nonlinear least squares. 
+Stage runtime is first inferred from task-level durations, then refined into stage-level times using coordination terms shared across stages. 
+By converting each task into a distinct observation, the task-level fitting process ensures that the approximately dozen parameters per stage remain identifiable even with limited run data. 
+In these runtime fits, errors are weighted by the fitted values rather than the observed ones, thereby estimating the mean quantity that aggregates along the DAG. 
+These modular estimates serve as initialization for a full Bayesian fitting path, which employs a NumPyro~\cite{phan_composable_2019} model of the entire graph sampled via NUTS~\cite{hoffman_no-u-turn_2014} (using 4 chains of 1,000 draws). 
+This fitting path leverages half-normal priors, which are imposed on non-negative parameters, and defines a log-normal likelihood for each node.
+However, it did not converge on the evaluated jobs (Section~\ref{sec:discussion}), so all reported results use the modular estimates, with intervals drawn from the fitted noise model.
+
+\textbf{Transfer across jobs and machines (not evaluated):}
+Jobs are organized into families (simple jobs, SQL and graph, iterative ML). 
+For every stage type within a family, an empirical-Bayes prior, $\log\theta_{j,k} \sim \mathcal{N}(\mu_{f,t}, \sigma_{f,t}^2)$, is derived from the posteriors of previously executed jobs. 
+Predictions for a job lacking prior runs rely solely on this prior, with subsequent runs progressively reducing the uncertainty. 
+Additionally, a speed factor $\kappa_h$ for each machine type is estimated from all jobs executed on that machine. 
+This enables a job profiled on one machine type to be predicted on a different type, provided a brief calibration benchmark has measured the target type's bandwidths.
+
+\textbf{Historical runs (not evaluated):}
+All historical runs are observational.
+This is because users select run configurations that often scale $m$ in proportion to $s$, while cluster load fluctuates.
+TCPP logs load as a Tier~0 variable. 
+Since every Tier~0 component is subsequently observed and no downstream factor influences it, conditioning on this variable fulfills the backdoor criterion~\cite{pearl_causality_2009}.
+The system identifies $\theta_2$ and $\theta_3$ as weakly identified when past $(s, m)$ combinations align along a ridge, and it reduces the influence of historical runs compared to controlled experiments.
+
+\textbf{Residual learner (not used in the evaluation):}
+By training a monotone gradient-boosted model on the log of job runtime residuals, we apply corrections strictly within the observed bounds of each feature. 
+Beyond these limits, the correction may be invalid due to unobserved resource-regime thresholds that alter the extrapolation of workload performance. 
+Thus, in these cases, TCPP leaves extrapolation to depend solely on the structural equations.
+
+\subsection{Inference and Queries}\label{sec:queries}
+
+Each query entails performing an intervention $\dox$ on Tier~0, followed by a forward pass. 
+This sequence is iterated 1,000 times across posterior draws, retained forms, and noise. 
+With the modular point fit used in this paper, there is a single parameter draw and a single form per unit, so the passes vary only the noise; the evaluation uses 400 passes per prediction.
+For every pass, the system calculates volumes and task counts. 
+Subsequently, it determines the working set, pressure, spill, and GC. 
+Finally, it derives stage runtimes and the makespan. 
+When the job has a calm (below $\rho = 1$) profiling run with the same machine count and job parameters, the prediction is then anchored to it: its quantiles are scaled by the model's error on the nearest such run by input size. This is the abduction step of a counterfactual query: the run effect that the structural equations miss at that configuration is read off the factual run, so the structural model predicts only what the intervention changes.
+The results are summarized by reporting the median, the 95th percentile, and a 90\% interval for each outcome.
+The supported queries are enumerated in Table~\ref{tab:queries}. 
+Of these, the evaluation covers the first two.
+Since the queries share posterior draws, altering a single setting yields a paired difference that largely removes the parameter uncertainty.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Supported Queries}
+\label{tab:queries}
+\centering
+\footnotesize
+\begin{tabular}{@{}>{\raggedright}p{2.6cm}>{\raggedright\arraybackslash}p{5.5cm}@{}}
+\toprule
+Query & How it is answered \\
+\midrule
+Runtime and resources for $x$ & Forward pass under $\dox$ \\
+Memory requirement & Bisection on $M_e$ for the smallest value with median runtime within 5\% of the unlimited-memory runtime, never below the zero-spill closed form or the user-memory floor \\
+Cheapest configuration meeting deadline $D$ & Grid over machine type, $m$ and $M_e$; keep configurations with 95th-percentile $T \le D$; minimize median cost \\
+Effect of one setting & Paired difference of forward passes, $\mathrm{do}(x')$ against $\dox$ \\
+Why is it slow? & Decompose each $T_k$ into the terms of~\eqref{eq:stage}; report the dominant one \\
+Largest batch that fits & Solve~\eqref{eq:gpumem} for $b$ with a 10\% margin \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Each prediction carries guard flags the caller can act on.
+These guard flags include: 
+Queries where inputs exceed 10$\times$ the largest profiled input. 
+Queries where a stage predicted above $\rho = 1$ without any profiling run reaching that regime (indicating that a Phase~A step~2 run should be performed). 
+Queries where a specified machine type or parameter value was never observed. 
+Queries where a residual learner switched off.
+Queries where a node's functional form fell back to its reference form due to lack of data. 
+Queries encountering form disagreement, where the medians of retained forms differ by more than the top form's interval, thereby directing Phase~C to be run on the query region.
+
+\section{Implementation}\label{sec:impl}
+
+Comprising approximately 13,500 lines of Python code, TCPP relies on JAX and NumPyro to handle the forward pass and fitting processes. 
+It utilizes SciPy for NNLS initialization, PySR for symbolic regression, LightGBM for residual analysis, and causal-learn for constrained discovery. 
+To monitor execution, a Scala \texttt{SparkListener} captures, without altering the job's code, comprehensive metrics including every stage's volumes, spill, GC and CPU time, every task's duration, peak execution memory, launch and finish times and host, and every executor's memory at each heartbeat. 
+To ensure consistency, stages are aligned across different runs using a signature that combines a hash of the physical plan's operator chain (for SQL stages) or of operator scopes and normalized RDD names (for RDD stages), along with an indication of whether the stage serves as a result or shuffle-map stage. 
+This matching process involves normalization to remove identifiers, such as MLlib uids, that vary between executions. 
+For GPU environments, instrumentation employs PyTorch step hooks, memory counters, and \texttt{nvidia-smi} sampling
+Since DDP performs gradient reduction during the backward pass, the exposed communication is quantified as the difference between the backward times of steps executed with and without gradient synchronization. 
+All collected data is persisted in Parquet tables covering runs, stages, tasks, memory samples, and GPU runs. 
+Finally, the Chameleon Cloud integration, built on \texttt{python-chi}, handles node leasing and provisioning, calibrates disk, network, and all-reduce bandwidth for each node type, executes packed batches, and ingests the resulting data.
+
+\section{Evaluation}\label{sec:eval}
+
+The evaluation asks whether TCPP predicts runtime and memory more accurately than the best existing method, both within the range of its profiling runs and, more importantly, outside it: at larger inputs and in memory regimes its training runs never reached.
+Every comparison is against the best baseline of each split, and every result is reported as how much lower (or higher) TCPP's error is than that baseline's.
+
+\subsection{Setup}
+
+All runs were executed on Chameleon Cloud~\cite{keahey_lessons_2020}, on eight \texttt{compute\_zen5\_grado} nodes (AMD EPYC 4545P, 16 cores with SMT disabled, 64\,GiB of memory and a 960\,GB NVMe disk each).
+Each node ran Spark 3.5 with 4 executors of 4 cores, so every task slot maps to one hardware thread.
+The generous executor heap, the largest that 4 executors per node allow, is 9.1\,GiB.
+Adaptive query execution, broadcast joins and runtime Bloom filters were disabled so that each job ran the same stages at every input size, and the memory page size was fixed at 1\,MiB so that measured working sets reflect the data rather than the heap.
+
+The profiling runs (164 in total, 26--34 per job at 8\% of the full input or less, more than Section~\ref{sec:profiling} calls for because each Phase~B configuration was run twice, and sizing runs at 8\% on 8 machines were added) were collected first.
+The baselines, their settings and every rule for selecting test data were then frozen before any test run was collected.
+All 94 test runs were collected afterwards in a single 2.6-hour batch.
+TCPP rediscovers its functional forms, including the PySR search, separately for each split using only that split's training runs, and its predictions are the median and 90\% interval of 400 forward passes.
+
+\subsection{Workloads}
+
+The five Spark jobs were chosen to include both jobs whose behavior is expected to change with scale and jobs that scale smoothly:
+\begin{itemize}
+\item \textbf{K-Means} (10 iterations over 32-feature points) caches its input in memory only, so evicted partitions are recomputed in every iteration.
+\item \textbf{Logistic regression} (multinomial, 10 classes, 10 L-BFGS iterations) caches its input in memory and on disk, so evicted blocks are reread from disk.
+\item \textbf{TPC-DS query 25}~\cite{nambiar_making_2006} joins three fact tables and five dimension tables, and is shuffle-heavy.
+\item \textbf{PageRank} (10 iterations) runs on an R-MAT~\cite{chakrabarti_r-mat_2004} graph whose shuffle volume grows sub-linearly with the number of edges.
+\item \textbf{Sort} serves as a control, since Ernest-style models are already known to predict it well.
+\end{itemize}
+The full inputs are 130\,GiB of points (K-Means, logistic regression and Sort), a 103\,GiB graph (PageRank) and TPC-DS at scale factor 100.
+With 9.1\,GiB heaps, these inputs stop fitting in memory somewhere between 8\% and 100\% of their full size, so the test runs cross the memory regime boundaries.
+
+\subsection{Baselines}
+
+\textbf{Runtime.}
+Five baselines were evaluated: Ernest~\cite{venkataraman_ernest_2016} and Bell~\cite{thamsen_selecting_2016}, each fitted to one job's runs; C3O~\cite{will_c3o_2021}, ported from its public code, which makes its own leave-one-out choice among its four models; Bellamy~\cite{scheinert_bellamy_2021}, reimplemented and pretrained on C3O's 4,650 public runs and ours; and a black-box LightGBM~\cite{ke_lightgbm_2017} model on every Tier~0 feature (including $M_e$ and $\fsp$) as a correlational control.
+A split's best baseline is the single method with the lowest error over the whole split, the choice a practitioner would make, rather than the best method for each job.
+
+\textbf{Peak memory.}
+Three memory baselines were evaluated: a KS+-style~\cite{bader_ks_2024} regression of peak memory on input size, KS+ with $k = 4$ memory segments over time, and Ruya's~\cite{will_ruya_2022} linear model of total memory, raised by its worst underprediction in training.
+
+\textbf{Intervals and memory requirement.}
+None of these baselines produces prediction intervals or answers the memory-requirement query, so baselines for both were added after the test splits were scored.
+Interval baselines wrap the point baselines in conformal prediction: jackknife+~\cite{barber_predictive_2021} around Ernest and KS+, and 10-fold CV+ around C3O.
+A LightGBM quantile regression on the black-box model's features serves as a learned alternative.
+For the memory requirement, every runtime baseline answers the same query as TCPP, scanning $M_e$ from the job's user-memory floor and returning the smallest value whose predicted runtime is within 5\% of the unlimited-memory runtime.
+KS+ and Ruya allocate their predicted peak memory, which is how those methods size memory in their original papers.
+
+\subsection{Splits and Metrics}
+
+Each split tests one claim:
+\begin{itemize}
+\item \textbf{Interpolation} trains on all 164 profiling runs and tests on 31 runs at unprofiled points of the profiling grid (8\% of the full input or less).
+\item \textbf{Size extrapolation} trains on the 153 profiling runs at 8\% or less and tests on 30 runs at 16\%, 40\% and 100\% of the full input on 8 machines, and at 100\% on 4 machines: up to 12.5$\times$ the largest training input.
+\item \textbf{Regime extrapolation} trains on the 163 profiling runs that stayed below $\rho = 1$, including the Phase~A step~2 runs, and tests on 35 runs at 16\% or more of the input that crossed $\rho = 1$ or spilled. These are 18 runs with memory shrunk to $\rho = 1.5$ and 3 at 40\% and 100\% of the input, the memory-sweep runs past $\rho = 1$, and the generous runs that spilled anyway.
+\item \textbf{Memory sweep.} For each job, at the full input on 8 machines, $M_e$ is bisected over five runs starting from the job's user-memory floor. The measured \emph{knee} is the smallest heap whose runtime is within 5\% of the generous runs' median. PageRank was excluded, because it spills even at 40\% of its input with the largest heap a node allows.
+\end{itemize}
+
+Runtime and peak executor memory are scored by mean absolute percentage error (MAPE), and the memory requirement $\Mreq$ by its relative error against the measured knee.
+90\% intervals are scored on coverage, median width relative to the median prediction, and the interval score~\cite{gneiting_strictly_2007}: the interval's width plus $2/\alpha = 20$ times the distance by which the observation falls outside it, divided by the observation.
+Coverage alone rewards wide intervals, while the interval score penalizes both intervals that are too wide and intervals that miss.
+For every metric, lower is better.
+
+\subsection{Results}\label{sec:results}
+
+\textbf{Scoring history.}
+After the first scoring, the three largest misses were traced to their causes, and three changes followed.
+First, each runtime prediction is now scaled by the model's error on the nearest calm training run of the same job, machine count and job parameters (Section~\ref{sec:queries}).
+Second, the spill cost $\theta_4$ is capped at four disk passes per spilled byte.
+Third, the $\Mreq$ query now never answers below the zero-spill closed form or the user-memory floor.
+All three changes use training runs only, and every split was rescored with all three. However, they were chosen after the test errors were seen, so the first-scoring results are reported alongside the final ones.
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Runtime MAPE on the Held-Out Test Runs}
+\label{tab:runtime}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Split & Test runs & TCPP (first scoring) & TCPP & Ernest & Bell & C3O & Bellamy & Black-box GBM & TCPP vs.\ best baseline \\
+\midrule
+Interpolation & 31 & 6.5\% & \textbf{4.3\%} & 13.3\% & 10.1\% & 9.2\% & 53.8\% & 24.2\% & 53\% lower (C3O) \\
+Size extrapolation & 30 & 12.2\% & \textbf{11.0\%} & 19.1\% & 22.4\% & 21.6\% & 88.8\% & 58.1\% & 42\% lower (Ernest) \\
+Regime extrapolation & 35 & 17.6\% & \textbf{11.8\%} & 18.2\% & 20.4\% & 20.4\% & 88.9\% & 36.0\% & 35\% lower (Ernest) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Runtime.}
+TCPP has the lowest runtime error on all three splits (Table~\ref{tab:runtime}).
+In interpolation, its error is 53\% lower than that of C3O, the best baseline.
+When extrapolating to inputs up to 12.5$\times$ larger than any training run, its error is 42\% lower than Ernest's (11.0\% against 19.1\%).
+Past the memory limit, its error is 35\% lower than Ernest's (11.8\% against 18.2\%).
+At the first scoring, TCPP was also ahead on all three splits, but by 29\%, 36\% and only 3\%: before the anchor, TCPP underpredicted its own calm full-size configurations by 5--16\%, while Ernest reproduced them, which erased most of its advantage on jobs whose regime penalty is small.
+The correlational baselines extrapolate worst: the black-box GBM's error rises from 24\% in interpolation to 58\% in size extrapolation, because tree ensembles predict a constant outside their training range, and Bellamy's pretrained network, which encodes input size as one of eight context properties, misses by 54--89\%.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Runtime MAPE per Job: TCPP Against Ernest, the Best Baseline in Both Extrapolation Splits}
+\label{tab:perjob}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{Size extrapolation} & \multicolumn{2}{c}{Regime extrapolation} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Job & TCPP & Ernest & TCPP & Ernest \\
+\midrule
+K-Means & \textbf{14.6\%} & 59.1\% & \textbf{25.8\%} & 55.8\% \\
+Logistic regression & \textbf{6.9\%} & 7.7\% & \textbf{8.2\%} & 9.3\% \\
+TPC-DS query 25 & \textbf{3.3\%} & 5.2\% & \textbf{2.1\%} & 2.7\% \\
+PageRank & 23.3\% & \textbf{18.9\%} & 14.4\% & \textbf{14.1\%} \\
+Sort & 7.0\% & \textbf{4.7\%} & \textbf{8.3\%} & 11.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/size_by_job.png}
+\caption{Size extrapolation on 8 machines: runtime against input size for each job (log axes). Training runs lie in the shaded range (8\% of the full input or less). At 16\%, 40\% and 100\%, each test run's observed runtime is shown with TCPP's median and 90\% interval and with Ernest's prediction.}
+\label{fig:size}
+\end{figure*}
+
+\textbf{Per job.}
+The gain is concentrated where a job's behavior changes with scale (Table~\ref{tab:perjob} and Fig.~\ref{fig:size}).
+K-Means' cache stops fitting in memory as its input grows, after which evicted partitions are recomputed in every iteration.
+Ernest extrapolates its small runs along a smooth curve and misses by 59\%, while TCPP, which models eviction and recomputation, misses by 15\%: a 75\% lower error.
+Past the memory limit, TCPP's K-Means error is 54\% lower than Ernest's.
+On logistic regression and query 25, TCPP's error is 10--37\% lower than Ernest's in both extrapolation splits.
+On Sort, TCPP is ahead past the memory limit (30\% lower) but behind when extrapolating size (7.0\% against 4.7\%), where Ernest's form already describes the job.
+PageRank is the one job on which TCPP does not beat Ernest: its full-size runs spill heavily and are underpredicted, by 23\% against Ernest's 19\% when extrapolating size, and the two methods are even past the memory limit.
+In interpolation, TCPP's K-Means error is 3.4\% against C3O's 32.1\%, and on the other four jobs, the two methods are within 2.5 points of each other.
+
+\textbf{Peak memory.}
+TCPP's peak executor memory error is 6.2\%, 11.9\% and 13.2\% on the three splits.
+These are 74\% lower than KS+ in interpolation (23.6\%), 83\% lower than KS+ segments in size extrapolation (71.6\%) and 81\% lower than KS+ past the memory limit (67.7\%); Ruya misses by 107--239\%.
+The memory baselines regress measured peaks on input size, but at a generous heap, the measured peak is mostly uncollected garbage and is capped by the heap itself, so it does not grow with input the way a linear model expects.
+TCPP separates the live working set and cache, which do grow with input, from the JVM's baseline and garbage, and bounds the total by the heap.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{90\% Intervals: Interval Score (Coverage). Lower Scores Are Better.}
+\label{tab:intervals}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Runtime & Interpolation & Size & Regime \\
+\midrule
+TCPP & \textbf{0.43} (100\%) & 1.16 (80\%) & \textbf{1.22} (80\%) \\
+Conformal Ernest & 0.72 (81\%) & \textbf{0.99} (50\%) & 1.52 (40\%) \\
+Conformal C3O & 0.48 (100\%) & 2.84 (47\%) & 1.64 (57\%) \\
+Quantile GBM & 2.68 (65\%) & 8.89 (17\%) & 5.86 (34\%) \\
+\midrule
+Peak memory & & & \\
+\midrule
+TCPP & \textbf{0.61} (100\%) & \textbf{0.61} (93\%) & \textbf{0.73} (97\%) \\
+Conformal KS+ & 1.14 (100\%) & 11.05 (40\%) & 4.59 (57\%) \\
+Quantile GBM & 2.37 (65\%) & 5.65 (27\%) & 1.57 (74\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Intervals.}
+TCPP's 90\% intervals have the lowest interval score in five of the six comparisons (Table~\ref{tab:intervals}).
+For runtime, its score is 10\% lower than conformal C3O's in interpolation and 20\% lower than conformal Ernest's past the memory limit.
+When extrapolating size, conformal Ernest scores 17\% better: its intervals are a third as wide as TCPP's and hold only half of the test runs, but its point error is small enough that its misses cost less than TCPP's wider intervals.
+For peak memory, TCPP's score is 47--89\% lower than the best baseline's on every split.
+The baselines' coverage collapses under extrapolation (17--57\% for runtime) because conformal prediction's guarantee assumes test runs resemble training runs, which extrapolation violates by design.
+TCPP's intervals hold 80\% of the runtime test runs and 93--97\% of the peak-memory test runs in both extrapolation splits.
+In interpolation, they hold every run, with a median width of 37\% of the prediction, which suggests that they are somewhat too wide there.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.15}
+\caption{Memory Requirement: Relative Error Against the Measured Knee}
+\label{tab:mreq}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& K-Means & LR & Sort & Q25 & Median & Mean \\
+\midrule
+Knee (GiB) & 8.5--9.1 & 4.7--5.0 & 7.5--8.2 & $\le$2.8 & & \\
+\midrule
+TCPP & 28\% & 24\% & 10\% & 0\% & \textbf{17\%} & \textbf{16\%} \\
+KS+ allocation & 28\% & 88\% & 8.5\% & 0\% & 18\% & 31\% \\
+KS+ segments & 68\% & 108\% & 8.2\% & 0.6\% & 38\% & 46\% \\
+Ruya & 78\% & 129\% & 1.2\% & 3.5\% & 41\% & 53\% \\
+Black-box GBM & 66\% & 38\% & 77\% & 0\% & 52\% & 45\% \\
+Ernest, Bell, C3O & 68\% & 43\% & 77\% & 0\% & 55\% & 47\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Memory requirement.}
+TCPP's $\Mreq$ has the lowest error (Table~\ref{tab:mreq}).
+Its median error of 17\% is 8\% lower than that of the best baseline, KS+'s allocation (18\%), and its mean error is half of KS+'s (16\% against 31\%).
+However, the two methods err in opposite directions.
+KS+ allocates above the knee: 11.3\,GiB for K-Means, more than the 9.1\,GiB heap a node allows, and 9.2\,GiB for logistic regression, whose knee is below 5\,GiB.
+TCPP answers below the knee for K-Means and Sort, where running with its answer would slow the job by more than 5\%.
+The runtime baselines predict no slowdown from less memory at all, because their only training runs with reduced memory are the 2\% single-machine runs of Phase~A step~2, so they answer at or near the floor and miss by 52--55\%.
+Query~25's knee lies at or below its floor, where every method that answers the floor scores 0, so with four jobs, the medians are fragile.
+At the first scoring, before the lower bounds were added, TCPP's bisection alone had a median error of 39\%, worse than KS+'s.
+The bounds were chosen after that miss was seen, and with the bisection alone, the median would be 27\%.
+
+\section{Discussion and Limitations}\label{sec:discussion}
+
+\textbf{Where the gains come from.}
+TCPP's advantage is largest exactly where the extrapolation argument of Section~\ref{sec:background} predicts it: K-Means, whose cache stops fitting in memory as it scales, is predicted with 54--75\% lower error than Ernest when extrapolating, and its peak memory is predicted far better than the memory baselines can manage.
+On jobs that scale smoothly, Ernest's four terms already describe the job, and TCPP's additional structure gains little and sometimes costs a few points (Sort when extrapolating size).
+PageRank, whose full-size runs spill tens of gigabytes, is underpredicted by both methods when extrapolating size, and more so by TCPP.
+
+\textbf{Small profiling runs never fill the heap.}
+The largest remaining errors share a single cause.
+Shrinking $\fsp$ reproduces the pressure on Spark's memory pool but leaves most of the heap empty, so two costs that appear at full size never reach the fit.
+First, K-Means' garbage collection took 20--48\% of task time in its crossed full-size runs, compared to 4--10\% in every training run, so the selected GC form cannot reach it.
+Second, logistic regression rereads its disk-backed cache at a fitted cost of almost zero, even though its runtime rose by 5--23\% below the knee.
+Both errors cap the regime-extrapolation and memory-requirement results.
+Fitting either cost to the test runs would amount to tuning on the test set, so the fix belongs in profiling: a few profiling runs at full heap occupancy.
+
+\textbf{Changes after scoring.}
+The anchor, the spill-cost cap and the $\Mreq$ bounds use training runs only, but were chosen after the test errors were seen, so the final numbers are somewhat optimistic.
+The first-scoring results are a conservative alternative, and TCPP beat the best baseline on all three runtime splits there as well, by 29\%, 36\% and 3\%.
+Similarly, the interval and memory-requirement baselines were added after scoring, because the frozen baselines answered neither question.
+
+\textbf{Uncertainty.}
+The joint NUTS fit did not converge on any job: its parameters span about nine orders of magnitude, so every draw hits the maximum tree depth, and one K-Means prior conflicts with the point fit.
+Standardizing the parameters and whitening the sampler with a Laplace covariance reached $\hat{R} = 1.07$ on Sort alone, but not on the full model.
+TCPP's intervals therefore carry run-to-run noise but not parameter or form uncertainty.
+They remain better calibrated under extrapolation than conformal intervals around the baselines, but they are too wide in interpolation and slightly too narrow past the memory limit.
+A Laplace approximation or a bootstrap around the modular fit would be a practical next step.
+
+\textbf{Scope.}
+The evaluation covers five Spark jobs on one machine type, with clusters of up to 8 identical machines, and 30--35 test runs per split, with four jobs in the memory sweep.
+Machine-type transfer, cold start from other jobs' priors, GPU training, Phase~C refinement, and constrained causal discovery (which needs about 30 jobs) are implemented but were not evaluated, so the default causal skeleton was used throughout.
+Query plans were held fixed by disabling adaptive query execution, broadcast joins and runtime Bloom filters, which production deployments typically enable.
+
+\section{Conclusion}\label{sec:conclusion}
+
+TCPP predicts the runtime and resource use of distributed jobs from a tiered structural causal model whose equations encode known mechanisms, fitted from roughly thirty small profiling runs per job, most of which take under a minute on a single machine.
+By shrinking Spark's memory fraction during profiling, it observes the spill and eviction regimes that full-size runs encounter without paying for full-size runs.
+On five Spark jobs on Chameleon Cloud, TCPP's runtime error was 53\% lower than the best baseline's in interpolation, 42\% lower when extrapolating to inputs 12.5$\times$ larger than any training run, and 35\% lower past the memory limit, with the largest gain on K-Means, whose cache stops fitting in memory as it scales (75\% lower than Ernest).
+Its peak-memory error was 74--83\% lower than the best memory baseline's, its intervals scored better than conformal baselines in five of six comparisons, and its memory requirement had the lowest error.
+The main limitation is that small profiling runs never fill the heap, so full-size garbage collection and disk-cache costs are invisible to the fit.
+Future work includes profiling some runs at full heap occupancy, replacing the unconverged NUTS fit with an approximation that carries parameter uncertainty, and evaluating machine-type transfer, cold start and GPU training.
+
+\section{Use of AI tools}
+
+% TODO: after paper is complete, revise this section with final AI usage status
+I came up with the intial algorithm concept, which was then refined in conversation with AI. 
+Additionally, most of the code implementation of the design concept was performed by AI. 
+
+The entire report was written by hand, with no AI assistance.
+The only exceptions are that I used Grammarly, and I used AI to generate the latex equations in the Proposed Approach section. 
+
+
+
+% An example of a floating figure using the graphicx package.
+% Note that \label must occur AFTER (or within) \caption.
+% For figures, \caption should occur after the \includegraphics.
+% Note that IEEEtran v1.7 and later has special internal code that
+% is designed to preserve the operation of \label within \caption
+% even when the captionsoff option is in effect. However, because
+% of issues like this, it may be the safest practice to put all your
+% \label just after \caption rather than within \caption{}.
+%
+% Reminder: the "draftcls" or "draftclsnofoot", not "draft", class
+% option should be used if it is desired that the figures are to be
+% displayed while in draft mode.
+%
+%\begin{figure}[!t]
+%\centering
+%\includegraphics[width=2.5in]{myfigure}
+% where an .eps filename suffix will be assumed under latex, 
+% and a .pdf suffix will be assumed for pdflatex; or what has been declared
+% via \DeclareGraphicsExtensions.
+%\caption{Simulation results for the network.}
+%\label{fig_sim}
+%\end{figure}
+
+% Note that the IEEE typically puts floats only at the top, even when this
+% results in a large percentage of a column being occupied by floats.
+
+
+% An example of a double column floating figure using two subfigures.
+% (The subfig.sty package must be loaded for this to work.)
+% The subfigure \label commands are set within each subfloat command,
+% and the \label for the overall figure must come after \caption.
+% \hfil is used as a separator to get equal spacing.
+% Watch out that the combined width of all the subfigures on a 
+% line do not exceed the text width or a line break will occur.
+%
+%\begin{figure*}[!t]
+%\centering
+%\subfloat[Case I]{\includegraphics[width=2.5in]{box}%
+%\label{fig_first_case}}
+%\hfil
+%\subfloat[Case II]{\includegraphics[width=2.5in]{box}%
+%\label{fig_second_case}}
+%\caption{Simulation results for the network.}
+%\label{fig_sim}
+%\end{figure*}
+%
+% Note that often IEEE papers with subfigures do not employ subfigure
+% captions (using the optional argument to \subfloat[]), but instead will
+% reference/describe all of them (a), (b), etc., within the main caption.
+% Be aware that for subfig.sty to generate the (a), (b), etc., subfigure
+% labels, the optional argument to \subfloat must be present. If a
+% subcaption is not desired, just leave its contents blank,
+% e.g., \subfloat[].
+
+
+% An example of a floating table. Note that, for IEEE style tables, the
+% \caption command should come BEFORE the table and, given that table
+% captions serve much like titles, are usually capitalized except for words
+% such as a, an, and, as, at, but, by, for, in, nor, of, on, or, the, to
+% and up, which are usually not capitalized unless they are the first or
+% last word of the caption. Table text will default to \footnotesize as
+% the IEEE normally uses this smaller font for tables.
+% The \label must come after \caption as always.
+%
+%\begin{table}[!t]
+%% increase table row spacing, adjust to taste
+%\renewcommand{\arraystretch}{1.3}
+% if using array.sty, it might be a good idea to tweak the value of
+% \extrarowheight as needed to properly center the text within the cells
+%\caption{An Example of a Table}
+%\label{table_example}
+%\centering
+%% Some packages, such as MDW tools, offer better commands for making tables
+%% than the plain LaTeX2e tabular which is used here.
+%\begin{tabular}{|c||c|}
+%\hline
+%One & Two\\
+%\hline
+%Three & Four\\
+%\hline
+%\end{tabular}
+%\end{table}
+
+
+% Note that the IEEE does not put floats in the very first column
+% - or typically anywhere on the first page for that matter. Also,
+% in-text middle ("here") positioning is typically not used, but it
+% is allowed and encouraged for Computer Society conferences (but
+% not Computer Society journals). Most IEEE journals/conferences use
+% top floats exclusively. 
+% Note that, LaTeX2e, unlike IEEE journals/conferences, places
+% footnotes above bottom floats. This can be corrected via the
+% \fnbelowfloat command of the stfloats package.
+
+
+
+
+% \section{Conclusion}
+% The conclusion goes here.
+
+
+
+
+% % conference papers do not normally have an appendix
+
+
+% % use section* for acknowledgment
+% \section*{Acknowledgment}
+
+
+% The authors would like to thank...
+
+
+
+
+
+% trigger a \newpage just before the given reference
+% number - used to balance the columns on the last page
+% adjust value as needed - may need to be readjusted if
+% the document is modified later
+%\IEEEtriggeratref{8}
+% The "triggered" command can be changed if desired:
+%\IEEEtriggercmd{\enlargethispage{-5in}}
+
+% references section
+
+% can use a bibliography generated by BibTeX as a .bbl file
+% BibTeX documentation can be easily obtained at:
+% http://mirror.ctan.org/biblio/bibtex/contrib/doc/
+% The IEEEtran BibTeX style support page is at:
+% http://www.michaelshell.org/tex/ieeetran/bibtex/
+\bibliographystyle{IEEEtran}
+% argument is your BibTeX string definitions and bibliography database(s)
+\bibliography{TCPP_Report}
+%
+% <OR> manually copy in the resultant .bbl file
+% set second argument of \begin to the number of references
+% (used to reserve space for the reference number labels box)
+% \begin{thebibliography}{1}
+
+% \bibitem{IEEEhowto:kopka}
+% H.~Kopka and P.~W. Daly, \emph{A Guide to \LaTeX}, 3rd~ed.\hskip 1em plus
+%   0.5em minus 0.4em\relax Harlow, England: Addison-Wesley, 1999.
+
+% \end{thebibliography}
+
+
+
+
+% that's all folks
+\end{document}
+
+

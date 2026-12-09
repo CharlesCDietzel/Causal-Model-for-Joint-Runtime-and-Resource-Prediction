@@ -231,5 +231,15 @@ app-cred-*
 results/
 
 # Project LaTeX Report Files
-report/
-presentation/
+*.aux
+*.bbl
+*.blg
+*.brf
+*.log
+*.nav
+*.out
+*.snm
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
